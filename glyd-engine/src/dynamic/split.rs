@@ -2142,7 +2142,7 @@ pub struct OneGpuLoad<'a> {
     /// The token embedding on the GPU, which the model's description reads by rows on the host (`LoadPlan::embed`): where the loader takes it (`OneGpu::embeds`).
     pub embed: bool,
     /// The layout of what the family's table names no level for, where the plan has it at another (`LoadPlan::rest`): where the loader takes it.
-    pub rest: Option<crate::weights::Layout>,
+    pub rest: Option<crate::parts::Parts>,
 }
 
 impl OneGpuLoad<'_> {

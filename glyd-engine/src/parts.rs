@@ -83,10 +83,16 @@ fn splits(family: Family, level: Layout) -> bool {
     }
 }
 
-/// The layout that what the table of `family` at `level` names no level for takes where a GPU that would hold the whole model does not hold it by that table (`sizing::rest_is_short`): the level's own, as the
-/// family's was before its table was split. None for a family whose split level never had another form.
-pub fn rest_when_short(family: Family, level: Layout) -> Option<Layout> {
-    (family == Family::Qwen4 && splits(family, level)).then_some(level)
+/// The tables of a split level, from the closest to the release to the one that takes the least memory, for a GPU that would hold the whole model by one of them (`sizing::rest_is_short`): the family's own;
+/// the same with the LM head and the embedding at the level, which take the most memory for the least; and with every kind of part at the level but those no table names (an n-gram embedding's matrices,
+/// the residual streams' mixers), which take almost none and whose errors every later layer reads. None for a family at whose split level the steps were not measured.
+pub fn steps(family: Family, level: Layout) -> Vec<Parts> {
+    if family != Family::Qwen4 || !splits(family, level) {
+        return Vec::new();
+    }
+    let own = Parts::of_family(family, true, level);
+    let least = NAMED.iter().fold(own, |t, x| t.with(x.0, level));
+    vec![own, own.with(Part::Head, level).with(Part::Embedding, level), least]
 }
 
 /// The layout of each part of a model at a level: a layout for some kinds of part, and one for everything else.
@@ -136,11 +142,6 @@ impl Parts {
     pub fn silent_config(m: &ModelConfig, level: Layout) -> Parts {
         let experts = || crate::runtime::describe::describe_config(m).is_ok_and(|d| !d.routed_experts().is_empty());
         m.family().map_or(Parts::all(level), |f| Parts::silent(f, experts(), level))
-    }
-
-    /// The same table with everything it does not name at `layout`.
-    pub fn with_rest(self, rest: Layout) -> Parts {
-        Parts { rest, ..self }
     }
 
     /// What the glyd.json of a save made by this table says of it (`SAID`), in the words `parse` reads. A save keeps in bf16 the matrices that are none of a block's products (the mixers of
@@ -293,7 +294,7 @@ fn word(l: Layout) -> &'static str {
 }
 
 /// The layout `l` as `Parts::words` says it.
-pub(crate) fn bits(l: Layout) -> String {
+fn bits(l: Layout) -> String {
     match l {
         Layout::Int6 => "six bits".to_string(),
         Layout::Int5 => "five bits".to_string(),
@@ -304,14 +305,10 @@ pub(crate) fn bits(l: Layout) -> String {
 }
 
 /// What the model of the config.json `m` is at a level where its parts are not all in one layout, in words (`Parts::words`): as the saved directory `dir` holds it, or as it is packed. None where
-/// the level holds every matrix in one layout by its table. `rest`: the layout of what its table names no level for, where the plan has it at another (`LoadPlan::rest`).
-pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout, rest: Option<Layout>) -> Option<String> {
+/// the level holds every matrix in one layout by its table. `step`: the table the plan has it by, where that is not the family's own (`LoadPlan::rest`).
+pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout, step: Option<Parts>) -> Option<String> {
     let saved = dir.and_then(|d| crate::weights::v7_manifest(d).ok().flatten());
-    let own = Parts::of_config(m, level);
-    let table = rest.map_or(own, |l| own.with_rest(l));
-    if let (None, Some(all)) = (&saved, table.one().filter(|_| rest.is_some_and(|l| l != own.rest))) {
-        return Some(format!("everything in {}, for want of room: a GPU with more has what every token goes through in {}", bits(all), bits(own.rest)));
-    }
+    let table = step.unwrap_or_else(|| Parts::of_config(m, level));
     if saved.is_none() && table.one().is_some() {
         return None;
     }
@@ -482,6 +479,13 @@ mod tests {
         for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
             assert_eq!(Parts::all(level).to_say(Family::Qwen4, true, level), None, "{level:?}");
         }
+        // (its steps for a GPU without the room: each at more bits than the next in the parts it names, what no table names at six in all of them)
+        let all = steps(Family::Qwen4, Layout::Int4);
+        assert_eq!(all[0], Parts::of_family(Family::Qwen4, true, Layout::Int4));
+        let six = |t: &Parts| NAMED.iter().map(|x| x.0).filter(|&x| t.at(x) == Layout::Int6).collect::<Vec<_>>();
+        assert_eq!(six(&all[1]), [Part::Shared, Part::Attention, Part::Recurrent]);
+        assert!(six(&all[2]).is_empty() && all.len() == 3 && all.iter().all(|t| t.at(Part::Other) == Layout::Int6));
+        assert!(steps(Family::Qwen4, Layout::Int5).is_empty() && steps(Family::NemotronH, Layout::Int4).is_empty());
         // (a save that says none is as it was made, every part of Qwen4's at wren in four bits; one made by the family's table now says so)
         assert_eq!(Parts::silent(Family::Qwen4, true, Layout::Int4).one(), Some(Layout::Int4));
         assert_eq!(Parts::silent(Family::NemotronH, true, Layout::Int4), Parts::of_family(Family::NemotronH, true, Layout::Int4));

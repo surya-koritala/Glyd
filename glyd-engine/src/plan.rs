@@ -2917,10 +2917,10 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
-    /// The layout of everything but the routed experts where the plan has it at another than the family's table says, for want of room (`sizing::rest_is_short`).
-    pub rest: Option<crate::weights::Layout>,
-    /// What everything but the routed experts would be in with another context on the same GPU, and the longest such context (`sizing::other_rest`): longer than the plan's in fewer bits, shorter in more.
-    pub rest_else: Option<(crate::weights::Layout, usize)>,
+    /// The table of the parts the plan has the model by, where that is not the family's own for want of room (`parts::steps`, `sizing::rest_is_short`).
+    pub rest: Option<crate::parts::Parts>,
+    /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
+    pub rest_else: Vec<(crate::parts::Parts, usize)>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -5320,9 +5320,12 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }) {
         v["parts"] = serde_json::json!(words);
         s += &format!("note: at this level {words}\n");
-        if let Some((other, ctx)) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| lp.rest_else) {
-            v["parts_else"] = serde_json::json!({"everything_else": crate::levels::name_of(other), "context": ctx});
-            s += &format!("note: with --context {ctx} everything but the routed experts is in {} on this GPU\n", crate::parts::bits(other));
+        let others = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map_or(&[][..], |lp| &lp.rest_else);
+        if !others.is_empty() {
+            v["parts_else"] = others.iter().map(|(t, ctx)| serde_json::json!({"parts": t.words(true), "context": ctx})).collect();
+        }
+        for (t, ctx) in others {
+            s += &format!("note: with --context {ctx} this GPU has {}\n", t.words(true).unwrap_or_default());
         }
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
@@ -6678,7 +6681,7 @@ pub mod sizing {
     /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`): what a coding agent's first message takes, its tools and rules among it.
     const REST_CTX: usize = 16384;
 
-    /// Whether the plan `short`, everything in the level's own layout (`parts::rest_when_short`), is taken before the plan `full`, by the family's table: where one GPU holds the whole model at `short` and
+    /// Whether the plan `short`, by the table of `parts::steps` that takes the least memory, is taken before the plan `full`, by one closer to the release: where one GPU holds the whole model at `short` and
     /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a context that is under the one a plan prefers to anything it could have for less, or under
     /// `REST_CTX` where `short` has more than a third more.
     fn rest_is_short(full: &LoadPlan, short: &LoadPlan) -> bool {
@@ -6693,14 +6696,23 @@ pub mod sizing {
         whole_on_one(a) && whole_on_one(b) && a.users == b.users && a.head.held().map(|h| h.guesses) == b.head.held().map(|h| h.guesses)
     }
 
-    /// The plan `p`, its rest in `rest` where that is not the family's table's, beside the one that was not taken, `other`, its rest in `layout`: which that is and its context (`LoadPlan::rest_else`), where
-    /// the context is all that a person chooses between them by.
-    fn other_rest(p: LoadPlan, rest: Option<Layout>, other: &LoadPlan, layout: Layout) -> LoadPlan {
-        let differs = same_but_context(&p, other)
-            && other.context >= crate::plan::PREFERRED_CTX
-            && (other.context > p.context) == rest.is_none()
-            && other.context != p.context;
-        LoadPlan { rest, rest_else: differs.then_some((layout, other.context)), ..p }
+    /// The plan to load of `all`, those of the tables of `parts::steps` in their order, each with what it was made of: the first that is not short beside the last (`rest_is_short`), with the others that a person
+    /// may have by asking for their context (`LoadPlan::rest_else`). Where none of them loads, what refuses the last.
+    fn step_of<T>(all: Vec<(crate::parts::Parts, Done<(T, LoadPlan)>)>) -> Done<(T, LoadPlan)> {
+        let least = all.last().and_then(|(_, r)| r.as_ref().ok()).map(|(_, p)| p.clone());
+        let taken = all.iter().position(|(_, r)| r.as_ref().is_ok_and(|(_, p)| least.as_ref().is_none_or(|l| p == l || !rest_is_short(p, l))));
+        let at = taken.unwrap_or(all.len() - 1);
+        let mut others: Vec<(crate::parts::Parts, usize)> = Vec::new();
+        if let Some(Ok((_, p))) = all.get(at).map(|x| &x.1) {
+            for (i, (t, r)) in all.iter().enumerate().filter(|x| x.0 != at) {
+                let Ok((_, o)) = r else { continue };
+                if same_but_context(p, o) && o.context >= crate::plan::PREFERRED_CTX && if i < at { o.context < p.context } else { o.context > p.context } {
+                    others.push((*t, o.context));
+                }
+            }
+        }
+        let (table, plan) = all.into_iter().nth(at).expect("a table");
+        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, ..p }))
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6825,7 +6837,7 @@ pub mod sizing {
                 tables: 0,
                 embed: 0,
                 rest: None,
-                rest_else: None,
+                rest_else: Vec::new(),
                 copies: 0,
             }
         }
@@ -7723,7 +7735,7 @@ pub mod sizing {
         level_at(a, model, name, layout, c, gen, packed, asked, 0, None)
     }
 
-    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and with what the family's table names no level for at `rest` where that is given (`parts::rest_when_short`).
+    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and by the table `rest` in the place of the family's where that is given (`parts::steps`).
     #[allow(clippy::too_many_arguments)]
     fn level_at(
         a: &Args,
@@ -7735,7 +7747,7 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
         part: usize,
-        rest: Option<Layout>,
+        rest: Option<crate::parts::Parts>,
     ) -> Done<LevelOf> {
         let tag = level_name(layout);
         let row = crate::support::row(crate::support::family_in(c, name)?);
@@ -7863,10 +7875,7 @@ pub mod sizing {
             None => None,
         };
         let family = if packed.is_some() { crate::parts::Parts::silent } else { crate::parts::Parts::of };
-        let (parts, of) = (
-            made.unwrap_or_else(|| rest.map_or_else(|| family(row.family, moe.is_some(), at), |l| family(row.family, moe.is_some(), at).with_rest(l))),
-            d.parts(),
-        );
+        let (parts, of) = (made.unwrap_or_else(|| rest.unwrap_or_else(|| family(row.family, moe.is_some(), at))), d.parts());
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
         // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
         let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));
@@ -8189,8 +8198,8 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
-        // (`rest`: what the family's table names no level for at another than its own, `rest_is_short`)
-        let level = |part: usize, rest: Option<Layout>| -> Done<LevelOf> {
+        // (`rest`: a table in the place of the family's, `step_of`)
+        let level = |part: usize, rest: Option<crate::parts::Parts>| -> Done<LevelOf> {
             let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, rest)?;
             lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
             lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
@@ -8198,7 +8207,7 @@ pub mod sizing {
         };
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
-        let planned = |rest: Option<Layout>| -> Done<(LevelOf, LoadPlan)> {
+        let planned = |rest: Option<crate::parts::Parts>| -> Done<(LevelOf, LoadPlan)> {
             let lv = level(0, rest)?;
             let p = plan(&lv)?;
             let (lv, p) = pass_for_several(a, lv, p, devs, plan);
@@ -8209,20 +8218,9 @@ pub mod sizing {
             }))
         };
         // (a saved directory holds what it says)
-        let short =
-            c.family().and_then(|f| crate::parts::rest_when_short(f, layout)).filter(|_| packed.is_none() && crate::tune!("GLYD_ENGINE_PARTS").is_none());
-        let (lv, p) = match (planned(None), short.map(|l| planned(Some(l)))) {
-            (Ok((at_full, full)), Some(Ok((lv, p)))) => {
-                let own = c.family().map_or(layout, |f| crate::parts::Parts::of(f, true, layout).at(crate::parts::Part::Other));
-                if rest_is_short(&full, &p) {
-                    (lv, other_rest(p, short, &full, own))
-                } else {
-                    (at_full, other_rest(full, None, &p, layout))
-                }
-            }
-            (Err(_), Some(least)) => least.map(|(lv, p)| (lv, LoadPlan { rest: short, ..p }))?,
-            (full, _) => full?,
-        };
+        let own = packed.is_some() || crate::tune!("GLYD_ENGINE_PARTS").is_some();
+        let steps = c.family().filter(|_| !own).map_or(Vec::new(), |f| crate::parts::steps(f, layout));
+        let (lv, p) = if steps.is_empty() { planned(None)? } else { step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect())? };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
@@ -8876,7 +8874,7 @@ pub mod sizing {
             tables: 0,
             embed: 0,
             rest: None,
-            rest_else: None,
+            rest_else: Vec::new(),
             copies: 0,
         }
     }
@@ -9989,7 +9987,7 @@ pub mod sizing {
             tables,
             embed: 0,
             rest: None,
-            rest_else: None,
+            rest_else: Vec::new(),
             copies: 0,
         })
     }
@@ -11207,7 +11205,7 @@ pub mod sizing {
             tables,
             embed: 0,
             rest: None,
-            rest_else: None,
+            rest_else: Vec::new(),
             copies: 0,
         })
     }
@@ -11730,7 +11728,7 @@ mod tests {
             tables: 0,
             embed: 0,
             rest: None,
-            rest_else: None,
+            rest_else: Vec::new(),
             copies: 0,
         }
     }

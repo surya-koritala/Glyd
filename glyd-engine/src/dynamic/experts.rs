@@ -403,7 +403,7 @@ pub struct Held<'a> {
     pub f8: Option<F8<'a>>,
     pub family: Option<crate::support::Family>,
     /// The layout of what the family's table names no level for, where the plan has it at another (`Placing::rest`).
-    pub rest: Option<Layout>,
+    pub rest: Option<crate::parts::Parts>,
     pub codebooks: Option<&'a Rc<crate::moe_hb::HbShared>>,
     pub codes: Option<crate::moe_cb::Codes<'a>>,
     /// The stored formats the model's description names (`Described::stored`), where the stage's loader reads a release by them: a matrix of the block
@@ -424,7 +424,7 @@ impl Held<'_> {
         }
         let table = |f| match (v7.is_some(), self.rest) {
             (true, _) => crate::parts::Parts::silent(f, true, level),
-            (false, Some(l)) => crate::parts::Parts::of(f, true, level).with_rest(l),
+            (false, Some(t)) => t,
             (false, None) => crate::parts::Parts::of(f, true, level),
         };
         self.family.map_or(level, |f| table(f).at(crate::parts::Part::Shared))
