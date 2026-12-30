@@ -293,7 +293,7 @@ fn word(l: Layout) -> &'static str {
 }
 
 /// The layout `l` as `Parts::words` says it.
-fn bits(l: Layout) -> String {
+pub(crate) fn bits(l: Layout) -> String {
     match l {
         Layout::Int6 => "six bits".to_string(),
         Layout::Int5 => "five bits".to_string(),

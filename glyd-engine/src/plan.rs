@@ -2919,6 +2919,8 @@ pub struct LoadPlan {
     pub embed: u64,
     /// The layout of everything but the routed experts where the plan has it at another than the family's table says, for want of room (`sizing::rest_is_short`).
     pub rest: Option<crate::weights::Layout>,
+    /// What everything but the routed experts would be in with another context on the same GPU, and the longest such context (`sizing::other_rest`): longer than the plan's in fewer bits, shorter in more.
+    pub rest_else: Option<(crate::weights::Layout, usize)>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -5315,6 +5317,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }) {
         v["parts"] = serde_json::json!(words);
         s += &format!("note: at this level {words}\n");
+        if let Some((other, ctx)) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| lp.rest_else) {
+            v["parts_else"] = serde_json::json!({"everything_else": crate::levels::name_of(other), "context": ctx});
+            s += &format!("note: with --context {ctx} everything but the routed experts is in {} on this GPU\n", crate::parts::bits(other));
+        }
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
     let release = std::path::Path::new(model);
@@ -6666,14 +6672,32 @@ pub mod sizing {
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
     }
 
+    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`): what a coding agent's first message takes, its tools and rules among it.
+    const REST_CTX: usize = 16384;
+
     /// Whether the plan `short`, everything in the level's own layout (`parts::rest_when_short`), is taken before the plan `full`, by the family's table: where one GPU holds the whole model at `short` and
-    /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a shorter context that is under the one a plan prefers to anything it could have for less.
+    /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a context that is under the one a plan prefers to anything it could have for less, or under
+    /// `REST_CTX` where `short` has more than a third more.
     fn rest_is_short(full: &LoadPlan, short: &LoadPlan) -> bool {
-        let as_good = whole_on_one(full)
-            && full.users == short.users
-            && full.head.held().map(|h| h.guesses) == short.head.held().map(|h| h.guesses)
-            && full.context >= short.context.min(crate::plan::PREFERRED_CTX);
+        let as_good = same_but_context(full, short)
+            && full.context >= short.context.min(crate::plan::PREFERRED_CTX)
+            && (full.context >= REST_CTX || full.context * 4 >= short.context * 3);
         whole_on_one(short) && !as_good
+    }
+
+    /// Whether both plans hold the whole model on one GPU, for as many users, with the same guesses of a draft head.
+    fn same_but_context(a: &LoadPlan, b: &LoadPlan) -> bool {
+        whole_on_one(a) && whole_on_one(b) && a.users == b.users && a.head.held().map(|h| h.guesses) == b.head.held().map(|h| h.guesses)
+    }
+
+    /// The plan `p`, its rest in `rest` where that is not the family's table's, beside the one that was not taken, `other`, its rest in `layout`: which that is and its context (`LoadPlan::rest_else`), where
+    /// the context is all that a person chooses between them by.
+    fn other_rest(p: LoadPlan, rest: Option<Layout>, other: &LoadPlan, layout: Layout) -> LoadPlan {
+        let differs = same_but_context(&p, other)
+            && other.context >= crate::plan::PREFERRED_CTX
+            && (other.context > p.context) == rest.is_none()
+            && other.context != p.context;
+        LoadPlan { rest, rest_else: differs.then_some((layout, other.context)), ..p }
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6798,6 +6822,7 @@ pub mod sizing {
                 tables: 0,
                 embed: 0,
                 rest: None,
+                rest_else: None,
                 copies: 0,
             }
         }
@@ -8180,7 +8205,14 @@ pub mod sizing {
         let short =
             c.family().and_then(|f| crate::parts::rest_when_short(f, layout)).filter(|_| packed.is_none() && crate::tune!("GLYD_ENGINE_PARTS").is_none());
         let (lv, p) = match (planned(None), short.map(|l| planned(Some(l)))) {
-            (Ok((_, full)), Some(Ok((lv, p)))) if rest_is_short(&full, &p) => (lv, LoadPlan { rest: short, ..p }),
+            (Ok((at_full, full)), Some(Ok((lv, p)))) => {
+                let own = c.family().map_or(layout, |f| crate::parts::Parts::of(f, true, layout).at(crate::parts::Part::Other));
+                if rest_is_short(&full, &p) {
+                    (lv, other_rest(p, short, &full, own))
+                } else {
+                    (at_full, other_rest(full, None, &p, layout))
+                }
+            }
             (Err(_), Some(least)) => least.map(|(lv, p)| (lv, LoadPlan { rest: short, ..p }))?,
             (full, _) => full?,
         };
@@ -8837,6 +8869,7 @@ pub mod sizing {
             tables: 0,
             embed: 0,
             rest: None,
+            rest_else: None,
             copies: 0,
         }
     }
@@ -9949,6 +9982,7 @@ pub mod sizing {
             tables,
             embed: 0,
             rest: None,
+            rest_else: None,
             copies: 0,
         })
     }
@@ -11157,6 +11191,7 @@ pub mod sizing {
             tables,
             embed: 0,
             rest: None,
+            rest_else: None,
             copies: 0,
         })
     }
@@ -11679,6 +11714,7 @@ mod tests {
             tables: 0,
             embed: 0,
             rest: None,
+            rest_else: None,
             copies: 0,
         }
     }

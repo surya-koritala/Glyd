@@ -644,6 +644,20 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     let roomy = fit_report(&crate::args::Args::from(["fit", &format!("{}:wren", dir.display()), "--machine", "a6000"].map(String::from)))
         .unwrap_or_else(|r| panic!("{}", r.what));
     assert!(roomy.json["parts"].as_str().is_some_and(|p| p.contains("six bits")), "{}", roomy.text);
+    // (a 24 GB card for one user of a server: six bits would leave less than a coding agent's first message takes, so everything is in four, and the context at which it is not is said and holds)
+    let desk = |more: &[&str]| {
+        let model = format!("{}:wren", dir.display());
+        let words = [&["fit", &model, "--machine", "rtx4090", "--users", "1"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{}", r.what))
+    };
+    let own = desk(&[]);
+    assert!(own.json["context"].as_u64().is_some_and(|n| n >= 16384), "{}", own.text);
+    assert!(own.json["parts"].as_str().is_some_and(|p| p.starts_with("everything in four bits")), "{}", own.text);
+    let least = own.json["parts_else"]["context"].as_u64().unwrap_or_else(|| panic!("{}", own.text));
+    assert!(own.text.contains(&format!("with --context {least} everything but the routed experts is in six bits")), "{}", own.text);
+    let closer = desk(&["--context", &least.to_string()]);
+    assert_eq!(closer.json["context"].as_u64(), Some(least), "{}", closer.text);
+    assert!(closer.json["parts"].as_str().is_some_and(|p| p.ends_with("everything else in six bits")), "{}", closer.text);
     assert_eq!(pools_hold(&mut lows, &c, 4, at("kv_bytes"), at("context") as usize, at("chunk") as usize), Some(true), "{}", f.text);
     let said = match fit("8") {
         Ok(f) => f.refusal.map(|r| r.what).unwrap_or_else(|| panic!("8 users planned: {}", f.text)),
