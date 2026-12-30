@@ -1082,6 +1082,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("gain"),
     DevFlag::value("gap-us"),
     DevFlag::value("gathers"),
+    DevFlag::switch("gguf"),
     DevFlag::value("gib"),
     DevFlag::value("given"),
     DevFlag::switch("glm"),
