@@ -100,6 +100,10 @@ is always needed. A model's routed experts are at `--level`. The line above keep
 a larger pack than plain wren, in which the matrices that every token goes through lose less. The pack says its table in `glyd.json`, and `run`
 and `serve` read it from there.
 
+A kind of part can be at penguin too, which keeps the release's own values: `--parts mlp=wren,rest=penguin`. The pack holds those matrices in
+16 bits, and `run` and `serve` pack them without loss as the model loads, so the pack is larger on the disk than on the GPU and takes longer to
+load.
+
 How close such a pack is to the release is measured as any level's is ([below](#what-each-costs)): make its card before you rely on it.
 
 ## What lossless means

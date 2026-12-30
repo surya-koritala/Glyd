@@ -1635,7 +1635,7 @@ impl HeadRoom {
     /// For a server of `users` sequences of `ctx` tokens whose steps take up to `beside` guesses.
     pub(crate) fn bytes(&self, users: usize, ctx: usize, beside: usize) -> u64 {
         let guesses = Guesses::ByHead { most: usize::MAX, beside };
-        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads), step_rows(users, Some(self.steps.guesses)));
+        let (rows, counted) = (step_rows(users, Some(guesses)).min(self.heads.max(users)), step_rows(users, Some(self.steps.guesses)));
         let of = |rows: usize| self.steps.rows_bytes(rows, self.steps.splits(ctx), false);
         let pass = self.pass(rows);
         let wider = StepRoom::parts(self.parts, rows.max(pass)).saturating_sub(StepRoom::parts(self.steps.heads, rows));
@@ -2118,7 +2118,7 @@ impl Dyn {
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
         // (a row a sample of the head: with drafts, more than a sequence each)
         // (and for a pass of a block draft model's whole blocks)
-        let head = self.head_room().min(head_rows(self.wide_steps()));
+        let head = self.head_room().min(BLOCK_ROWS);
         let whole = self.draft.as_ref().map_or(0, |x| super::block::pass_rows(&x.p.d, head));
         let rows = self.row_tabs_for(&group, windows.len(), users.max(head).max(whole), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
@@ -3625,12 +3625,6 @@ impl Dyn {
         Ok(())
     }
 
-    /// (a check's) Up to `n` sequences in a step from here on, a row each, before the step is made (`serve_rows`): a server holds 64 of them, and its steps are of more rows only by the guesses beside them.
-    #[cfg(feature = "dev")]
-    pub(crate) fn seqs_to(&mut self, n: usize) {
-        self.seqs_most = n.clamp(HEAD_ROWS, BLOCK_ROWS);
-    }
-
     /// Ready to be a scheduler's step for up to `users` sequences: the head's room for a row each, and as many more sequences as the GPU's free memory holds (the first is this one's). None where this
     /// engine runs one sequence only (a draft model, a stage of a split model, a description `add_seqs` refuses).
     pub fn serve_rows(&mut self, users: usize) -> Result<Option<usize>> {
@@ -3666,7 +3660,7 @@ impl Dyn {
         // (a step's sequences begin empty: what a reply before this left in the one sequence is not a scheduler's, which would find its first slot holding tokens)
         self.reset()?;
         // (no more than the plan's sequences, where a plan sized this engine: `take_plan`)
-        let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(self.seqs_most));
+        let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(BLOCK_ROWS));
         // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
         // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
         let guesses = match &self.lookup {
@@ -3674,7 +3668,7 @@ impl Dyn {
             _ if follows => Some(Guesses::ByHead { beside: self.head_beside(users), most: self.guess_rows_most() }),
             d => d.as_ref().map(|d| if d.looks_up().is_some() { Guesses::of(&self.big.d, self.few_rows_most()) } else { Guesses::Alone }),
         };
-        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.wide_steps() || self.seqs_most > HEAD_ROWS)));
+        let head = step_rows(users, guesses).min(self.chunk.min(head_rows(follows && self.wide_steps() || users > HEAD_ROWS)));
         if head > 1 {
             self.set_head_rows(head)?;
         }
@@ -3884,10 +3878,10 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 /// family). A pass of rows that all decode is one of few rows up to more of them where the engine's own few-row products are measured: `Dyn::few_rows_most`.
 pub(crate) const EXACT_ROWS: usize = 16;
 
-/// The most rows of a step whose logits are read (`Dyn::set_head_rows`), and those with a block draft model that follows the steps (`BLOCK_ROWS`).
+/// The most rows of a step whose logits are read (`Dyn::set_head_rows`) for up to as many sequences; those of more sequences, or with a block draft model that follows the steps, are `BLOCK_ROWS`.
 pub(crate) const HEAD_ROWS: usize = 64;
 
-/// The most rows of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
+/// The most rows of any step, twice the most sequences of a server (`sched::MAX_USERS`); and those of a step in which a block draft model's guesses ride: a whole block of 16 for each of 16 sequences. The guesses of a block are there whether a step checks them or not, so that one
 /// more costs its row in the step alone, and how many of them pay is chosen by the steps' times (`draft::ahead`). Past the rows a pass takes as few a row has the bits of a larger pass, as it has beside
 /// as many other sequences.
 pub(crate) const BLOCK_ROWS: usize = 256;

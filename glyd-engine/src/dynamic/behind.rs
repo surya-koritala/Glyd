@@ -930,6 +930,9 @@ mod tests {
         for (name, big, h) in &all {
             // (a block drafter makes no more guesses than its block has)
             let most = if block::front(h).is_some() { block::guesses_beside(big, h) } else { usize::MAX };
+            // (a server of more sequences than a step had rows for before has a row of logits for each of them)
+            let of = |users| HeadRoom::of(h, big, 2048).bytes(users, 4096, 0);
+            assert!(of(128) >= of(64) + 64 * 4 * h.vocab as u64, "{name}: {} bytes for 64 users, {} for 128", of(64), of(128));
             for guesses in [1, 3, 7, 15] {
                 let plain = HeadRoom::of(h, big, 2048);
                 let (room, deep) = (plain.clone().of_guesses(guesses), guesses.min(most));

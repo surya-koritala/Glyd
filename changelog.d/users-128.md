@@ -1,0 +1,1 @@
+- `glyd serve --users N` takes up to 128 requests at once on one GPU, where it stopped at 64. The plan counts the memory of every one of them, and where the GPU holds fewer it says how many; `glyd fit MODEL --users 128` says it before anything is loaded.

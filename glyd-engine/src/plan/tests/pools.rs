@@ -3,13 +3,42 @@
 
 use super::*;
 
-/// The rows a step's draws see fit the dynamic route's work many times over at the most users a step takes and the largest vocabulary of the dynamic route's families
-/// (Gemma 4's 262,144): 64 MiB of the 1.5 GiB the work holds.
+/// The rows a step's draws see fit the dynamic route's work many times over at 64 users and the largest vocabulary of the dynamic route's families (Gemma 4's 262,144): 64 MiB of the 1.5 GiB the work
+/// holds. A server of more users has work for each of them (`dynamic_work_for`), of which its row is a small part too.
 #[test]
 fn the_draws_rows_are_a_part_of_the_work() {
-    let most = draw_rows_bytes(262_144, crate::sched::MAX_USERS);
-    assert_eq!(most, 64 << 20);
-    assert!(most * 16 <= dynamic_work_of(0), "{most} of {}", dynamic_work_of(0));
+    let rows = |users: usize| draw_rows_bytes(262_144, users);
+    assert_eq!(rows(64), 64 << 20);
+    assert!(rows(64) * 16 <= dynamic_work_of(0), "{} of {}", rows(64), dynamic_work_of(0));
+    for users in [crate::sched::MAX_USERS, 2 * crate::sched::MAX_USERS] {
+        assert!((rows(users) - rows(64)) * 16 <= dynamic_work_for(users, 0) - dynamic_work_for(64, 0), "{users} users");
+    }
+}
+
+/// A server of more than 64 users is planned with a sequence and work for each: on a GPU that has the room it holds every one asked for, and on a smaller one it is refused in the plan's words, or its
+/// plan says how many it holds.
+#[test]
+fn a_server_of_128_users_is_counted_whole() {
+    let q35: serde_json::Value = serde_json::from_str(&fixture("qwen35_configs.json")).unwrap();
+    let dir = model_dir("many-users", "Qwen3.8-27B", &q35["Qwen/Qwen3.8-27B"].to_string());
+    let tag = format!("{}:wren", dir.to_str().unwrap());
+    for head in [&["--no-draft"][..], &[]] {
+        let plan = |machine: &str, users: usize| {
+            let users = users.to_string();
+            let words = [&["serve", &tag, "--machine", machine, "--context", "4096", "--users", &users], head].concat();
+            planned(&args(&words)).map(|p| p.plan.chosen.and_then(|c| c.load))
+        };
+        let of = |users: usize| plan("h100", users).ok().flatten().unwrap_or_else(|| panic!("no plan of {users} users"));
+        let (half, most) = (of(64), of(128));
+        assert_eq!([half.users, most.users], [64, 128], "{half:?} {most:?}");
+        assert!(most.kv > half.kv && most.gpu_total() <= most.free, "{half:?} {most:?}");
+        // (without a draft head, which is left out where so many contexts leave it no room, the engine's work grows with the users)
+        assert!(!head.contains(&"--no-draft") || half.work < most.work, "{half:?} {most:?}");
+        if let Ok(Some(small)) = plan("rtx4090", crate::sched::MAX_USERS) {
+            assert!(small.gpu_total() <= small.free && small.users <= crate::sched::MAX_USERS, "{small:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
 /// #1081: the dynamic route's work is what the executor took at its peak (`dynamic_work_for`), not a share of the GPU's free memory: on an L4,

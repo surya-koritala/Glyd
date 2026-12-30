@@ -92,7 +92,11 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
     let bound: Option<f64> = a.flag("kl").map(|b| b.parse().map_err(|_| Error(format!("--kl {b}: a number")))).transpose()?;
     let random = a.flag("dir").is_none();
     let o = match random {
-        true => DynOpts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 64usize)?, ..dyn_opts(level_layout(level)?) },
+        true => DynOpts {
+            ctx: a.num("ctx", 1024usize)?,
+            chunk: a.num("chunk", a.num("users", 64usize)?.clamp(64, crate::sched::MAX_USERS))?,
+            ..dyn_opts(level_layout(level)?)
+        },
         false => DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? },
     };
     let mut e = match sim {
@@ -129,16 +133,13 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
         }
         None => None,
     };
-    // (more sequences than a server holds, a row each: its own steps are of more than 64 rows only by the guesses beside them. Asked for, and not come to, is said, for a check that leaves such rows out says nothing of them)
+    // (steps of more than 64 rows asked for, and not come to, are said: a check that leaves such rows out says nothing of them)
     let users: usize = a.num("users", 64usize)?;
-    if users > 64 && between > 0 {
-        e.seqs_to(users);
-    }
     let Some((k, s)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 2 {
         return err(format!("{case}: {k} sequences"));
     }
-    if users > 64 && (between == 0 || k <= 64) {
+    if users > 64 && k <= 64 {
         return err(format!(
             "{case}: steps of more than 64 rows are not compared here: {k} sequences for {users}, and steps of 80, 96 and 112 rows are {} on this GPU and pack",
             if between > 0 { "on" } else { "off" }
@@ -323,8 +324,8 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
             }
         }
     }
-    // (past 64 rows, where a step is run in 80, 96, 112 or 128 of them: one set of bits again, whichever of the graphs runs it)
-    if between > 0 && k > 64 {
+    // (past 64 rows, where a step is run in 128 of them, or in 80, 96 or 112: one set of bits again, whichever of the graphs runs it)
+    if k > 64 {
         let (first, first_ch) = among(s, 65, 0)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&first).map(|(w, g)| (&w[..], &g[..])).collect();
         report(s, "65 rows a step, the row with 64 other sequences' rows, against alone", held(65), &pairs, &paired(&ref_ch, &first_ch), &|s| {
