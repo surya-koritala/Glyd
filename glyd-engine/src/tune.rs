@@ -19,6 +19,8 @@ const LONGER: f64 = 1.25;
 const BEHIND: f64 = 0.10;
 /// Rounds of one setup this far from their middle are said to be uneven.
 const UNEVEN: f64 = 0.10;
+/// The places of a server that is told nothing of them (`cli::users_of`).
+const PLACES: usize = 4;
 /// The most setups that are tried.
 const MOST: usize = 8;
 
@@ -76,7 +78,7 @@ impl Candidate {
 
 /// The setups to try, the one in use first (`now`), each once: with drafting and without, at the chat length in use and at the one the plan takes for it by itself; at the length at
 /// which the card holds the whole model; and in the level's other forms. `plan` says what a setup holds, as the server would load it; one it refuses is no setup.
-/// For so many people at once, places for each of them, and for half, the others waiting.
+/// Where it has fewer places than a server has by itself, those too. For so many people at once, places for each of them, and for half, the others waiting.
 pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String>) -> Result<Vec<Candidate>, String> {
     let mut now = now.clone();
     if let For::Many(n) = to {
@@ -84,7 +86,12 @@ pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String
     }
     let held = plan(&now)?;
     let at = |context: Option<usize>, no_draft: bool| Setup { context, no_draft, ..now.clone() };
-    let mut asked = vec![at(Some(held.context), !now.no_draft), at(None, !now.no_draft), at(None, now.no_draft)];
+    let mut asked = vec![at(Some(held.context), !now.no_draft)];
+    // (a server of one place is one that some models guess nothing on: as many places as a server has by itself, for one person's sake)
+    if !matches!(to, For::Many(_)) && held.users < PLACES {
+        asked.push(Setup { users: Some(PLACES), ..at(Some(held.context), false) });
+    }
+    asked.extend([at(None, !now.no_draft), at(None, now.no_draft)]);
     for context in held.whole_at.into_iter().chain(held.other_forms.iter().copied()) {
         asked.extend([at(Some(context), now.no_draft), at(Some(context), !now.no_draft)]);
     }
@@ -209,12 +216,19 @@ fn behind(i: usize, all: &[Candidate], came: &[Came]) -> bool {
     (0..all.len()).any(|j| j != i && leads(j))
 }
 
+/// The setups of `all` that hold what `on` holds have no guesses: its server said so.
+fn guesses_nothing(all: &mut [Candidate], on: &Candidate) {
+    all.iter_mut().filter(|c| serves(on, c)).for_each(|c| c.held.drafts = false);
+}
+
 /// Every setup of `all` served and timed in turns, for about `seconds`: what came of each that there was time for, and whether something else used the card meanwhile. The time is
 /// known once the first is done, and the last setups are left out where it is short. `say`: a line as each is done.
 fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnMut(String)) -> (Vec<Came>, bool) {
     let mut came: Vec<Came> = vec![Came::Speeds(Vec::new()); all.len()];
     let (mut n, mut busy, mut up, mut plain_only) = (all.len(), false, None, false);
     let first = bench.clock();
+    // (as they are named: a server may say that it guesses nothing, whatever it was asked)
+    let mut told_as = all.to_vec();
     let mut order: std::collections::VecDeque<(usize, bool)> = std::collections::VecDeque::from([(0, false)]);
     let (mut done, mut left): (usize, Vec<usize>) = (0, Vec::new());
     loop {
@@ -247,7 +261,10 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
             went = bench.serve(&all[of]);
             if went.is_ok() {
                 up = Some(of);
-                plain_only |= all[of].held.drafts && !bench.drafts();
+                if all[of].held.drafts && !bench.drafts() {
+                    plain_only = true;
+                    guesses_nothing(&mut told_as, &all[of]);
+                }
             }
         }
         let ready = bench.clock();
@@ -265,7 +282,7 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
             Ok(x) => format!("{x:.0} tokens a second"),
             Err(why) => why.clone(),
         };
-        say(format!("{done} of {}: {}: {told}", 2 * n, named(i, all)));
+        say(format!("{done} of {}: {}: {told}", 2 * n, named(i, &told_as)));
         match (speed, &mut came[i]) {
             (Ok(x), Came::Speeds(of)) => of.push(x),
             (Err(why), c) => {
@@ -742,6 +759,8 @@ struct Servers {
     /// What every server is started with besides its setup.
     base: Vec<(String, Option<String>)>,
     to: For,
+    /// The setups whose servers said that they guess nothing.
+    plain: Vec<Candidate>,
     up: Option<crate::bench::Tried>,
     /// The card's memory that others held as it began, in MiB.
     used: f64,
@@ -770,7 +789,11 @@ impl Bench for Servers {
         flags.push(("users".into(), Some(c.held.users.to_string())));
         flags.extend(c.setup.no_draft.then(|| ("no-draft".to_string(), None)));
         // (what the server said last is why)
-        self.up = Some(crate::bench::Tried::start(&self.model, &flags).map_err(|e| last_words(&e.msg))?);
+        let up = crate::bench::Tried::start(&self.model, &flags).map_err(|e| last_words(&e.msg))?;
+        if c.held.drafts && !up.drafts() {
+            self.plain.push(c.clone());
+        }
+        self.up = Some(up);
         Ok(())
     }
 
@@ -861,7 +884,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let merged = crate::config::resolve_with(&serve, file.clone(), &env, &crate::config::ident).map_err(bad)?.args;
     let number = |f: &str| merged.flag(f).and_then(|v| v.trim().parse::<usize>().ok());
     let set = number("context").or(number("ctx"));
-    let now = Setup { context: set, users: Some(number("users").unwrap_or(4)), no_draft: merged.has("no-draft") };
+    let now = Setup { context: set, users: Some(number("users").unwrap_or(PLACES)), no_draft: merged.has("no-draft") };
     if merged.has("offline") {
         crate::net::set_offline();
     }
@@ -898,10 +921,14 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let start = crate::plan::last_start(&fit.pos[1], &first.level, &card);
     let reckoned = start.map_or(minutes, |s| ((starts(servers(&all)) as f64 * (s + 2.0) + all.len() as f64 * 20.0) / 60.0).min(minutes));
     eprintln!("{}", before(all.len(), &short_card(&card), reckoned));
-    let mut servers = Servers { model, base: base.flags.clone(), to, up: None, used: others.used_mib, began: std::time::Instant::now() };
+    let mut servers = Servers { model, base: base.flags.clone(), to, up: None, plain: Vec::new(), used: others.used_mib, began: std::time::Instant::now() };
     let (came, busy) = run(&all, minutes * 60.0, &mut servers, &mut |l| eprintln!("  {l}"));
+    let plain = std::mem::take(&mut servers.plain);
     drop(servers);
-    let all = &all[..came.len()];
+    let mut all = all;
+    all.truncate(came.len());
+    plain.iter().for_each(|on| guesses_nothing(&mut all, on));
+    let all = &all[..];
     // (the plan's next figures are by what one person's replies came to, those not guessed ahead)
     if to == For::Chat && !busy {
         for (c, x) in all.iter().zip(&came).filter(|(c, _)| !c.held.drafts) {
@@ -1007,7 +1034,7 @@ mod tests {
             return Err("does not fit".into());
         }
         let whole = context <= 12_288;
-        let users = s.users.unwrap_or(1);
+        let users = s.users.unwrap_or(PLACES);
         Ok(Held { users, whole, whole_at: (!whole).then_some(12_288), other_forms: vec![9_216], ..held(context, !s.no_draft) })
     }
 
@@ -1026,6 +1053,10 @@ mod tests {
         assert_eq!(setups(&Setup::default(), For::Chat, &plain).unwrap().len(), 1);
         // (what the plan refuses is no setup; the one in use refused is the refusal)
         assert_eq!(setups(&Setup { context: Some(50_000), ..Setup::default() }, For::Chat, &plan), Err("does not fit".into()));
+        // (one place now: four too, with guesses)
+        let one = setups(&Setup { users: Some(1), no_draft: true, ..Setup::default() }, For::Code, &plan).unwrap();
+        assert!(one[0].held.users == 1 && one.iter().any(|c| c.held.users == 4 && c.held.drafts && !c.setup.no_draft), "{one:?}");
+        assert!(all.iter().all(|c| c.held.users == 4));
         // (many at once: places for all, and for half of them)
         let many = setups(&Setup::default(), For::Many(9), &plan).unwrap();
         assert!(many.len() <= MOST && many[0].held.users == 9 && many.iter().any(|c| c.held.users == 5), "{many:?}");
@@ -1183,6 +1214,10 @@ mod tests {
         let mut b = fake();
         let (came, _) = run(&both[2..], 600.0, &mut b, &mut |_| {});
         assert_eq!((b.log.join(", ").as_str(), &came[1]), ("serve 2, visit 2, visit 2 again", &Came::Speeds(vec![])));
+        // (and named so)
+        let (mut said, four) = (vec![], cand(Held { users: 4, ..held(2000, true) }));
+        run(&[cand(Held { users: 1, ..held(2000, true) }), four], 600.0, &mut fake(), &mut |l| said.push(l));
+        assert!(said[0].contains("one person at a time") && !said[0].contains("drafting on"), "{said:?}");
         let c = choose(&both[2..], &came, None, false);
         assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There is nothing to try against what you have now"));
         // (one that fails is not started again, and does not end the rest; the one after it starts its own server)
