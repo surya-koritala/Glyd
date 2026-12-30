@@ -1974,6 +1974,7 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", root.display()), "");
     std::fs::create_dir_all(parent).map_err(io)?;
     let bytes: u64 = r.outs.iter().map(|o| o.shape.iter().product::<u64>() * 2).sum();
+    crate::store::clear_unfinished(parent);
     if let Some(free) = hub::disk_free(parent).filter(|f| *f < bytes) {
         return Err(Refusal::new(
             format!("{label}: its weights decoded take {:.1} GB, and {} has {:.1} GB free", bytes as f64 / 1e9, parent.display(), free as f64 / 1e9),

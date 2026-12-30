@@ -1,0 +1,1 @@
+- What a stopped run left of a quantized checkpoint's 16-bit copy is removed from the cache when the next copy is made.
