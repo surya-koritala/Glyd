@@ -4258,6 +4258,9 @@ pub(crate) fn exact_options(
     probed: bool,
     positions: f64,
 ) -> Option<(Vec<Candidate>, Vec<crate::ui::Refusal>)> {
+    // (a cluster's machines as the daemons give them (`--machine`), planned as `--cluster`'s: `sizing::marked`)
+    let clustered = (machine.name == CLUSTER_NAME && !a.has("cluster")).then(|| a.with(&["cluster"], String::new()));
+    let a = clustered.as_ref().unwrap_or(a);
     let (main, target, devs, reach) = sizing_inputs(a, machine, probed)?;
     let tries: Vec<&'static str> = match level {
         Some(l) => vec![l],
@@ -7971,7 +7974,7 @@ pub mod sizing {
             steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk).of_server(served(a)), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
             longer: if layout == Layout::Hummingbird { None } else { pass_more(&d, &low, lossy.chunk, longer_head) },
             wider: 0,
-            layers: Some(LayerBytes { whole, dense, ram, ram_refused, embed: embedding, head: head_bytes, low }),
+            layers: Some(LayerBytes { whole, dense, ram, ram_refused, embed: embedding, head: head_bytes, low: marked(a, low) }),
             tables,
             tower: tower_gpu,
             embed,
@@ -10227,7 +10230,7 @@ pub mod sizing {
         wider: u64,
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users)
-        let low = lowered(name, c, ctx + DYN_CHUNK + 16)?;
+        let low = marked(a, lowered(name, c, ctx + DYN_CHUNK + 16)?);
         let bf16 = Some(crate::dynamic::SeqRoom::of(&low, ctx, DYN_CHUNK));
         let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
             size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider, &low, seq, pages)
@@ -10242,6 +10245,15 @@ pub mod sizing {
             (b, _) => b,
         }
         .map(|p| with_notes(a, p, &low, &[]))
+    }
+
+    /// The description `low` as a plan counts its sequences: where the plan is for a cluster's machines (`a`: `--cluster`), each recurrent state twice, for a stage there
+    /// keeps a session's states a second time as they were at its mark (`Dyn::stage_seqs`), which the stages of one computer do not.
+    fn marked(a: &Args, mut low: crate::dynamic::ModelDesc) -> crate::dynamic::ModelDesc {
+        if a.has("cluster") {
+            low.states.iter_mut().for_each(|s| *s *= 2);
+        }
+        low
     }
 
     /// The description of the model `c` lowered as the dynamic route's loaders lower it, for `max_pos` positions (`split::lowered_of`), or the refusal of the

@@ -17,6 +17,10 @@ impl Dyn {
         if together && pages_all(&self.big.d) && paging_asked() {
             self.stage_pools(sessions)?;
         }
+        // (each session's states a second time, as they were at its mark: `StageEngine::mark`)
+        if !self.states.is_empty() && !super::super::super::keeps_prompt(&self.big.d) && super::super::super::tp::comm().is_none() {
+            self.mark_room(sessions)?;
+        }
         self.add_seqs(sessions.saturating_sub(1))?;
         if together {
             self.capture_steps()?;

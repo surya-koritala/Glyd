@@ -23,6 +23,11 @@ pub(crate) struct StageRow {
 }
 
 impl Dyn {
+    /// The bytes of the sequences' states at their marks (`mark_room`).
+    pub(crate) fn mark_bytes(&self) -> u64 {
+        self.snaps.iter().flatten().map(|b| b.bytes as u64).sum()
+    }
+
     /// Whether the rows of several sequences run in one pass on this stage: every operation takes a pass over several, and every row has the bits of its own pass
     /// there (`rows_exact`).
     fn steps_together(&self) -> bool {
