@@ -6,7 +6,9 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
-## v0.46.0 — 2026-12-30
+## v0.46.1 — 2026-12-30
+
+(v0.46.0 was tagged and never published: the page of Glyd Code had no recorded checksum. This is the same release with it.)
 
 - A plain completion's `top_logprobs` lists the token itself beside the likeliest ones, as OpenAI's API and vLLM do, also where it is not one of them.
 - The guide has a page with the commands to score a model with lm-evaluation-harness and Inspect, so you can check a level's quality with a tool you know.
