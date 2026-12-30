@@ -1737,10 +1737,23 @@ pub(crate) mod tests {
         mock_with(files)
     }
 
+    /// A port that is this test's at both addresses that `localhost` may stand for: 127.0.0.1 and, where the computer has it, [::1]. The two have ports of their own, so
+    /// another server at [::1] (a test beside this one has one that answers 404 to everything) may have this one's number, and then gets what is sent to `localhost`.
+    fn both_of_localhost() -> (TcpListener, u16, Option<TcpListener>) {
+        loop {
+            let four = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = four.local_addr().unwrap().port();
+            match TcpListener::bind(("::1", port)) {
+                Ok(six) => return (four, port, Some(six)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(_) => return (four, port, None),
+            }
+        }
+    }
+
     /// The Hub in miniature with these files as the repo org/model's.
     pub(crate) fn mock_with(files: Vec<(String, Vec<u8>)>) -> (Mock, Hub, PathBuf) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (listener, port, six) = both_of_localhost();
         let m = Mock {
             port,
             log: Arc::new(Mutex::new(Vec::new())),
@@ -1753,8 +1766,13 @@ pub(crate) mod tests {
         };
         let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
         let (about, closed) = (m.about.clone(), m.closed.clone());
+        let (tx, came) = std::sync::mpsc::channel();
+        for l in std::iter::once(listener).chain(six) {
+            let tx = tx.clone();
+            std::thread::spawn(move || l.incoming().flatten().try_for_each(|s| tx.send(s)));
+        }
         std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
+            for s in came {
                 let mm = Mock {
                     port,
                     log: log.clone(),
@@ -1793,6 +1811,18 @@ pub(crate) mod tests {
         let gone = Entry { path: "not-there.safetensors".to_string(), ..e.clone() };
         assert_eq!(hub.rate(&remote, &gone, Duration::from_millis(200)), None);
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "{}", dir.display());
+    }
+
+    /// Nobody else can listen where `localhost` leads with this server's port.
+    #[test]
+    fn the_miniature_hub_has_its_port_at_both_addresses_of_localhost() {
+        let (m, hub, dir) = mock();
+        for at in ["127.0.0.1", "::1"] {
+            assert!(TcpListener::bind((at, m.port)).is_err(), "{at}");
+        }
+        let remote = hub.list("org/model", "main").unwrap();
+        hub.fetch(&remote, &wanted(&remote), &|_, _| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1316: what a download makes loses only the group's and others' write, never gains a
