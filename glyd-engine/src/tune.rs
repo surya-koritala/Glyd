@@ -1120,7 +1120,7 @@ mod tests {
         let no_draft = ("no_draft", "false".to_string());
         assert_eq!(keys(&all[1], &all[0], None), [("level", "wren".to_string()), ("context", "17280".into()), no_draft.clone()]);
         // (what loads by itself is not written, and so is not held there from then on)
-        assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), [no_draft.clone()]);
+        assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), std::slice::from_ref(&no_draft));
         assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
         let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c);
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
