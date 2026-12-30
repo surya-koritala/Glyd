@@ -18,6 +18,10 @@ pub const FROM: usize = 65;
 /// Of 304 products measured on an H100 PCIe (21 shapes of 2 to 118 million weights, 65 to 2,048 rows, four layouts) this border gave nine to the one that was clearly the slower.
 const LEAST: usize = 1_800_000_000;
 
+/// The fewest weights of a matrix that takes this product where one tile of 160 or 176 rows holds the pass and one of 128 does not (`one_tile`), whatever the work: those of `FED_LEAST`, by whose tiles the same matrices have a step's rows
+/// up to 128. A step of more rows runs in 144, 160 or 176 (`Dyn::steps_between`), and by the work alone a matrix of ten million weights would go back to the library's product there.
+const ONE_LEAST: usize = FED_LEAST;
+
 /// A block's threads, and the outputs it multiplies (kernels/dense_hopper.cu: `Form`; those of a tall tile are its own, `Tile::outputs`).
 const THREADS: u32 = 384;
 const OUTPUTS: usize = 256;
@@ -317,8 +321,33 @@ struct FedTiles {
     uneven: bool,
     /// For four, five and six bits those of an LM head's rows, by `FED_HEADS`: the sums as they are.
     heads: [[ByArgs<ArgsOf<crate::kt::fedhead64l6>>; FED_HEADS.len()]; 3],
-    /// Whether the rows that only make guesses have them (`fed_head_takes`), as they do. GLYD_ENGINE_HEAD_FED=0 (a development build's) leaves them to the tile that all processors share.
-    guesses: bool,
+    whose: HeadRows,
+}
+
+/// Whose rows a head makes by those tiles (`fed_head_takes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadRows {
+    Nobodys,
+    /// Those that only make guesses, a draft head's or a draft model's.
+    Guesses,
+    /// The model's own too, whose sums are then others in their last bits than by the tile that all processors share.
+    All,
+}
+
+impl HeadRows {
+    /// The guesses', unless a development build's GLYD_ENGINE_HEAD_FED says 0, nobody's, or 1, all.
+    fn asked(word: Option<&str>) -> HeadRows {
+        match word {
+            Some("0") => HeadRows::Nobodys,
+            Some("1") => HeadRows::All,
+            _ => HeadRows::Guesses,
+        }
+    }
+
+    /// Whether they are so; `guess`: they only make guesses.
+    fn take(self, guess: bool) -> bool {
+        self == HeadRows::All || guess && self == HeadRows::Guesses
+    }
 }
 
 impl FedTiles {
@@ -359,7 +388,7 @@ impl FedTiles {
             runs,
             uneven: is("fed-uneven"),
             heads,
-            guesses: crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref() != Some("0"),
+            whose: HeadRows::asked(crate::tune!("GLYD_ENGINE_HEAD_FED").as_deref()),
         }))
     }
 
@@ -496,14 +525,14 @@ pub(crate) fn measured(cc: (i32, i32), sms: i32) -> bool {
 }
 
 /// The tile (`TILES`) of a product of `m` rows by a matrix of `rows` rows and `cols` columns: the one that holds them in the fewest tiles, the smallest of those. By the smallest one alone for a matrix under 20 million
-/// weights, whose shares a processor are short: there the larger ones were no faster. `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
+/// weights, whose shares a processor are short: there the larger ones were no faster, but where one of them holds what would else be two tiles (`one_tile`). `kinds`: how many of the tiles the layout has. In place of that one the tall tile, where the layout has it, if tall tiles have no more
 /// room for rows than those would (or than the smallest's: `TALL_TWO`), for a tile costs its whole time however few rows it holds; not for a large matrix (`TALL_LARGE`), nor for more inputs than the GPU's cache has room for
 /// (`TALL_INPUTS`), of which a small matrix takes the tile that reads them the least often.
 fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     let (small, long) = (rows * cols < 20_000_000, m * cols > TALL_INPUTS);
     let wide = match small {
         true if kinds > TALL && long => CLUSTERED,
-        true => 0,
+        true => (0..kinds.min(TALL)).find(|&i| one_tile(m) && m <= TILES[i].rows).unwrap_or(0),
         false => (0..kinds.min(TALL)).min_by_key(|&i| (m.div_ceil(TILES[i].rows), i)).unwrap_or(0),
     };
     let room = |i: usize| m.next_multiple_of(TILES[i].rows);
@@ -519,6 +548,18 @@ fn tile(rows: usize, cols: usize, m: usize, kinds: usize) -> usize {
     } else {
         wide
     }
+}
+
+/// Whether passes of 129 to 176 rows go by one tile of 160 or 176 whatever the matrix (`one_tile`), and steps of so many rows have graphs of their own (`Dyn::steps_between`): only where a development build asks for it
+/// (GLYD_ENGINE_ROWS_BETWEEN=176, or 1). Their rows have other last bits than in 192 rows, and the replies made with them are still to be read. The unit tests hold the choice as it is with them.
+pub(crate) fn past_128() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ASKED.get_or_init(|| crate::tune!("GLYD_ENGINE_ROWS_BETWEEN").is_some_and(|v| v == "176" || v == "1"))
+}
+
+/// Whether a pass of `m` rows is held by one tile of 160 or 176 rows and not by one of 128, where such passes are made of it (`past_128`).
+fn one_tile(m: usize) -> bool {
+    past_128() && (TILES[0].rows + 1..=TILES[CLUSTERED].rows).contains(&m)
 }
 
 /// The same with the pairs of tall tiles, for a matrix in layout `l` of `SHARED`'s: in the exact one, and in the others for one tile of a large matrix, they stand in for the tile that `tile` names where theirs have no more room
@@ -543,7 +584,8 @@ fn tiles_of(i: usize, rows: usize, m: usize) -> usize {
 pub(crate) fn enough(rows: usize, cols: usize, m: usize, exact: bool) -> bool {
     let (from, least) = if exact { (LOSSLESS_FROM, LOSSLESS_LEAST) } else { (FROM, LEAST) };
     let i = tile(rows, cols, m, kinds(exact));
-    m >= from && rows * cols * m >= least && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
+    let work = rows * cols * m >= least || !exact && one_tile(m) && rows * cols >= ONE_LEAST;
+    m >= from && work && tiles_of(i, rows, m) * TILES[i].cluster as usize <= COUNTS
 }
 
 /// The tiles a layout has.
@@ -914,7 +956,7 @@ impl DenseHopper {
 
     /// Whether a head's launch of `m` rows by `w` is `run_head`; `guess`: its rows only make guesses.
     pub fn takes_head_fed(&self, w: &Pack, m: usize, guess: bool) -> bool {
-        guess && self.fed.as_ref().is_some_and(|t| t.guesses) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
+        self.fed.as_ref().is_some_and(|t| t.whose.take(guess)) && self.runs_head(w, m) && layout(w).is_some_and(|(l, _)| FED_HEADS_FASTER[l])
     }
 
     /// Whether `run_head` can make a head's `m` rows by `w`, whatever they are for.
@@ -1098,7 +1140,8 @@ mod tests {
             assert_eq!([128, 176, 177, 256, 257, 449, 512, 1024].map(of), [128, 176, 256, 256, 160, 160, 176, 176], "{rows} x {cols}");
         }
         let of = |m| TILES[tile(3840, 4096, m, TILES.len())].rows;
-        assert_eq!([115, 128, 129, 256, 257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 128, 128, 256, 256, 256, 256, 176]);
+        assert_eq!([115, 128, 129, 160, 161, 176, 177, 256].map(of), [128, 128, 160, 160, 176, 176, 256, 256]);
+        assert_eq!([257, 384, 385, 512, 1024, 2048, 4096].map(of), [128, 128, 256, 256, 256, 256, 176]);
         // (a small one's many rows by many columns: past the inputs that the cache holds, the tile that reads them the least often)
         let of = |m| TILES[tile(2560, 6144, m, TILES.len())].rows;
         assert_eq!([512, 1024, 1464, 1465, 2048].map(of), [256, 256, 256, 176, 176]);
@@ -1110,6 +1153,20 @@ mod tests {
         let of = |m| TILES[tile(30720, 3840, m, LOSSLESS_TILES)].rows;
         assert_eq!([129, 160, 161, 256, 257, 352, 448, 512, 1024, 2048].map(of), [160, 160, 128, 128, 160, 128, 160, 128, 160, 160]);
         assert!(TILES[..LOSSLESS_TILES].iter().all(|t| t.cluster == 1));
+    }
+
+    /// A step's rows past 128 that one tile holds: by matrices of eight million weights and more, whatever the work; those past 176 and up to 128 by the work, as before.
+    #[test]
+    fn one_tile_of_a_step_past_128_rows_takes_the_matrices_that_a_smaller_step_has() {
+        for (rows, cols) in [(4608, 2688), (2688, 4096), (3712, 2688), (2688, 3712)] {
+            for m in 129..=176 {
+                assert!(enough(rows, cols, m, false), "{rows} x {cols}, {m} rows");
+                assert_eq!(TILES[tile(rows, cols, m, TILES.len())].rows, if m <= 160 { 160 } else { 176 });
+            }
+            assert!([128, 177].iter().all(|&m| enough(rows, cols, m, false) == (rows * cols * m >= LEAST)), "{rows} x {cols}");
+            assert!(!enough(rows, cols, 129, true));
+        }
+        assert!(![129, 176].iter().any(|&m| enough(1536, 4096, m, false)));
     }
 
     /// Which passes of 177, 256, 257, 512, 768, 1,024, 1,536, 2,048 and 4,096 rows take the pairs of tall tiles in the exact layout, by matrix.
@@ -1327,7 +1384,8 @@ mod tests {
         let from = |rows, cols| (1..=4096).find(|&m| enough(rows, cols, m, false));
         assert_eq!(
             [from(30720, 3840), from(8192, 3840), from(3840, 4096), from(2688, 4096), from(512, 4096)],
-            [Some(65), Some(65), Some(115), Some(164), Some(859)]
+            // (the fourth by one tile of 160 or 176 rows, whatever its work)
+            [Some(65), Some(65), Some(115), Some(129), Some(859)]
         );
     }
 
@@ -1534,6 +1592,9 @@ mod tests {
             assert!(rows.div_ceil(FED_OUTPUTS) * (cols / 64) * fed_blocks(132, rows, cols) as usize <= u32::MAX as usize);
         }
         assert_eq!(FED_HEADS[..], FED_TILES[..FED_HEADS.len()]);
+        // Whose rows: the guesses' as it comes.
+        let whose = |word| [true, false].map(|guess| HeadRows::asked(word).take(guess));
+        assert_eq!([None, Some("0"), Some("1")].map(whose), [[true, false], [false; 2], [true; 2]]);
         for (rows, cols) in [(64usize, 64usize), (512, 1024), (3840, 4096), (30720, 3840), (3840, 15360), (248_320, 2560)] {
             for sms in [114, 132] {
                 let (stages, n) = (rows.div_ceil(FED_OUTPUTS) * (cols / 64), fed_blocks(sms, rows, cols) as usize);
