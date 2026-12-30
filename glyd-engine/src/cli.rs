@@ -3168,15 +3168,22 @@ fn as_stored(name: &str, dir: &Path) -> String {
 
 /// What a run says of a GGUF whose blocks are held as the file has them (src/gguf_held.rs), with what is held, what is unpacked and why, and the memory of each; None of any other.
 fn held_words(name: &str, layout: Layout, dir: &Path) -> Option<String> {
-    held_words_of(name, layout, dir, false)
+    held_words_of(name, layout, dir, false, None)
 }
 
-/// `held_words`; `apart`: of a plan with its experts in the computer's memory.
-fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool) -> Option<String> {
+/// `held_words`; `apart`: of a plan with its experts in the computer's memory; `context`: the plan's tokens, where nobody named them.
+fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: Option<usize>) -> Option<String> {
     let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
     let typed = crate::plan::typed_name(&dir.to_string_lossy());
     let faster = ModelConfig::load(dir).ok().and_then(|c| crate::gguf_held::faster(&typed, &c));
-    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(faster).map(|l| format!("  {l}")).collect();
+    // (less than a coding agent's first message takes: `fit` says which level has more, and what that costs)
+    let short = context.filter(|&c| c < crate::plan::sizing::REST_CTX).map(|c| {
+        format!(
+            "There is room for {c} tokens of context as the file has it. `glyd fit {}` says which level has more, and what that costs.",
+            levels::split_tag(&typed).0
+        )
+    });
+    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(faster).chain(short).map(|l| format!("  {l}")).collect();
     Some(format!("{name} runs as its GGUF file has it: nothing is packed, and every start reads the file.\n{}", lines.join("\n")))
 }
 
@@ -4660,7 +4667,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
-    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0) {
+    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, Some(plan.context).filter(|_| !a.has("context") && !a.has("ctx"))) {
         ui.borrow_mut().line(&own);
     }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)

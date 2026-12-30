@@ -12,6 +12,7 @@ use crate::ffi::{err, Error, Result, Words};
 use crate::gguf::{bf16_nearest, f16_to_f32, File, Gguf};
 use crate::gguf_arch::{Out, Values};
 use crate::gguf_quant::{self as quant, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, Q2_K, Q3_K, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0};
+use crate::support::Family;
 use crate::weights::{member_rows, Item, Packed, ZERO_ROWS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -635,16 +636,30 @@ pub(crate) fn lossless(level: crate::weights::Layout) -> bool {
     matches!(level, crate::weights::Layout::Tiered | crate::weights::Layout::Twelve)
 }
 
-/// What a level that packs costs a file that is rounded already: of 100 next words after the same text, those that are the file's own likeliest one (granite 4.2 3B, Q4_K_M, 192 places of four texts, 2026-12-30:
-/// 93.2%, 79.7% and 76.6%; as the file has it 100%). None for a level that was not measured.
-pub(crate) fn again(level: &str) -> Option<String> {
-    let same = match level {
-        "kestrel" => 93,
-        "linnet" => 80,
-        "wren" => 77,
-        _ => return None,
-    };
-    Some(format!("{level} rounds this file's values a second time: with one Q4_K_M file that was measured, the likeliest next word was the file's own at {same} of 100 places"))
+/// What a level that packs a file's values again was measured to cost: of a file of the family, or of any that has no figures of its own (granite 4.2 3B, Q4_K_M); the level; the KL divergence of the next word
+/// from the file's own; and of 100 places those whose likeliest next word is the file's (`glyd-engine quality`: 192 places of four texts, 2026-12-30).
+const AGAIN: [(Option<Family>, &str, f64, u32); 3] = [(None, "kestrel", 0.015, 93), (None, "linnet", 0.106, 80), (None, "wren", 0.275, 77)];
+
+/// The divergence up to which a level is close to the file: one is taken in the file's place, for its room, only where it is known to be.
+const CLOSE: f64 = 0.1;
+
+/// What `level` was measured to cost a file of `family`: its own figures, else any file's.
+fn measured(family: Option<Family>, level: &str) -> Option<(f64, u32)> {
+    let of = |f: Option<Family>| AGAIN.iter().find(|x| x.0 == f && x.1 == level).map(|x| (x.2, x.3));
+    family.and_then(|f| of(Some(f))).or_else(|| of(None))
+}
+
+/// Whether `level` is known to be close to a file of `family` that it packs again.
+pub(crate) fn close(family: Option<Family>, level: &str) -> bool {
+    measured(family, level).is_some_and(|m| m.0 <= CLOSE)
+}
+
+/// That cost in words; None for a level that was not measured.
+pub(crate) fn again(family: Option<Family>, level: &str) -> Option<String> {
+    let (_, same) = measured(family, level)?;
+    Some(format!(
+        "{level} rounds this file's values a second time: with a file that was measured, the likeliest next word was the file's own at {same} of 100 places"
+    ))
 }
 
 /// The level of a file's faster form: the one whose codes are closest to the file's values. The lower ones are faster still and round what is rounded already much further away.

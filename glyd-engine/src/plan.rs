@@ -1743,6 +1743,8 @@ pub const HIT_EXPONENT: f64 = 0.23;
 pub const HIT_MEASURED: (f64, f64) = (0.29, 0.25);
 /// Why `fit` gives no speed for a plan whose GPUs hold whole experts (`--wide-experts`).
 pub const WIDE_UNMODELLED: &str = "whole experts over a group's GPUs have not been measured";
+/// Why `fit` gives no speed for a mixture's GGUF that is held as the file has it: Qwen 4 on an L4 (2026-12-30) made 37 tokens a second where the planner's figures said 8.
+pub const HELD_UNMODELLED: &str = "a mixture's GGUF as the file has it has not been measured on enough GPUs for a figure";
 /// Why `fit` gives no speed for a level whose experts the GPU does not hold are copied to it as they are read (`Placement::ExpertsInRam::copied`):
 /// the planner's figures are the computing host's. Nemotron 3.5 Bolt on an RTX 4080 SUPER (2026-12-04) made 21 to 40 tokens a second at wren and
 /// linnet, 1.08 and 1.31 MiB copied an expert read, where those figures said 60 and 55.
@@ -3737,11 +3739,11 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
 }
 
 /// The option taken in the place of a GGUF as the file has it (the lossless level's of `options`), where that leaves a user less than `sizing::REST_CTX` tokens and another level has them: the first that the
-/// ladder takes of those. None where the file as it is has them, or nothing has.
-fn roomier_than_own(options: &[Candidate], max_ctx: usize) -> Option<Candidate> {
+/// ladder takes of those that are known to be close to the file (`close`): a short true answer is better than a long other one. None where the file as it is has them, or nothing such has.
+fn roomier_than_own(options: &[Candidate], max_ctx: usize, close: &dyn Fn(&str) -> bool) -> Option<Candidate> {
     let least = sizing::REST_CTX.min(max_ctx);
     let own = options.iter().find(|o| o.level == "penguin" && o.placement.is_some())?;
-    let roomy: Vec<Candidate> = options.iter().filter(|o| o.context >= least).cloned().collect();
+    let roomy: Vec<Candidate> = options.iter().filter(|o| o.context >= least && close(o.level)).cloned().collect();
     (own.context < least).then(|| choose(&roomy, max_ctx)).flatten()
 }
 
@@ -4761,7 +4763,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let pick: Vec<Candidate> = options.iter().filter(|o| !(unmade && o.level == "hummingbird")).cloned().collect();
         // (a GGUF whose blocks are held as the file has them)
         let own = level.is_none() && context.is_none() && goal == Goal::Quality && crate::gguf_held::of(std::path::Path::new(model)).is_some();
-        p.chosen = own.then(|| roomier_than_own(&pick, max_ctx)).flatten().or_else(|| choose_for(&pick, max_ctx, goal));
+        p.chosen = own
+            .then(|| roomier_than_own(&pick, max_ctx, &|l| crate::gguf_held::close(config.family(), l)))
+            .flatten()
+            .or_else(|| choose_for(&pick, max_ctx, goal));
         p.options = options;
         p.notes.retain(|n| !n.starts_with("nothing fits"));
         if p.chosen.is_none() {
@@ -4787,6 +4792,12 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     for o in p.options.iter_mut().chain(p.chosen.as_mut()).filter(|o| !ran.contains(&o.level) && o.unmodelled.is_none()) {
         if matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. })) {
             o.unmodelled = Some(COPIED_UNMODELLED);
+        }
+    }
+    // (and a mixture's GGUF as the file has it: the class's time for a layer of experts is not that form's)
+    if sh.is_moe() && crate::gguf_held::of(std::path::Path::new(model)).is_some() {
+        for o in p.options.iter_mut().chain(p.chosen.as_mut()).filter(|o| o.level == "penguin" && !ran.contains(&o.level) && o.unmodelled.is_none()) {
+            o.unmodelled = Some(HELD_UNMODELLED);
         }
     }
     // (and a plan of whole experts over a group's GPUs: measured nowhere, whatever ran here at the level)
@@ -5368,8 +5379,16 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
             let on_gpu = own.load.as_ref().map_or(own.weights, LoadPlan::weights_on_gpu);
             s += &format!("note: with --context {} this GGUF runs as the file has it, {} of weights on the GPU\n", own.context, crate::ui::gib(on_gpu));
         }
-        if let Some(words) = crate::gguf::quantized_of(model).and_then(|_| crate::gguf_held::again(c.level)) {
+        if let Some(words) = crate::gguf::quantized_of(model).and_then(|_| crate::gguf_held::again(crate::cli::model_config(model).ok()?.family(), c.level)) {
             s += &format!("note: {words}\n");
+        }
+    }
+    // (one that leaves less than a coding agent's first message takes, where another level has more: what it cannot do, and what the other costs)
+    if let (Some(_), Some(c)) = (&held, p.chosen.as_ref().filter(|c| !a.has("context") && !a.has("ctx") && c.context < sizing::REST_CTX)) {
+        if let Some(more) = p.options.iter().find(|o| o.placement.is_some() && o.level != "penguin" && o.context >= sizing::REST_CTX) {
+            let costs = crate::cli::model_config(model).ok().and_then(|m| crate::gguf_held::again(m.family(), more.level));
+            s += &format!("note: this GGUF has room for {} tokens of context as the file has it; {} has {}", c.context, more.level, more.context);
+            s += &costs.map_or("\n".to_string(), |w| format!(", but {w}\n"));
         }
     }
     if let Some(held) = &held {
@@ -11590,13 +11609,18 @@ mod tests {
         // (a GGUF as the file has it, the lossless level's option: it gives way where it leaves a user less than 16,384 tokens and another level has them, and not where none has)
         let own = |held: usize, others: [usize; 2]| {
             let v = [opt("penguin", gpu(), held, 20.0), opt("kestrel", gpu(), others[0], 35.0), opt("wren", gpu(), others[1], 50.0)];
-            roomier_than_own(&v, 32768).map(|c| c.level)
+            roomier_than_own(&v, 32768, &|l| l != "linnet").map(|c| c.level)
         };
         assert_eq!((own(16384, [32768; 2]), own(32768, [32768; 2])), (None, None));
         assert_eq!((own(8192, [32768; 2]), own(8192, [12288, 20608]), own(16368, [16384; 2])), (Some("kestrel"), Some("wren"), Some("kestrel")));
         assert_eq!(own(8192, [4096, 12288]), None, "none has the room: the file as it is");
         let no_own = [opt("penguin", None, 0, 0.0), opt("kestrel", gpu(), 32768, 35.0)];
-        assert!(roomier_than_own(&no_own, 32768).is_none(), "the ladder's own choice");
+        assert!(roomier_than_own(&no_own, 32768, &|_| true).is_none(), "the ladder's own choice");
+        // (a level that is not known to be close to the file is no form of it, whatever its room)
+        let far = [opt("penguin", gpu(), 8192, 20.0), opt("wren", gpu(), 20608, 50.0)];
+        assert!(roomier_than_own(&far, 32768, &|l| l == "kestrel").is_none());
+        let close = |l: &str| crate::gguf_held::close(Some(crate::support::Family::Qwen3), l);
+        assert!(close("kestrel") && !close("linnet") && !close("wren") && !close("hummingbird"));
         let goal = |w: &[&str]| Goal::of(&crate::args::Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
         assert_eq!(
             (goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()),
