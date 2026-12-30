@@ -4679,7 +4679,11 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         // (a block draft model that was named is said to be left out: src/dynamic/split.rs's loaders of this route take none)
         let named = draft_dir(a, Some(&dir)).filter(|d| block_draft_kind(d));
         let left = named.map_or(String::new(), |d| format!(", so {} is not loaded", drafter_said(&d, &dir)));
-        ui.borrow_mut().line(&format!("Not drafted: at the {} level no reply is guessed ahead yet{left}.", plan.level));
+        let why = match &plan.head {
+            Head::Left(why) => format!("the model's own draft head is not loaded: {why}"),
+            _ => format!("at the {} level no reply is guessed ahead yet", plan.level),
+        };
+        ui.borrow_mut().line(&format!("Not drafted: {why}{left}."));
     }
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;
