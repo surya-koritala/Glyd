@@ -103,8 +103,8 @@ const own = (base: string) => {
   return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host)
 }
 
-/** The most tokens of one reply that are planned for: the rest of the window is the history's. (`reply_room` in Glyd's own code.rs.) */
-export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 8_192 : 16_384)
+/** The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. (`reply_room` in Glyd's own code.rs, with the reasons.) */
+export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 16_384 : 32_000)
 
 /**
  * What can be chosen of a model's thinking, by what its chat template does with a request (`Thinks` in Glyd's own code.rs): how much, whether it does at all, or nothing.
