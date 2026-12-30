@@ -1,0 +1,20 @@
+{"round": 0, "prompt": "edit", "prompt_tokens": 952, "tokens": 899, "ended": "stop", "ttft": 2.375, "tps": 464.5, "right": true, "wrong": ""}
+{"round": 0, "prompt": "fresh", "prompt_tokens": 44, "tokens": 380, "ended": "stop", "ttft": 0.1405, "tps": 233.8}
+{"round": 0, "prompt": "short", "prompt_tokens": 38, "tokens": 400, "ended": "length", "ttft": 0.153, "tps": 333.9}
+{"round": 0, "prompt": "code", "prompt_tokens": 52, "tokens": 400, "ended": "length", "ttft": 0.1676, "tps": 385.8}
+{"round": 0, "prompt": "long", "prompt_tokens": 3631, "tokens": 398, "ended": "stop", "ttft": 0.1584, "tps": 259.5}
+{"round": 1, "prompt": "edit", "prompt_tokens": 941, "tokens": 895, "ended": "stop", "ttft": 0.1578, "tps": 463.1, "right": true, "wrong": ""}
+{"round": 1, "prompt": "fresh", "prompt_tokens": 44, "tokens": 384, "ended": "stop", "ttft": 0.1364, "tps": 249.4}
+{"round": 1, "prompt": "short", "prompt_tokens": 39, "tokens": 400, "ended": "length", "ttft": 0.142, "tps": 248.7}
+{"round": 1, "prompt": "code", "prompt_tokens": 55, "tokens": 400, "ended": "length", "ttft": 0.1578, "tps": 373.6}
+{"round": 1, "prompt": "long", "prompt_tokens": 3182, "tokens": 400, "ended": "length", "ttft": 0.1666, "tps": 291.3}
+{"round": 2, "prompt": "edit", "prompt_tokens": 940, "tokens": 894, "ended": "stop", "ttft": 0.1547, "tps": 464.8, "right": true, "wrong": ""}
+{"round": 2, "prompt": "fresh", "prompt_tokens": 44, "tokens": 513, "ended": "stop", "ttft": 0.1459, "tps": 244.0}
+{"round": 2, "prompt": "short", "prompt_tokens": 37, "tokens": 400, "ended": "length", "ttft": 0.1424, "tps": 283.7}
+{"round": 2, "prompt": "code", "prompt_tokens": 58, "tokens": 400, "ended": "length", "ttft": 0.1246, "tps": 358.8}
+{"round": 2, "prompt": "long", "prompt_tokens": 3338, "tokens": 390, "ended": "stop", "ttft": 0.1427, "tps": 281.3}
+{"round": 3, "prompt": "edit", "prompt_tokens": 944, "tokens": 896, "ended": "stop", "ttft": 0.1327, "tps": 463.5, "right": true, "wrong": ""}
+{"round": 3, "prompt": "fresh", "prompt_tokens": 43, "tokens": 434, "ended": "stop", "ttft": 0.1219, "tps": 230.1}
+{"round": 3, "prompt": "short", "prompt_tokens": 41, "tokens": 400, "ended": "length", "ttft": 0.1265, "tps": 277.0}
+{"round": 3, "prompt": "code", "prompt_tokens": 53, "tokens": 400, "ended": "length", "ttft": 0.1269, "tps": 376.8}
+{"round": 3, "prompt": "long", "prompt_tokens": 3483, "tokens": 387, "ended": "stop", "ttft": 0.141, "tps": 265.7}
