@@ -42,3 +42,4 @@ skip a_release_reads_a_picture_as_the_reference_does because it needs a Mac's GP
 skip what_the_small_models_ask because it prints a table of what each small model asks of the Metal backend, no check
 skip publish_for_a_real_subscriber because it publishes on a port for ten seconds for a libzmq subscriber run by hand beside it (GLYD_ZMQ_PORT)
 skip what_the_moving_pages_say_for_a_gpu because it needs an NVIDIA GPU: the GPU job runs it (.github/workflows/gpu-tests.yml)
+skip a_qwen4_gguf_written_for_a_run because it writes a file of a model on disk for a run by hand (GLYD_TEST_GGUF_MODEL, GLYD_TEST_GGUF_OUT), no check
