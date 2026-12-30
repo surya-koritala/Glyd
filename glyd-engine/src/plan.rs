@@ -2923,6 +2923,8 @@ pub struct LoadPlan {
     pub rest_else: Vec<(crate::parts::Parts, usize)>,
     /// The table closer to the release by which the GPU holds the whole model for as many users where the plan's draft head is left out, with its longest context (`--no-draft --context`).
     pub rest_plain: Option<(crate::parts::Parts, usize)>,
+    /// Of a plan with experts in the computer's memory that a longer context was chosen for: the context at which the GPU holds the whole model, which is faster.
+    pub whole_at: Option<usize>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -3047,6 +3049,9 @@ impl LoadPlan {
             plan["embedding_on_gpu_bytes"] = self.embed.into();
         }
         // (the copies of the smaller matrices, where there are any: as above)
+        if let Some(ctx) = self.whole_at {
+            plan["whole_on_gpu_context"] = ctx.into();
+        }
         if self.copies > 0 {
             plan["unpacked_copies_bytes"] = self.copies.into();
         }
@@ -3183,6 +3188,9 @@ impl LoadPlan {
                 gb(host_own(self.ram_bytes())),
                 gb(self.disk_bytes())
             );
+            if let Some(ctx) = self.whole_at {
+                s += &format!("; --context {ctx} has the whole model on the GPU, which is faster");
+            }
         }
         s
     }
@@ -3620,14 +3628,17 @@ pub fn ladder(
                     steps.push(Step {
                         kind: StepKind::ExpertsInRam,
                         what: format!(
-                            "experts in the computer's memory: {} there, a cache of them on the GPU",
-                            crate::ui::gib(lp.ram_bytes() + lp.disk_bytes())
+                            "experts in the computer's memory: {} there, a cache of them on the GPU{}",
+                            crate::ui::gib(lp.ram_bytes() + lp.disk_bytes()),
+                            lp.whole_at
+                                .map_or(String::new(), |c| format!(", for {} tokens of context (--context {c} has the whole model on the GPU)", lp.context))
                         ),
                         cost_pct: cost,
                         unpriced: copied,
                         // (and where the experts the GPU does not hold are copied in, not computed by the CPU: the cost above is the planner's model
-                        // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked)
-                        confirm: cost > CONFIRM_COST_PCT || copied,
+                        // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked). Nobody is asked where the GPU holds the model with a short context: it
+                        // loads either way, and the longer one is the planner's own choice
+                        confirm: (cost > CONFIRM_COST_PCT || copied) && lp.whole_at.is_none(),
                     });
                 }
                 if let Some((layers, bytes)) = dense.filter(|_| !m.devices.is_empty()) {
@@ -6743,8 +6754,12 @@ pub mod sizing {
                 }
             }
         }
+        // (the longest context of the whole model on the GPU, by whichever table)
+        let whole_at = all.iter().filter_map(|(_, r)| r.as_ref().ok().and_then(|(_, o)| o.whole_at)).max();
         let (table, plan) = all.into_iter().nth(at).expect("a table");
-        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, rest_plain: plain, ..p }))
+        plan.map(|(x, p)| {
+            (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, rest_plain: plain, whole_at: whole_at.filter(|_| p.experts.is_some()), ..p })
+        })
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6871,6 +6886,7 @@ pub mod sizing {
                 rest: None,
                 rest_else: Vec::new(),
                 rest_plain: None,
+                whole_at: None,
                 copies: 0,
             }
         }
@@ -8470,14 +8486,17 @@ pub mod sizing {
         }
         // (at penguin too, where the dense engine holds the experts lossless: the expert cache holds them as it holds the release's on the dynamic route, each
         // stack's tiered pack cut per expert, every one in the computer's memory and copied to a place as the router asks: src/dynamic/experts.rs `held`)
-        if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some()) {
+        // (the whole model on the GPU with less context than a conversation takes, which nobody named: its experts go to the computer's memory where they fit there, slower and with the longer context)
+        let least = crate::plan::PREFERRED_CTX.min(lv.max_pos);
+        let short = fitted.as_ref().ok().filter(|p| asked.is_none() && whole_on_one(p) && p.context < least).map(|p| p.context);
+        if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some() || short.is_some()) {
             // (its context the one asked, else LOSSY_CTX, every one of its users holding it)
             let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos.max(LOSSY_MIN_CTX));
             match src.as_ref().map_err(String::clone).and_then(|src| {
                 experts_in_ram(src, n.kv(n.users as u64, ctx), n.chunks[0].1, layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src))
             }) {
                 Ok((plan, src)) => {
-                    let p = apart(LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) });
+                    let p = apart(LoadPlan { experts: Some(plan), whole_at: short, ..n.plan_at(ctx, n.chunks[0], free, gpu) });
                     // (lossless, its weights are the experts as the cache holds them, each a place's bytes, and the rest: the GPU's are the rest and the places)
                     return Ok(if plan.copied { LoadPlan { weights: src.base + src.dense.iter().sum::<u64>() + src.all, ..p } } else { p });
                 }
@@ -8910,6 +8929,7 @@ pub mod sizing {
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
+            whole_at: None,
             copies: 0,
         }
     }
@@ -10024,6 +10044,7 @@ pub mod sizing {
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
+            whole_at: None,
             copies: 0,
         })
     }
@@ -11283,6 +11304,7 @@ pub mod sizing {
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
+            whole_at: None,
             copies: 0,
         })
     }
@@ -11807,6 +11829,7 @@ mod tests {
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
+            whole_at: None,
             copies: 0,
         }
     }

@@ -1499,6 +1499,45 @@ fn a_little_more_memory_never_has_a_clearly_shorter_context_over_the_steps() {
     assert!(wrong == 0 && tables.len() == 3, "{} tables, {wrong} wrong:\n{}", tables.len(), said.join("\n"));
 }
 
+/// A model with experts is whole on the GPU by itself only where every user keeps 8,192 tokens: with less, its experts are in the computer's memory where they fit there, and the plan names the context at which
+/// the GPU holds it all, which is that plan. Where they do not fit there, the whole model on the GPU stays, however short its context is.
+#[test]
+fn a_whole_model_on_the_gpu_leaves_a_conversation_its_room() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("whole-or-experts", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let (machine, model) = (dir.parent().unwrap().join("card.json"), format!("{}:wren", dir.display()));
+    let fit = |mib: u64, ram: u64, more: &[&str]| {
+        let gpu = format!(r#"{{"name": "NVIDIA GeForce RTX 4090", "cc": [8, 9], "total_gib": 28, "free_gib": {}}}"#, mib as f64 / 1024.0);
+        std::fs::write(&machine, format!(r#"{{"name": "card", "gpus": [{gpu}], "ram_free_gib": {ram}}}"#)).unwrap();
+        let words = [&["fit", &model, "--machine", machine.to_str().unwrap(), "--users", "1"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{mib}: {}", r.what))
+    };
+    let (mut named, mut whole) = (0, 0);
+    for mib in (21_800..22_700u64).step_by(50) {
+        let f = fit(mib, 200, &[]);
+        let (ctx, in_ram) = (f.json["context"].as_u64().unwrap() as usize, f.json["experts"].is_object());
+        assert!(ctx >= PREFERRED_CTX, "{mib}: {}", f.text);
+        whole += !in_ram as usize;
+        let Some(short) = f.json["whole_on_gpu_context"].as_u64() else { continue };
+        named += 1;
+        assert!(
+            in_ram && (short as usize) < PREFERRED_CTX && f.text.contains(&format!("--context {short} has the whole model on the GPU, which is faster")),
+            "{mib}: {}",
+            f.text
+        );
+        // (a start of it, `serve`'s too, goes on unasked, as it does with the shorter context)
+        assert!(f.text.contains("experts in the computer's memory: ") && !f.text.contains("asks first"), "{mib}: {}", f.text);
+        let asked = fit(mib, 200, &["--context", &short.to_string()]);
+        assert!(asked.json["experts"].is_null() && asked.json["context"] == short, "{mib}: {}", asked.text);
+        // (a computer whose memory has no room for them)
+        let little = fit(mib, 6, &[]);
+        assert!(little.json["experts"].is_null() && little.json["context"] == short, "{mib}: {}", little.text);
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    assert!(named > 0 && whole > 0, "{named} plans name the faster form, {whole} have the whole model on the GPU");
+}
+
 /// The guesses a step has room for past one a user take only memory that no conversation uses: with them a plan has the context, the users, the prompt chunk and the pools' bytes for keys and values (in
 /// which finished conversations stay too) that it has with one a user, and the head where that has it. A context that nobody named is alone in giving way, to guesses that ride beside held rows, and by
 /// no more than their part of a step's buffers. For models with places for the states after a guess and with rows held beside them, on GPUs of 16, 24 and 48 GB, with a context that was named and with
