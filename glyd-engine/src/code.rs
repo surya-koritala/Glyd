@@ -102,8 +102,19 @@ impl Thinks {
     }
 }
 
-/// The most tokens of one reply OpenCode plans for. It keeps this much of the window free, and shortens its history where a request would reach it.
+/// The most tokens of one reply that OpenCode asks for, its thinking with them. It asks for less where the conversation leaves less of the window, and it shortens the
+/// conversation by a rule of its own, which does not know this number (from 32,000 tokens of window on it keeps 16,000 free, or 15 in 100 where that is more): so a
+/// window of 32,768 has room for 16,384 whenever a request is sent, but for the last few hundred. 32,000 is what OpenCode gives a model that says nothing.
 pub(crate) fn reply_room(window: usize) -> usize {
+    match window {
+        0..32_768 => window / 8,
+        32_768..131_072 => 16_384,
+        _ => 32_000,
+    }
+}
+
+/// The most tokens of one reply in the settings of the other tools. Some ask for all of it whatever the conversation has taken, and are refused where both do not fit.
+pub(crate) fn reply_share(window: usize) -> usize {
     match window {
         0..32_768 => window / 8,
         32_768..131_072 => 8_192,
@@ -2441,14 +2452,15 @@ mod tests {
         assert_eq!((&p["settings"]["baseURL"], &p["settings"]["apiKey"]), (&json!("http://127.0.0.1:8001/v1"), &json!("{env:GLYD_API_KEY}")));
         // (it waits for a reply to begin for as long as that takes)
         assert_eq!(p["settings"]["headerTimeout"], false);
-        assert_eq!(p["models"][NAME]["limit"], json!({"context": 65_536, "output": 8_192}));
+        assert_eq!(p["models"][NAME]["limit"], json!({"context": 65_536, "output": 16_384}));
         assert_eq!(p["models"][NAME]["capabilities"], json!({"tools": true, "input": ["text"], "output": ["text"]}));
         // a server with no key: none is named, and nothing is sent
         assert!(given(65_536, None)["providers"]["glyd"]["settings"].get("apiKey").is_none());
         let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None });
         assert_eq!(images["providers"]["glyd"]["models"][NAME]["capabilities"]["input"], json!(["text", "image"]));
         // the room kept for a reply is a share of a small window, and never all of it
-        assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_room), [1_024, 2_048, 8_192, 8_192, 16_384]);
+        assert_eq!([8_192, 16_384, 32_768, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 16_384, 16_384, 32_000, 32_000]);
+        assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_share), [1_024, 2_048, 8_192, 8_192, 16_384]);
         // the models a cloud gives away are not offered
         let env = environment("{}".into(), "of-the-way", None);
         assert!(env.contains(&("OPENCODE_DISABLE_FREE_MODELS", "1".into())) && env.contains(&("OPENCODE_CONFIG_CONTENT", "{}".into())));

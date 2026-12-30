@@ -74,7 +74,7 @@ pub fn path_of(tool: &str, home: &Path) -> Option<PathBuf> {
 pub fn text_of(tool: &str, old: &str, f: &Found, key: bool) -> Result<(String, String), String> {
     let base = f.base();
     let window = f.window.unwrap_or(32_768);
-    let room = crate::code::reply_room(window);
+    let room = crate::code::reply_share(window);
     let model = f.model.as_str();
     let named = format!("glyd/{model}");
     // (a default model that the person has chosen stays theirs)
@@ -171,7 +171,7 @@ pub fn hermes_yaml(f: &Found, key: &str) -> String {
         "model:\n  provider: custom\n  default: {}\n  base_url: {}/v1\n  api_key: {key}\n  context_length: {window}\n  max_tokens: {}\n",
         f.named(),
         f.base(),
-        crate::code::reply_room(window)
+        crate::code::reply_share(window)
     )
 }
 

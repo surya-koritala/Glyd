@@ -95,17 +95,22 @@ const steps = [
   { content: `Done.\n\n${Object.entries({ ...code, python: code.python.replace("number + number", "number * 2") }).map(([name, text]) => `\`\`\`${name}\n${text}\`\`\`\n`).join("\n")}\nALL THREE SHOWN` },
 ]
 let tools: unknown
+let thoughts = 0
 Bun.serve({
   hostname: "127.0.0.1",
   port: 9100,
   async fetch(request) {
     if (new URL(request.url).pathname === "/v1/models") return Response.json({ object: "list", data: [{ id: "stand-in", object: "model" }] })
     if (request.method !== "POST") return new Response("no such page", { status: 404 })
-    const asked = (await request.json()) as { messages: { role: string }[]; tools?: unknown[] }
+    const asked = (await request.json()) as { messages: { role: string }[]; tools?: unknown[]; chat_template_kwargs?: { enable_thinking?: boolean } }
     const since = asked.messages.slice(asked.messages.findLastIndex((one) => one.role === "user") + 1).filter((one) => one.role === "assistant").length
     if (asked.tools?.length) tools = asked.tools
+    // (its first answer is thinking alone, to the end of its room, for as long as it is asked to think)
+    const thinks = asked.tools?.length && since === 0 && asked.chat_template_kwargs?.enable_thinking !== false
+    if (thinks) thoughts++
     const step = asked.tools?.length ? steps[Math.min(since, steps.length - 1)]! : { content: "A title" }
     const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "stand-in", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+    if (thinks) return new Response(chunk({ role: "assistant", reasoning_content: "Let me think about it once more. " }, null) + chunk({}, "length") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
     const said = "tool_calls" in step ? { role: "assistant", tool_calls: step.tool_calls!.map((one, index) => ({ index, ...one })) } : { role: "assistant", content: step.content }
     return new Response(chunk(said, null) + chunk({}, "tool_calls" in step ? "tool_calls" : "stop") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
   },
@@ -119,7 +124,14 @@ const settings = {
       name: "Glyd",
       package: "@opencode/ai/providers/openai-compatible",
       settings: { baseURL: "http://127.0.0.1:9100/v1" },
-      models: { "stand-in": { name: "stand-in", limit: { context: 32768, output: 4096 }, capabilities: { tools: true, input: ["text"], output: ["text"] } } },
+      models: {
+        "stand-in": {
+          name: "stand-in",
+          limit: { context: 32768, output: 4096 },
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          variants: [false, true].map((on) => ({ id: on ? "thinking" : "none", body: { chat_template_kwargs: { enable_thinking: on } } })),
+        },
+      },
     },
     mine: { name: "One that the person has set up", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: "http://127.0.0.1:9100/v1" } },
   },
@@ -185,6 +197,7 @@ try {
 } catch (error) {
   faults.push(`the page: ${error}`)
 }
+if (!thoughts) faults.push("the stand-in was never asked to think, so nothing is known of a reply that is thinking alone")
 server.kill()
 await Promise.race([server.exited, Bun.sleep(10_000)])
 
