@@ -187,6 +187,15 @@ const ROWS: &[Row] = &[
         "The computer's memory that keeps conversations which had to leave the graphics card, so that they go on without being read again. \
          Give it more if you go back and forth between long conversations.",
     ),
+    // (and what it saves with this model, or why it does not: `packed`)
+    pick(
+        "kv",
+        Part::More,
+        "Compress chat memory",
+        &[("bf16", "Off"), ("lossless", "On")],
+        "Worth it with many people at once: keeps their chats in up to about a fifth less memory and loses nothing of them. \
+         The model does not draft while it is on.",
+    ),
 ];
 
 impl Row {
@@ -476,6 +485,8 @@ impl Server {
         let spec = self.spec_named(&models, name)?;
         let info = spec.as_ref().and_then(|s| self.info_of(&s.arg));
         let level = info.as_ref().and_then(|i| i["level"]["effective"].as_str().map(str::to_string));
+        let packed = spec.as_ref().and_then(|s| self.packed(s));
+        let packs = spec.as_ref().is_some_and(|s| flag_of(s, "kv") == Some("lossless"));
         let row = |r: &'static Row| {
             let kind = r.kind()?;
             let (value, from) = stands(&models, name, r, spec.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
@@ -486,7 +497,9 @@ impl Server {
                 _ => None,
             });
             let usual = default_words(r, models.agent);
+            let undrafted = r.key == "no_draft" && packs && matches!(packed, Some(Ok(_)));
             let shown = value.as_deref().or(took.as_deref()).map_or(usual.clone(), |v| r.say(v));
+            let shown = if undrafted { "Off".to_string() } else { shown };
             let flag = r.flag().map(|f| f.name).unwrap_or(r.key);
             let thinks_not =
                 r.key == "no_think" && info.as_ref().and_then(|i| i["capabilities"].as_array()).is_some_and(|c| !c.iter().any(|c| c == "thinking"));
@@ -495,6 +508,9 @@ impl Server {
                 Origin::Start(_) => Some(format!("Set by --{flag} when Glyd was started: it cannot be changed here.")),
                 Origin::Name => Some("It is part of the model's name. The same model at another level is another line of the list of models.".to_string()),
                 _ if thinks_not => Some("This model does not think.".to_string()),
+                _ if undrafted => Some("The model does not draft while its chat memory is compressed.".to_string()),
+                // (one that is on may be turned off)
+                _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("Not with this model: {why}.")),
                 _ if models.place.is_none() => Some("Glyd was started without a settings file (--config none): nothing can be kept.".to_string()),
                 _ if copies(spec.as_ref()) && r.part != Part::All => {
                     Some("Several copies of this model run (replicas in the file): change it there.".to_string())
@@ -512,8 +528,13 @@ impl Server {
             };
             let own = matches!(&from, Origin::File(Some(_)) | Origin::Pinned) || from == Origin::File(None) && r.part != Part::Model;
             let words = r.words_of();
+            let text = match packed.as_ref().filter(|_| r.key == "kv") {
+                Some(Ok(saves)) => format!("{} {saves}", r.text),
+                Some(Err(why)) if packs => format!("{} It is not used with this model: {why}.", r.text),
+                _ => r.text.to_string(),
+            };
             Some(json!({
-                "key": r.key, "part": format!("{:?}", r.part).to_lowercase(), "title": r.title, "text": r.text,
+                "key": r.key, "part": format!("{:?}", r.part).to_lowercase(), "title": r.title, "text": text,
                 "choices": (!words.is_empty()).then(|| words.iter().map(|(v, w)| json!({"value": v, "label": w})).collect::<Vec<_>>()),
                 "entry": r.entry, "list": kind == Kind::List,
                 "value": value, "shown": shown, "source": source, "held": held, "default": usual, "changed": own,
@@ -532,6 +553,32 @@ impl Server {
     /// The plan of `spec` with the memory it has once the model that is loaded has gone.
     fn plan_of(&self, spec: &Spec) -> Option<Value> {
         self.pool.launcher.says(spec, self.pool.room_without_idle(&spec.arg))
+    }
+
+    /// What compressing the chats of `spec`'s model saves here, in words, by its plans: the one with it beside the one that keeps them as they are, for the same chats and
+    /// with nothing drafted in either. Err: why it is not used with this model. None: no plan says it.
+    fn packed(&self, spec: &Spec) -> Option<Result<String, String>> {
+        let on = self.plan_of(&with_flag(spec, "kv", Some("lossless")))?;
+        if on["kv_lossless"]["taken"] != true {
+            return on["kv_lossless"]["why"].as_str().map(|w| Err(w.to_string()));
+        }
+        let context = on["context"].as_u64()? as usize;
+        let plain = with_flag(&with_flag(&with_context(spec, context), "kv", Some("bf16")), "no-draft", None);
+        let agent = self.models().agent;
+        let off = self.plan_of(&plain).filter(|v| v["level"] == on["level"] && planned(v, agent).is_ok_and(|n| n >= context));
+        let Some(off) = off else {
+            return Some(Ok(format!("It makes room here for a chat length of {} tokens.", grouped(&context.to_string()))));
+        };
+        let (plain, packed) = (off["kv_bytes"].as_f64()?, on["kv_bytes"].as_f64()?);
+        let saved = plain - packed;
+        // (chats that fill the graphics card do so either way: more of them are there at once)
+        let full = on["gpu_total_bytes"].as_f64().zip(on["free_bytes"].as_f64()).is_some_and(|(all, free)| all >= 0.98 * free);
+        Some(Ok(match saved >= 0.05 * plain {
+            true if saved < 0.095e9 => "It saves less than 0.1 GB with this model as it is set.".into(),
+            true => format!("It saves about {:.1} GB with this model as it is set.", saved / 1e9),
+            false if full => "The graphics card is as full with it, and holds more of the chats at once.".into(),
+            false => "It saves less than 5% with this model as it is set.".into(),
+        }))
     }
 
     /// What of the model's settings fits this computer: slower than the rest, so asked for on its own.
@@ -563,6 +610,14 @@ impl Server {
 
     /// Whether the change that makes `new` of `old` fits: what there is to say of it. Err: why not, with the nearest that does.
     fn fits(&self, row: &Row, value: Option<&str>, old: &Spec, new: &Spec) -> Result<String, No> {
+        let mut more = String::new();
+        if let ("kv", Some("lossless")) = (row.key, value) {
+            match self.packed(new) {
+                Some(Err(why)) => return Err(format!("Chat memory is not compressed with this model: {why}.").into()),
+                Some(Ok(saves)) => more = format!(" {saves}"),
+                None => {}
+            }
+        }
         let asked = value.and_then(|v| v.parse::<usize>().ok());
         let of_context = row.key == "context";
         let Some(v) = self.plan_of(new) else {
@@ -572,7 +627,7 @@ impl Server {
                     return Err(self.too_long(n, most, if whole { "this model reads no more at once" } else { "there is not enough memory for it" }));
                 }
             }
-            return Ok(String::new());
+            return Ok(more);
         };
         let got = planned(&v, self.models().agent);
         let want = context_of(new);
@@ -584,8 +639,8 @@ impl Server {
             },
             (Ok(n), w) if w.is_none_or(|w| n >= w) => {
                 let before = self.plan_of(old).and_then(|v| planned(&v, self.models().agent).ok()).filter(|_| w.is_none());
-                Ok(before.filter(|b| *b != n).map_or(String::new(), |b| {
-                    format!(" The chat length is then {} tokens, and {} as it is now.", grouped(&n.to_string()), grouped(&b.to_string()))
+                Ok(before.filter(|b| *b != n).map_or(more.clone(), |b| {
+                    format!("{more} The chat length is then {} tokens, and {} as it is now.", grouped(&n.to_string()), grouped(&b.to_string()))
                 }))
             }
             (got, _) => {
@@ -742,6 +797,19 @@ fn copies(spec: Option<&Spec>) -> bool {
     spec.is_some_and(|s| s.own.replicas > 1)
 }
 
+/// What `spec`'s flag `name` holds.
+fn flag_of<'a>(spec: &'a Spec, name: &str) -> Option<&'a str> {
+    spec.own.flags.iter().rev().find(|(f, _)| f == name)?.1.as_deref()
+}
+
+/// `spec` with its flag `name` set to `value` (None: a switch, on).
+fn with_flag(spec: &Spec, name: &str, value: Option<&str>) -> Spec {
+    let mut s = spec.clone();
+    s.own.flags.retain(|(f, _)| f != name);
+    s.own.flags.push((name.into(), value.map(str::to_string)));
+    s
+}
+
 /// `value` of `row` at the head of a sentence.
 fn said(row: &Row, value: Option<&str>) -> String {
     match (row.key, value) {
@@ -838,7 +906,7 @@ mod tests {
             }
         }
         // the words of a choice are the flag's own: the engine takes each
-        for (key, flag) in [("admission_order", "admission-order"), ("scheduling_policy", "scheduling-policy")] {
+        for (key, flag) in [("admission_order", "admission-order"), ("scheduling_policy", "scheduling-policy"), ("kv", "kv")] {
             let text = cmdtable::flag(flag).unwrap().text;
             let r = ROWS.iter().find(|r| r.key == key).unwrap();
             assert!(r.words.iter().all(|(v, _)| text.contains(v)), "{key}: {text}");
@@ -944,6 +1012,50 @@ mod tests {
         );
         assert_eq!(check("users", "4").0, 200);
         assert_eq!(kept.text(), "[model.\"a/x\"]\ncontext = 10000\nusers = 4\n");
+    }
+
+    /// Compressed chats: what they save is the plans', a model they save nothing with is refused and says why, and with them on Drafting is held.
+    #[test]
+    fn compressed_chats_say_what_they_save_here_or_why_not() {
+        let kept = Kept::new("");
+        let f = Fakes::new();
+        f.room.store(200_000, Ordering::SeqCst);
+        let (addr, _sv) = live_with(&f, None, None, true, kept.models());
+        let shown = |key: &str| {
+            let (code, v) = ask(addr, json!({"do": "show", "model": "a/x"}));
+            assert_eq!(code, 200, "{v}");
+            row(&v, if key == "kv" { "more" } else { "model" }, key).clone()
+        };
+        let set = |key: &str, value: &str| ask(addr, json!({"do": "save", "model": "a/x", "key": key, "value": value}));
+        // one request at a time: nothing is saved, and it cannot be turned on
+        let r = shown("kv");
+        let why_not = "it would save no memory with 8192 tokens of context and one request at a time.";
+        assert_eq!((&r["shown"], &r["held"]), (&json!("Off"), &json!(format!("Not with this model: {why_not}"))), "{r}");
+        let (code, v) = set("kv", "lossless");
+        assert_eq!((code, why(&v).to_string(), kept.text().as_str()), (422, format!("Chat memory is not compressed with this model: {why_not}"), ""));
+        // two: next to nothing, said, and it may be turned on all the same
+        assert_eq!(set("users", "2").0, 200);
+        let r = shown("kv");
+        assert!(r["held"].is_null() && r["text"].as_str().unwrap().ends_with("It saves less than 5% with this model as it is set."), "{r}");
+        // four: what the plans say
+        assert_eq!((set("users", "4").0, set("context", "32768").0), (200, 200));
+        let r = shown("kv");
+        assert_eq!(r["held"], Value::Null, "{r}");
+        assert!(r["text"].as_str().unwrap().ends_with("It saves about 0.3 GB with this model as it is set."), "{r}");
+        assert_eq!(shown("no_draft")["held"], Value::Null);
+        let (code, v) = ask(addr, json!({"do": "check", "model": "a/x", "key": "kv", "value": "lossless"}));
+        assert!(code == 200 && v["words"].as_str().unwrap().contains("It saves about 0.3 GB"), "{v}");
+        assert_eq!(set("kv", "lossless").0, 200);
+        assert!(kept.text().contains("[global]\nkv = \"lossless\"\n"), "for all models: {}", kept.text());
+        assert_eq!(
+            (shown("kv")["shown"].clone(), shown("no_draft")["held"].clone()),
+            (json!("On"), json!("The model does not draft while its chat memory is compressed."))
+        );
+        // back to one request: it is on, is not used, and can be turned off
+        assert_eq!(set("users", "1").0, 200);
+        let r = shown("kv");
+        assert!(r["held"].is_null() && r["text"].as_str().unwrap().contains("It is not used with this model: it would save no memory"), "{r}");
+        assert_eq!((shown("no_draft")["held"].clone(), set("kv", "bf16").0), (Value::Null, 200));
     }
 
     /// What Glyd was started with goes over the file: it is shown as held there, and is not changed.

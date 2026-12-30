@@ -41,6 +41,8 @@ export function DialogGlydSettings(props: { current?: string; more?: boolean }) 
   const model = useGlydModel()()
   const [said] = createResource(() => show(model.name))
   const [more, setMore] = createSignal(props.more === true)
+  // (a search finds the rows under More too)
+  const [looked, setLooked] = createSignal("")
   onMount(() => dialog.setSize("large"))
   const settings = () => {
     const now = said()
@@ -48,7 +50,7 @@ export function DialogGlydSettings(props: { current?: string; more?: boolean }) 
   }
   const options = (now: Settings) => [
     ...now.parts.flatMap((part) => {
-      const folded = part.id === "more" && !more()
+      const folded = part.id === "more" && !more() && looked() === ""
       if (folded) return [{ title: "More settings", value: "more", category: part.title, footer: "closed", detail: "For several people at once, and for long conversations. Most people never need them." }]
       return part.rows.map((row) => ({
         title: row.title,
@@ -85,6 +87,7 @@ export function DialogGlydSettings(props: { current?: string; more?: boolean }) 
             searchInTitle
             titlePlaceholder="Search Glyd's settings"
             options={options(now())}
+            onFilter={setLooked}
             focusTarget={props.current}
             preserveSelection
             onSelect={(option) => open(now(), option.value)}

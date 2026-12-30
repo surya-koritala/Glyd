@@ -30,6 +30,8 @@ code/tests.sh
 GLYD_CODE_PROGRAM=/path/to/glyd-code glyd code MODEL        # your own build, in place of the release's
 ```
 
+`tests.sh` gives each test 30 seconds; on a busy machine `GLYD_CODE_TEST_SECONDS=90 code/tests.sh` gives them more.
+
 **A new version of OpenCode.** Change `pin` and run `build.sh`. A patch that no longer applies stops it and names itself. Read each new name, licence and
 failing test before it goes into its list, and what the version calls by itself: `test.sh` sees only the calls that its own task leads to.
 
