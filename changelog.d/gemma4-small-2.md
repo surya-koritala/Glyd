@@ -1,1 +1,2 @@
 - Gemma 4 E2B and E4B at wren keep their attention and their embedding at six bits where the GPU has the room for it, and all of the model at four bits where it has not. `glyd fit` says which.
+- `gemma4:e4b` and `gemma4:e2b` are short names now: `glyd run gemma4:e4b`.
