@@ -59,7 +59,7 @@ const TALL: usize = 3;
 const PAIRS: usize = 4;
 
 /// Those two of 192 rows, in their place for a pass of no more (`cut`): a tile costs its whole time however few rows it holds, and a step of 129 to 192 rows is filled up to 192. Only where a development build asks for them
-/// (GLYD_ENGINE_TILE_192=1): their rows have other last bits than those of the tiles of 256, and no time of theirs has been read.
+/// (GLYD_ENGINE_TILE_192=1), for no time of theirs has been read. Such a pass has the bits it has in the tile of 256: as many blocks cut the matrix at the same columns.
 const TALL_192: usize = 5;
 const PAIRS_192: usize = 6;
 
