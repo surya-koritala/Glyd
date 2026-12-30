@@ -2132,6 +2132,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         if let Some(why) = weights_fixed(a).or(pair.map(|_| "--with: two models share the GPU's memory")) {
             return fail(ui, &no_new_weights(why));
         }
+        // (the requests that load them carry the account's secret: made here where the account has none, as on a computer where glyd service never ran)
+        if let Err(why) = crate::service::ensure_secret() {
+            return fail(
+                ui,
+                &Refusal::new(format!("--weights-dir: this account's secret, which a request for new weights carries, cannot be written: {why}"), ""),
+            );
+        }
         match crate::server::kv_file_dir(d) {
             Ok(p) => weights.allow(p),
             Err(why) => {

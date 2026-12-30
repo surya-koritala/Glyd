@@ -3083,6 +3083,9 @@ fn view_rows(shape: &[u64]) -> u64 {
     }
 }
 
+/// A layer's tensors that only its own keys and values are made with.
+const KV_OF_ITS_OWN: [&str; 3] = [".attn_k.weight", ".attn_k_norm.weight", ".attn_v.weight"];
+
 /// The release's tensors that the file's tensors are, by `row`'s names, for the config made of the file (`config`); of the draft layers (past the
 /// config's `num_hidden_layers`), those the description reads (`read`: a draft head of the model's own), the others left as the description leaves them.
 /// A stored tensor the row has no name for, or one that means a form the engine does not run, is refused by name.
@@ -3097,6 +3100,8 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
     // (the draft layers the converter counts after the layers: their tensors are left; a tensor of a layer past those is refused)
     let arch = g.str("general.architecture").unwrap_or_default();
     let draft = g.u64(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+    // (the layers from here on read the keys and values of an earlier one)
+    let own_kv = layers.saturating_sub(g.u64(&format!("{arch}.attention.shared_kv_layers")).unwrap_or(0));
     let names: Vec<(&str, &str, &[Op])> = row.tensors.iter().flat_map(|g| g.iter().copied()).collect();
     // (a name with a condition applies where it holds: `Op::With`)
     let applies = |ops: &[Op], layer: Option<u64>| {
@@ -3210,6 +3215,10 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     };
                     index.align(v.layer, rest).or_else(of_a_layer).map(|(hf, ops)| (usize::MAX, hf, ops))
                 });
+            // (the keys and values of a layer that reads another's cache: a release may hold them still, and nothing computes with them)
+            if v.layer.is_some_and(|l| l >= own_kv && l < layers) && KV_OF_ITS_OWN.iter().any(|n| v.name.ends_with(n)) {
+                continue;
+            }
             let Some((at, hf, ops)) = found else {
                 if !in_draft {
                     unaligned.push((v.name.clone(), v.layer, v.src, v.shape.clone()));
