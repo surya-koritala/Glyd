@@ -825,7 +825,7 @@ pub fn gguf_merged(dir: &Path) -> Option<&'static str> {
 /// (store::packed_name).
 pub fn is_packed_of(dir: &str, repo: &str) -> bool {
     let Some(rest) = dir.strip_prefix(&format!("{}-", repo.replace('/', "--"))) else { return false };
-    let layout = |w: &str| w == "a" || levels::layout_of(w).is_some();
+    let layout = |w: &str| w == "a" || levels::layout_of(store::layout_word(w)).is_some();
     match rest.split_once('-') {
         Some((rev, lay)) if rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => layout(lay),
         _ => layout(rest),
@@ -1057,7 +1057,7 @@ impl Made {
 /// A pack's name (`store::packed_name`) without its layout (`-mma`, `-i5`, `-hb`, `-a`); None for a name that does not end with one.
 fn without_layout(name: &str) -> Option<&str> {
     let (rest, lay) = name.rsplit_once('-')?;
-    (lay == "a" || levels::layout_of(lay).is_some()).then_some(rest)
+    (lay == "a" || levels::layout_of(store::layout_word(lay)).is_some()).then_some(rest)
 }
 
 /// The decoded copy a pack's name says it was made of (`store::packed_name` of a directory: the copy's folder and its own, `gguf--STEM-KEY-mma`,
@@ -2285,6 +2285,8 @@ mod tests {
         assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-mma", "Qwen/Qwen3-8B"));
         assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-i5", "Qwen/Qwen3-8B"));
         assert!(is_packed_of("Qwen--Qwen3-8B-a", "Qwen/Qwen3-8B"));
+        assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-i4+attention.kestrel", "Qwen/Qwen3-8B"));
+        assert_eq!(repo_of_packed("Qwen--Qwen3-8B-0123abcd-i4+attention.kestrel").as_deref(), Some("Qwen/Qwen3-8B"));
         assert!(is_packed_of("glyd--Qwen3.5-9B-linnet-deadbeef-i5", "glyd/Qwen3.5-9B-linnet"));
         // another model whose name starts with this one's
         assert!(!is_packed_of("Qwen--Qwen3-8B-FP8-0123abcd-mma", "Qwen/Qwen3-8B"));

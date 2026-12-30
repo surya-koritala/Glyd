@@ -76,16 +76,18 @@ pub fn load_of(
     draft: Option<(&std::path::Path, usize)>,
     o: &super::Opts,
 ) -> crate::ffi::Result<super::Dyn> {
-    load_placed(dir, m, draft, o, false)
+    load_placed(dir, m, draft, o, false, None)
 }
 
-/// `load_of`, the per-layer inputs' table by token on the GPU where `layered` (`LoadPlan::layered`), else where the description holds it.
+/// `load_of`, the per-layer inputs' table by token on the GPU where `layered` (`LoadPlan::layered`), else where the description holds it; its parts at the levels of `rest`, where the plan
+/// has them at others than the family's (`LoadPlan::rest`).
 pub fn load_placed(
     dir: &std::path::Path,
     m: &crate::runtime::config::ModelConfig,
     draft: Option<(&std::path::Path, usize)>,
     o: &super::Opts,
     layered: bool,
+    rest: Option<crate::parts::Parts>,
 ) -> crate::ffi::Result<super::Dyn> {
     // (EmbeddingGemma 2's text encoder: Gemma 4's layers with per-layer inputs of the projection alone, which the family's reader of Gemma 4 does not take;
     // its end tokens and context from the config as the dense loader reads them, and no draft model: it writes no tokens)
@@ -112,7 +114,7 @@ pub fn load_placed(
         Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
-    let (whole, placing) = (super::Stage::whole(low.layers.len()), super::Placing { layered, ..Default::default() });
+    let (whole, placing) = (super::Stage::whole(low.layers.len()), super::Placing { layered, rest, ..Default::default() });
     super::Dyn::new_placed(dir, m, low, spec, whole, o, &|_, _| Ok(Vec::new()), &placing)
 }
 

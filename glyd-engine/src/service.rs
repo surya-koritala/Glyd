@@ -840,7 +840,7 @@ pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u
     let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
     let copy = models::packed_of(packed, repo).into_iter().map(|(dir, _)| dir).find(|dir| {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        layout.is_some_and(|l| crate::levels::layout_of(name.rsplit('-').next().unwrap_or("")) == Some(l))
+        layout.is_some_and(|l| crate::levels::layout_of(store::layout_word(name.rsplit('-').next().unwrap_or(""))) == Some(l))
     });
     if let Some(dir) = copy {
         return weights_in(&dir);
