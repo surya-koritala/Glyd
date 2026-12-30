@@ -178,8 +178,8 @@ rounded to the nearest bf16. What that means:
 - A lossy level rounds the file's values a second time, so the replies are further from the file's own; it packs the model at the first start, once, which can take minutes. With one
   Q4_K_M file that was measured, the likeliest next word was the file's own at every place with the file as it is, at 93 of 100 places at kestrel, 80 at linnet and 77 at wren.
   So `FILE.gguf:kestrel` is the faster form to take.
-- Where the file as it is would leave a user less than 16,384 tokens of context, and you named none, Glyd takes a level that has them. The start and `glyd fit` then say which `--context`
-  runs the file as it is.
+- Where the file as it is would leave a user less than 16,384 tokens of context, and you named none, Glyd takes a level that has them, if that level is
+  known to stay close to the file. The start and `glyd fit` then say which `--context` runs the file as it is. Else the file runs as it is, and `glyd fit` says which level has more room.
   An n-gram table in the computer's memory is the file's size, its rows
   decoded as they are used.
 - No copy of the weights is written: they are read from the file as they are loaded, on every start, and the file has to stay where it is. A

@@ -646,11 +646,11 @@ const AGAIN: [(Option<Family>, &str, f64, u32); 4] = [
     (None, "kestrel", 0.015, 93),
     (None, "linnet", 0.106, 80),
     (None, "wren", 0.275, 77),
-    // (Qwen4-35B-A3B UD-IQ4_XS, whose level keeps all but the experts and the feed-forwards in six bits; against the file as it is)
+    // (Qwen4-35B-A3B UD-IQ4_XS in the level's smallest form, all but the residual streams' mixers in four bits, as a 24 GB card has it; against the file as it is)
     (Some(Family::Qwen4), "wren", 0.068, 90),
 ];
 
-/// The divergence up to which a level is close to the file: one is taken in the file's place, for its room, only where it is known to be.
+/// The divergence up to which a level is close to the file: one is taken in the file's place, for its room, only where a reading says it is. A file and a level nobody read stay with the file as it is.
 const CLOSE: f64 = 0.1;
 
 /// What `level` was measured to cost a file of `family`: its own figures, else any file's.
