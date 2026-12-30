@@ -1157,7 +1157,7 @@ pub fn sleepers_to_go(sleeping: &[(&str, u64)], key: &str, need: u64, free: u64)
 pub const PLAN_ROOM: &str = "GLYD_PLAN_ROOM";
 
 /// The flags of a model's own (`Own::flags`) that `glyd fit` takes too: what its plan depends on.
-const PLAN_FLAGS: &[&str] = &["context", "users", "device", "devices", "load-mode", "host-margin", "host-memory", "kv-host-memory"];
+const PLAN_FLAGS: &[&str] = &["context", "users", "device", "devices", "load-mode", "host-margin", "host-memory", "kv-host-memory", "no-draft"];
 
 /// The need `glyd fit --json` says (`Launcher::plan`): the plan's GPU memory less its reserve, and its context; None where the plan has no figure of the GPU's memory
 /// (the planner's estimate of a family no loader sizes, or nothing fits).
