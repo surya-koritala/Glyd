@@ -629,8 +629,22 @@ impl Peak {
 pub(crate) struct Server {
     child: Child,
     pub(crate) url: String,
+    /// The key it was started with, made for this run: no other program of this computer is answered.
+    key: String,
     /// The directory of this run's server log (private to this run, removed with the server).
     dir: std::path::PathBuf,
+}
+
+impl Server {
+    /// A client that sends its key, whose requests take `most` at the longest.
+    fn client(&self, most: Duration) -> crate::net::Client {
+        crate::net::Client::new(move |b| b.timeout_global(Some(most))).with_key(Some(self.key.clone()))
+    }
+
+    /// `agent` for this server.
+    pub(crate) fn agent(&self) -> crate::net::Client {
+        self.client(LONGEST)
+    }
 }
 
 impl Drop for Server {
@@ -727,7 +741,7 @@ fn busy_before(utilization_pct: Option<f64>, used_mib: f64, outside: bool) -> bo
 pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server> {
     // (with no --port the server binds a port of the system's choosing itself (`--port 0`) and says it in its log: no port is chosen here and let go, which
     // another program could take before the server, and be sent the prompts, #1295)
-    let mut port = match a.flag("port") {
+    let port = match a.flag("port") {
         Some(p) => p.parse::<u16>().map_err(|_| Error(format!("--port {p}: not a port")))?,
         None => 0,
     };
@@ -751,6 +765,15 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         // (speculative decoding off, the draft model's and prompt lookup's: the decode rate is then the weights' bytes over the bandwidth, which the ceiling is)
         cmd.arg("--no-draft");
     }
+    up(cmd, model, port, dir, out)
+}
+
+/// The server that `cmd` starts for `model`, its words going to `out` (the log in `dir`), once it answers. `port`: 0 where the system chooses it.
+fn up(mut cmd: Command, model: &str, mut port: u16, dir: std::path::PathBuf, out: std::fs::File) -> Result<Server> {
+    let log = dir.join("server.log");
+    // (a key of this run's own, in the child's environment, where no other account and no list of processes shows it; the person's own is not for it)
+    let key = crate::service::random_hex(16);
+    cmd.env("GLYD_API_KEY", &key).env_remove("VLLM_API_KEY");
     #[cfg(unix)]
     tie::on_exit(&mut cmd);
     let child = cmd
@@ -760,7 +783,8 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         .map_err(|e| Error(format!("serve: {e}")))?;
     #[cfg(unix)]
     tie::watch(child.id());
-    let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), dir };
+    let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), key, dir };
+    let probe = server.client(Duration::from_secs(10));
     let up = Instant::now();
     loop {
         if port == 0 {
@@ -797,7 +821,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
                 std::fs::read_to_string(&log).unwrap_or_default().lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             return err(format!("serve {model} stopped ({status}):\n{tail}"));
         }
-        if crate::net::get(&format!("{}/v1/models", server.url)).and_then(|r| r.call()).is_ok() {
+        if probe.get(&format!("{}/v1/models", server.url)).and_then(|r| r.call()).is_ok() {
             return Ok(server);
         }
         if up.elapsed() > Duration::from_secs(1800) {
@@ -807,12 +831,8 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     }
 }
 
-pub(crate) fn get_json(url: &str) -> Option<Value> {
-    get_json_by(&crate::net::Client::new(|b| b), url)
-}
-
-/// The same with the key of `agent`.
-fn get_json_by(agent: &crate::net::Client, url: &str) -> Option<Value> {
+/// The JSON at `url`, asked for with the key of `agent` where it has one.
+pub(crate) fn get_json_by(agent: &crate::net::Client, url: &str) -> Option<Value> {
     let mut r = agent.get(url).and_then(|r| r.call()).ok()?;
     serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
 }
@@ -976,7 +996,10 @@ fn measure_one(a: &Args) -> Result<Value> {
     };
     let url = against.clone().unwrap_or_else(|| server.as_ref().map(|s| s.url.clone()).unwrap_or_default());
     // (the key of a server that asks for one, by the rules `glyd batch --against` has)
-    let key = against.as_ref().map(|u| crate::batch::key_for(u, a, &|name| std::env::var(name).ok())).transpose().map_err(Error)?.flatten();
+    let key = match &server {
+        Some(s) => Some(s.key.clone()),
+        None => against.as_ref().map(|u| crate::batch::key_for(u, a, &|name| std::env::var(name).ok())).transpose().map_err(Error)?.flatten(),
+    };
     let own = a.has("own-glyd").then(|| own_glyd(&url)).transpose()?;
     let client = |most: Duration| match &own {
         Some(own) => crate::net::Client::own(own.clone(), key.as_deref().unwrap_or(""), |b| b.timeout_global(Some(most))),
@@ -1941,6 +1964,48 @@ mod tests {
         stats(&r)
     }
 
+    /// The server a bench starts has a key of the run's own, in its environment and not in its words, and the bench's client sends it: a program that stands in for `serve`
+    /// answers no one without it, and says what it was started with.
+    #[cfg(unix)]
+    #[test]
+    fn the_benchs_server_has_a_key_of_its_own() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dir = private_dir().unwrap();
+        let (log, said) = (dir.join("server.log"), dir.join("said"));
+        let out = std::fs::File::create(&log).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo \"$GLYD_API_KEY ${VLLM_API_KEY-none} $*\" > \"$0\"; sleep 60", &said.to_string_lossy(), "serve", "m"]);
+        cmd.env("GLYD_API_KEY", "the-persons").env("VLLM_API_KEY", "the-persons");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let keep = seen.clone();
+        let file = said.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut c, &mut buf).unwrap_or(0);
+                let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let key = std::fs::read_to_string(&file).unwrap_or_default().split(' ').next().unwrap_or("").to_string();
+                let right = !key.is_empty() && got.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {key}")));
+                keep.lock().unwrap().push(got);
+                let body = "{\"data\":[{\"id\":\"m\"}]}";
+                let code = if right { "200 OK" } else { "401 Unauthorized" };
+                let _ = std::io::Write::write_all(
+                    &mut c,
+                    format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                );
+            }
+        });
+        let server = up(cmd, "m", port, dir, out).unwrap_or_else(|e| panic!("{}", e.msg));
+        let told = std::fs::read_to_string(&said).unwrap();
+        let mut words = told.trim().splitn(3, ' ');
+        let (key, vllm, rest) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap());
+        assert!(key.len() == 32 && key == server.key && vllm == "none" && rest == "serve m", "{told}");
+        let url = format!("{}/v1/models", server.url);
+        assert!(get_json_by(&server.agent(), &url).is_some() && get_json_by(&agent(), &url).is_none());
+        assert!(!seen.lock().unwrap().concat().contains("the-persons"));
+    }
+
     /// --draft-compare's speedup: each load's median decode tokens/s a user with drafting over the same load's without, a load measured only one way or
     /// at no speed without left with none.
     #[test]
@@ -2154,7 +2219,9 @@ mod tests {
         rt.tell_cached.store(true, std::sync::atomic::Ordering::Relaxed);
         let addr = crate::server::tests::serve_fake_in(f, None, 4, false, None, &[], rt);
         let url = format!("http://{addr}");
-        let stats = || get_json(&format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap();
+        let stats = || {
+            get_json_by(&agent(), &format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap()
+        };
         let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None };
         let turns = converse(&agent(), &url, "fake", &talk);
         let errors = || turns.iter().map(|r| r.error.clone()).collect::<Vec<_>>();

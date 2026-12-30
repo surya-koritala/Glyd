@@ -377,16 +377,16 @@ pub fn measure(a: &Args) -> Result<Value> {
         None => Some(bench::start_server(model_arg.unwrap_or(""), &sa, 8)?),
     };
     let url = against.clone().unwrap_or_else(|| server.as_ref().map(|s| s.url.clone()).unwrap_or_default());
-    let models = bench::get_json(&format!("{url}/v1/models")).ok_or_else(|| Error(format!("{url}/v1/models: no answer")))?;
+    let agent = server.as_ref().map_or_else(bench::agent, |s| s.agent());
+    let models = bench::get_json_by(&agent, &format!("{url}/v1/models")).ok_or_else(|| Error(format!("{url}/v1/models: no answer")))?;
     let model = a
         .flag("model")
         .map(str::to_string)
         .or_else(|| models["data"][0]["id"].as_str().map(str::to_string))
         .ok_or_else(|| Error("the server lists no model".into()))?;
-    let info = bench::get_json(&format!("{url}/v1/glyd/info"));
+    let info = bench::get_json_by(&agent, &format!("{url}/v1/glyd/info"));
     let level = info.as_ref().and_then(|i| i["level"]["effective"].as_str().map(str::to_string));
     let bits = a.flag("bits").and_then(|b| b.parse::<f64>().ok()).or_else(|| level.as_deref().and_then(levels::layout_of).map(crate::plan::sizing::bits));
-    let agent = bench::agent();
     let quiet = a.has("quiet");
     let mut next_token = serde_json::Map::new();
     for (name, text) in texts() {
