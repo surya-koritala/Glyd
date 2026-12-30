@@ -1,1 +1,0 @@
-- A text model saved out of its vision-language release, its `config.json` the text model's alone and its tensors still named `model.language_model.*`, is planned, packed and run.

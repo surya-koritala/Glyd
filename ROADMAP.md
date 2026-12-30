@@ -35,7 +35,7 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 - **Real hardware gates only.** Never check off a `needs-gpu` acceptance criterion from a compile-only or mocked test; commit measured results under `benchmarks/`. GPU checks run on one 16 GB card; a model that does not fit it is held to code parity with the reference engines, and its hardware boxes stay open.
 - **Keep docs and GitHub in sync.** When closing an issue, update the epic checklist and this file in the same PR.
 
-## Where it stands (v0.45.1, 2026-12-29)
+## Where it stands (v0.46.0, 2026-12-30)
 
 Released and not there yet are listed apart. What has only run on one GPU, or never on real hardware, says so.
 

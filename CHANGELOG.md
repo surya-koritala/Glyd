@@ -6,6 +6,54 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.46.0 — 2026-12-30
+
+- A plain completion's `top_logprobs` lists the token itself beside the likeliest ones, as OpenAI's API and vLLM do, also where it is not one of them.
+- The guide has a page with the commands to score a model with lm-evaluation-harness and Inspect, so you can check a level's quality with a tool you know.
+- On an RTX 6000 Ada, the draft head of the Qwen 4 family chooses its guesses for one user among the first third of the vocabulary, which makes its passes shorter. Each guess is still checked by the model, and a text with many
+  other tokens is guessed by the whole vocabulary.
+- A model whose tables are read by rows from the computer's memory replies faster while they are still being read from the disk after a start: the passes of its draft head no longer gather rows they do not use.
+- `glyd cluster up` asks far less of the disk before it shows the join code: a new cluster and the first machine's own part in it are saved in one step, with about a third of the synced writes. On a slow disk it says once that the disk is slow, waits for what is still being saved instead of ending, and a start that was cut short while it made the cluster's keys begins anew by itself. The cluster is still experimental.
+- A mixture of experts whose experts are partly kept in the computer's memory starts sooner: the next layer's experts are read while the ones before are copied, and what the processor computes from is laid
+  out beside the copy to pinned memory. A sleeping server of such a model wakes from the files it holds in memory.
+- `/v1/glyd/info` says where a start's time went: `load.parts`, the seconds of each part of the last load or wake.
+- `glyd connect aider`: the line it prints gives aider as much of the conversation's history as the server's context has room for (`--max-chat-history-tokens`), where aider shortens the history of a model it does not know from 1,024 tokens on.
+- `glyd bench` measures goodput: with `--ttft-ms` and `--itl-ms` it counts the requests a second that met those targets, with percentiles, and `--rate` sends the requests at a rate by a seeded schedule (at random or in bursts) and finds the highest rate at which enough of them do. New loads made from a seed: chats of ShareGPT-like lengths (`talk`), agents that share their tools (`agent*8`), long prompts (`--suite long`) and batches (`--suite batch`).
+- `glyd connect claude`: the lines give Claude Code the context the server runs with (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`), where it takes a model it does not know for one of 1M tokens.
+- `serve --exact-replies` reads images, and clips of audio where the model does: a request with a picture gets the same reply, tokens and log-probabilities, alone and beside other requests, on an NVIDIA GPU and on a Mac's. It also serves a model whose keys and values are in 12-bit pages (`GLYD_KV=lossless`).
+- `glyd fit MODEL --fleet` says how many replicas a workload needs and on which of the GPU types on offer: the requests a second, the tokens of a request and the targets in; the replicas, the GPUs, the level and the users of each out, in text and `--json`. Each figure is said to be measured (a running server's capacity answer or a `glyd bench` result) or predicted, and no fleet is answered from a prediction outside what the planner's own runs cover. `--write-values FILE` writes the answer for the Helm chart, with the bounds of its autoscaling.
+- A development build with kernels for `120f`, set to `GLYD_ENGINE_FP4=blocks`, keeps the matrices of an NVFP4 or MXFP4 release as released on a consumer
+  Blackwell GPU and rounds each product's input to FP4, where the release's own config asks for it. It has not run on such a GPU yet, so releases decode those
+  matrices to 16 bits as before.
+- A development build set to `GLYD_ENGINE_GGUF=held` keeps a quantized GGUF's Q4_K, Q6_K, Q4_0 and Q8_0 blocks on an NVIDIA GPU at the file's own size, instead
+  of decoding them to 16 bits. A held file takes less of the GPU's memory, and a reply may be worded differently from the decoded file's where two words are
+  nearly as likely. Releases decode those files as before.
+- `glyd mcp` gives a coding agent or a desktop app the models of this computer as tools, over the Model Context Protocol: list the models, ask one, embed texts and
+  plan a model; with `--allow-start` load and unload one, with `--images FOLDER` send it a picture. In Claude Code: `claude mcp add glyd -- glyd mcp`. It opens no
+  port and downloads nothing. New: not tried with a published client yet.
+- A long session with a coding agent reads less again on models with recurrent layers: the place at the end of each question is kept in the prefix cache, so the next question goes on from there, where a long piece of work on the last one had pushed every earlier place out.
+- The guide's pages for people who come from Ollama, llama.cpp and vLLM: `glyd bench` is given with the model it measures (`glyd bench MODEL`), and
+  `glyd service restart` with the service it is for, the one that `glyd service install` set up.
+- `glyd ls` lists the models that Ollama, LM Studio and llama.cpp keep on this computer, each with what to type for it or the reason Glyd does not run it, and `glyd run ollama:MODEL` (`serve`, `fit`) runs one of Ollama's from its own file, with nothing downloaded. Those programs' files are only read. `glyd ls --json` has them under `others`.
+- The guide has a page each for people who come from Ollama, llama.cpp, LM Studio and vLLM: commands and flags side by side, where the models are, and what has no equivalent.
+- The chat page, Glyd Code and the cluster's page have the look of the website: black on white, one green, and the name written Glyd.
+- New, off by default: two `glyd serve` of one model on one computer can share its work, one reading the prompts (`--role prompts`), the other writing the answers (`--role answers`), with `--handover 127.0.0.1:PORT` saying where they meet. The prompt's KV blocks move between them as they are held, checked before use; where a prompt cannot be handed over, the writing server reads it itself (docs/serve-api.md).
+- `glyd render --engine URL[,URL...]` serves the API of `glyd serve` with the model running in other processes: it needs no GPU, holds the tokenizer, the
+  chat template and the readers of tool calls and reasoning, and sends token ids to engines started with the new `glyd serve MODEL --engine-api`. Both sides must be
+  the same release. Images, audio and LoRA adapters are refused there for now (#597).
+- The server can run a model's tool calls itself. List tool servers (Model Context Protocol, a program or an HTTP address) under `[mcp.servers.NAME]` in the
+  config file and name the tools the model may call: `/v1/chat/completions` and `/v1/responses` run the calls, give the model the results and answer once, with
+  each call told in the stream. Calls, time and bytes are bounded for each request. New, and off unless the file has the section.
+- New and experimental, off by default: `glyd serve` can put every layer of a model across the GPUs of several Linux machines, gathered with NCCL (`--group-leader`, `--group-size`, `--group-rank`, `--group-secret`, `--group-interface`). The machines talk over TLS with keys made of a secret file they share; NCCL's own traffic is not encrypted and belongs on a private network. It has not been run on two machines yet.
+- `POST /v1/audio/transcriptions` and `/v1/audio/translations`: a model that reads audio (the Muse Spark family) writes down the speech of a WAV, FLAC, MP3, Ogg, M4A or AAC file of up to ten minutes, whole or streamed, as OpenAI's clients ask for it. Not run with a release on a GPU yet.
+- Text diffusion models: a block step beside the token step, for `glyd run` and `glyd serve`, with LLaDA2 as its first family (16-bit, one NVIDIA
+  GPU). A block of tokens is written over several passes and streamed when it is settled. It has not been run on a GPU yet, and `glyd supports`
+  does not list it. What a block step does not take (grammars, log-probabilities, penalties, draft models, the lossy levels and others) is
+  refused by name (docs/serve-api.md, Text diffusion models).
+- A text model saved out of its vision-language release, its `config.json` the text model's alone and its tensors still named `model.language_model.*`, is planned, packed and run.
+- `glyd serve MODEL --weights-dir DIR` (new, off by default) replaces the served model's weights while the server runs: `POST /v1/glyd/update_weights` loads another set of the same model from a directory under DIR, checked against the served one first, and `POST /v1/glyd/pause` and `/resume` pause the server. Replies then carry `weight_version`. For a model whole on one NVIDIA GPU.
+- New and experimental, off by default: in a group of machines, `glyd serve --wide-experts` keeps the experts of a mixture of experts whole, each GPU some of a layer's, with copies of the busiest (`--expert-copies N`) placed by a file of counts the leader keeps (`--expert-counts FILE`). `glyd fit MODEL --collectives nccl --wide-experts` counts the memory. It has not been run on two GPUs or two machines yet.
+
 ## v0.45.1 — 2026-12-29
 
 - GGUF repos that name their files `UD-Q4_K_XL`, `GSQ-RCO-Q3_K` and the like run by those names (`glyd run ORG/NAME-GGUF:UD-Q4_K_XL`), a repo that keeps
