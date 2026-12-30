@@ -727,7 +727,7 @@ fn busy_before(utilization_pct: Option<f64>, used_mib: f64, outside: bool) -> bo
 pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server> {
     // (with no --port the server binds a port of the system's choosing itself (`--port 0`) and says it in its log: no port is chosen here and let go, which
     // another program could take before the server, and be sent the prompts, #1295)
-    let mut port = match a.flag("port") {
+    let port = match a.flag("port") {
         Some(p) => p.parse::<u16>().map_err(|_| Error(format!("--port {p}: not a port")))?,
         None => 0,
     };
@@ -751,6 +751,12 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         // (speculative decoding off, the draft model's and prompt lookup's: the decode rate is then the weights' bytes over the bandwidth, which the ceiling is)
         cmd.arg("--no-draft");
     }
+    up(cmd, model, port, dir, out)
+}
+
+/// The server that `cmd` starts for `model`, its words going to `out` (the log in `dir`), once it answers. `port`: 0 where the system chooses it.
+fn up(mut cmd: Command, model: &str, mut port: u16, dir: std::path::PathBuf, out: std::fs::File) -> Result<Server> {
+    let log = dir.join("server.log");
     #[cfg(unix)]
     tie::on_exit(&mut cmd);
     let child = cmd
@@ -805,6 +811,68 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// One setup of a model, served for `glyd tune`: started with the flags of `serve` it is given and nothing of the config file's or the environment's, which have been read into them.
+pub(crate) struct Tried {
+    server: Server,
+    agent: crate::net::Client,
+    model: String,
+    seed: u64,
+}
+
+impl Tried {
+    pub(crate) fn start(model: &str, flags: &[(String, Option<String>)]) -> Result<Tried> {
+        let exe = std::env::current_exe().map_err(|e| Error(e.to_string()))?;
+        let dir = private_dir()?;
+        let log = dir.join("server.log");
+        let out = std::fs::OpenOptions::new().write(true).create_new(true).open(&log).map_err(|e| Error(format!("{}: {e}", log.display())))?;
+        let mut cmd = Command::new(exe);
+        for f in crate::cmdtable::FLAGS {
+            cmd.env_remove(f.env());
+        }
+        cmd.args(["serve", model, "--config", "none", "--host", "127.0.0.1", "--port", "0"]);
+        for (name, value) in flags {
+            cmd.arg(format!("--{name}"));
+            cmd.args(value);
+        }
+        let server = up(cmd, model, 0, dir, out)?;
+        let agent = agent();
+        let named = get_json_by(&agent, &format!("{}/v1/models", server.url)).and_then(|v| v["data"][0]["id"].as_str().map(str::to_string));
+        let model = named.ok_or_else(|| Error("the server lists no model".into()))?;
+        let mut t = Tried { server, agent, model, seed: 1000 };
+        // (kernels, graphs and the server's own caches, before anything is timed)
+        t.speed("short", 1, 32, false);
+        Ok(t)
+    }
+
+    /// What a round of `n` requests of the kind `kind` came to in tokens a second: of one reply from its first token on, or, `whole`, all the tokens over all the time, the prompts'
+    /// reading in it. None: a request failed, or wrote too little to say.
+    pub(crate) fn speed(&mut self, kind: &str, n: usize, max_tokens: usize, whole: bool) -> Option<f64> {
+        let r = round(&self.agent, &self.server.url, &self.model, kind, n, &mut self.seed, max_tokens);
+        if r.errors > 0 {
+            return None;
+        }
+        if whole { Some(r.tokens as f64 / r.tally.seconds) } else { r.decode }.filter(|x| x.is_finite() && *x > 0.0)
+    }
+
+    /// The prompts of the round after this one are those of the first round again, so that every setup is asked the same.
+    pub(crate) fn again(&mut self, seed: u64) {
+        self.seed = seed;
+    }
+}
+
+/// Whether another program works on the graphics card or holds its memory now, by five looks (`busy_before`), and the MiB in use.
+pub(crate) fn card_in_use() -> (bool, f64) {
+    let looks: Vec<Value> = (0..5)
+        .map(|i| {
+            std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 300 }));
+            gpu_now()
+        })
+        .collect();
+    let of = |k: &str| median(&looks.iter().filter_map(|l| l[k].as_f64()).collect::<Vec<_>>());
+    let used = of("memory_used_mib").unwrap_or(0.0);
+    (busy_before(of("utilization_pct"), used, false), used)
 }
 
 pub(crate) fn get_json(url: &str) -> Option<Value> {

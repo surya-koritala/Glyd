@@ -28,6 +28,7 @@ pub const COMMANDS: &[&str] = &[
     "ps",
     "stop",
     "bench",
+    "tune",
     "batch",
     "names",
     "verify",
@@ -300,6 +301,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("verify") => std::process::exit(crate::cli::verify(&a)),
         // one benchmark harness over HTTP, its regression gate and the speed bar (docs/bench.md)
         Some("bench") => std::process::exit(crate::bench::cmd(&a)),
+        // the settings that are best for a model here, found by trying them
+        Some("tune") => std::process::exit(crate::tune::cmd(&a)),
         // a file of requests in OpenAI's batch format through a model loaded here (or a server's), its answers to a file by custom_id (src/batch.rs)
         Some("batch") => std::process::exit(crate::batch::cmd(&a)),
         // the quality suite of a server, a lossy pack's card against the lossless level, the cards side by side (src/quality.rs, docs/quality.md)
