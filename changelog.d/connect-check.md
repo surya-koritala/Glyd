@@ -1,0 +1,1 @@
+- `glyd connect TOOL --check` says whether a coding agent will work with the server on this computer: the server, the key, the tool's own file, the context and one tool call sent as the tool sends it, a line for each with what mends it. For the tools that `--write` writes for.

@@ -1,14 +1,16 @@
 //! `glyd connect [TOOL]`: what to give a program so that it talks to the Glyd server on this computer, with the server's real port and model where one runs. A program that takes a base URL (the OpenAI and Anthropic SDKs,
 //! Claude Code, LangChain, aider), one that talks to Ollama (Open WebUI, Continue, the `ollama` libraries), a coding agent with a file of its own and a web UI in a container each get the lines that set them up, ready
-//! to paste; nothing is written or changed, but with `--write`, which puts them into the tool's file (`files`). The key is never printed or written: where the server has one (`GLYD_API_KEY` is set here), the lines
+//! to paste; nothing is written or changed, but with `--write`, which puts them into the tool's file (`files`). `--check` asks the server what the tool will ask it (`check`). The key is never printed or written: where the server has one (`GLYD_API_KEY` is set here), the lines
 //! say `$GLYD_API_KEY`.
 
+mod check;
 pub mod files;
 
 use crate::args::Args;
-use std::io::{Read, Write};
+use crate::service::{read_answer_from, Held};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The client side of TLS that `--tls-ca` makes (none on WebAssembly, where nothing connects).
 #[cfg(not(target_arch = "wasm32"))]
@@ -86,36 +88,65 @@ fn short_window(tool: &str, f: &Found) -> Option<String> {
 
 /// A request's answer: (the status, the body).
 fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<&TlsClient>) -> Option<(u16, String)> {
-    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
-    let req =
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{}Connection: close\r\n\r\n", key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n")));
-    let mut out = Vec::new();
-    match tls {
+    ask(addr, host, path, None, key, tls, Duration::from_secs(3)).ok()
+}
+
+/// `get`, or a POST of the JSON `body`: the whole of it, from the request to the answer's last byte, takes `wait` at most, and an answer over `service::ANSWER_MOST` bytes is
+/// none. Err: why there is no answer, in words.
+fn ask(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    body: Option<&str>,
+    key: Option<&str>,
+    tls: Option<&TlsClient>,
+    wait: Duration,
+) -> Result<(u16, String), String> {
+    ask_most(addr, host, path, body, key, tls, wait, crate::service::ANSWER_MOST)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask_most(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    body: Option<&str>,
+    key: Option<&str>,
+    tls: Option<&TlsClient>,
+    wait: Duration,
+    most: usize,
+) -> Result<(u16, String), String> {
+    let until = Instant::now() + wait;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).map_err(|e| e.to_string())?;
+    let mut s = Held { s: &s, until };
+    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+    let req = match body {
+        None => format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n"),
+        Some(b) => format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        ),
+    };
+    let answer = match tls {
         None => {
-            let mut s = s;
-            s.write_all(req.as_bytes()).ok()?;
-            s.read_to_end(&mut out).ok()?;
+            s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+            read_answer_from(&mut s, until, most)
         }
         #[cfg(target_arch = "wasm32")]
-        Some(()) => return None,
+        Some(()) => return Err("no TLS here".into()),
         #[cfg(not(target_arch = "wasm32"))]
         Some(cfg) => {
             // (the server's certificate checked against the authority given, for the name or address asked: never less)
             // (`host` is the Host header's `name:port`: the name alone, an IPv6 address out of its brackets)
             let bare = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_start_matches('[').trim_end_matches(']');
-            let name = rustls::pki_types::ServerName::try_from(bare.to_string()).ok()?;
-            let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(cfg.clone(), name).ok()?, s);
-            t.write_all(req.as_bytes()).ok()?;
-            t.flush().ok()?;
+            let name = rustls::pki_types::ServerName::try_from(bare.to_string()).map_err(|e| e.to_string())?;
+            let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| e.to_string())?, s);
+            t.write_all(req.as_bytes()).and_then(|()| t.flush()).map_err(|e| e.to_string())?;
             // (a server that closes without TLS's close_notify still gave its whole answer: Connection: close)
-            let _ = t.read_to_end(&mut out);
+            read_answer_from(&mut t, until, most)
         }
-    }
-    let out = String::from_utf8_lossy(&out).into_owned();
-    let (head, body) = out.split_once("\r\n\r\n")?;
-    Some((head.split_whitespace().nth(1)?.parse().ok()?, body.to_string()))
+    };
+    answer.map(|(status, body, _)| (status, body))
 }
 
 /// Whether what answers on `port` of this computer says it is a Glyd: by its list of models, or, where it has a key, by its refusal. Any program can say either.
@@ -158,6 +189,17 @@ pub fn tls_client(file: &str) -> Result<TlsClient, String> {
 /// What the server's refusal of a missing key says (`server::error_body`'s 401): the mark of a Glyd server among the programs on these ports.
 pub(crate) const KEY_REFUSAL: &str = "the server's key is needed as";
 
+/// Words that may hold what a server said, as one line of a terminal: no control character, white space of any kind as one space, 400 characters at most.
+fn one_line(words: &str) -> String {
+    // (nor a mark that has no width or turns the direction of what follows it)
+    let hidden = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let line = crate::ui::clean(words).replace(hidden, "").split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(400) {
+        Some((i, _)) => format!("{}...", &line[..i]),
+        None => line,
+    }
+}
+
 /// Whether `host` is this computer's own (the only place a key is sent).
 fn is_loopback(host: &str) -> bool {
     ["127.0.0.1", "localhost", "::1", "[::1]"].contains(&host)
@@ -177,13 +219,22 @@ pub fn find(host: &str, port: Option<u16>, key: Option<&str>) -> Option<Found> {
 
 /// `find`, over TLS where `tls` is given (`--tls-ca`: its file and its client side), else plain HTTP.
 pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>) -> Option<Found> {
+    let mut withheld = Vec::new();
+    let found = find_keyed(host, port, key, tls, &mut withheld);
+    withheld.iter().for_each(|why| eprintln!("glyd: {why}; the key was not sent to it"));
+    found.map(|(f, _)| f)
+}
+
+/// `find_with`, and whether the server refused to answer without its key and took this one: nothing else counts as asking for it.
+/// `withheld`: why the key was not sent to a server that asked for it, each in a line's words.
+fn find_keyed(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, withheld: &mut Vec<String>) -> Option<(Found, bool)> {
     let cfg = tls.map(|t| t.1);
     let ports: Vec<u16> = port.map_or((DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect(), |p| vec![p]);
     for p in ports {
         let Some(addr) = (host, p).to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
         let at = format!("{host}:{p}");
-        let body = match get(addr, &at, "/v1/models", None, cfg) {
-            Some((200, body)) => body,
+        let (body, keyed) = match get(addr, &at, "/v1/models", None, cfg) {
+            Some((200, body)) => (body, false),
             // (a refusal's words prove nothing, any program can say them: the key goes over plain HTTP only to a Glyd of this account that proves its
             // secret for this address and port (#1295); over TLS, to the server whose certificate the authority given signed)
             // (a refusal's words prove nothing, any program can say them: over plain HTTP the key goes only on a connection on which a Glyd of this
@@ -195,10 +246,10 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
                     None => crate::service::get_proved(addr, "/v1/models", k, Duration::from_secs(3)).map_err(|e| e.words("a Glyd of this account", p)),
                 };
                 match answer {
-                    Ok((200, body)) => body,
+                    Ok((200, body)) => (body, true),
                     Ok(_) => continue,
                     Err(why) => {
-                        eprintln!("glyd: {why}; the key was not sent to it");
+                        withheld.push(one_line(&why));
                         continue;
                     }
                 }
@@ -211,7 +262,7 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
             // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
             let model = m.get("id").and_then(|i| i.as_str()).filter(|n| plain_name(n)).unwrap_or("").to_string();
             let window = m.get("max_model_len").and_then(|n| n.as_u64()).map(|n| n as usize).filter(|n| *n > 0);
-            return Some(Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model, window });
+            return Some((Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model, window }, keyed));
         }
     }
     None
@@ -337,7 +388,15 @@ pub fn connect(a: &Args) -> i32 {
             return 1;
         }
     };
-    let found = find_with(&host, port, key.as_deref(), tls.as_ref().map(|(f, c)| (f.as_str(), c)));
+    let trust = tls.as_ref().map(|(f, c)| (f.as_str(), c));
+    if a.has("check") && !to_file {
+        let Some(t) = tool.filter(|t| files::WRITES.contains(t)) else {
+            eprintln!("glyd: connect --check: name the tool to check for: {}", files::WRITES.join(", "));
+            return 1;
+        };
+        return check::say(t, &host, port, key.as_deref(), trust);
+    }
+    let found = find_with(&host, port, key.as_deref(), trust);
     let f = match &found {
         Some(f) => f.clone(),
         None => {
@@ -362,7 +421,8 @@ pub fn connect(a: &Args) -> i32 {
             eprintln!("glyd: nothing is written: the tool's file needs the model's name, which a running server says");
             return 1;
         }
-        return write_file(t, &f, key.is_some());
+        let wrote = write_file(t, &f, key.is_some());
+        return if wrote == 0 && a.has("check") { check::say(t, &f.host, Some(f.port), key.as_deref(), trust) } else { wrote };
     }
     let linux = cfg!(target_os = "linux");
     let tools: Vec<&str> = tool.map_or(TOOLS.iter().map(|(n, _)| *n).collect(), |t| vec![t]);
@@ -420,6 +480,7 @@ fn write_file(tool: &str, f: &Found, key: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn found() -> Found {
         Found { host: "127.0.0.1".into(), port: 8001, tls_ca: None, model: "Qwen/Qwen3-8B".into(), window: Some(40_960) }
@@ -592,6 +653,47 @@ mod tests {
         assert_eq!(found.map(|f| f.model), Some("m".to_string()));
         assert!(proved.lock().unwrap().contains("sk-secret-key"), "the key on the proved connection");
         assert!(!other.lock().unwrap().contains("sk-secret-key"), "{}", other.lock().unwrap());
+    }
+
+    /// One time holds for a whole answer and one size: a program on the port that sends a byte now and then, or without end, is let go, over plain HTTP as over TLS (whose
+    /// first message such a program never ends).
+    #[test]
+    fn an_answer_has_one_deadline_and_a_most() {
+        let sends = |first: &'static [u8], each: &'static [u8], pause: u64, times: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let Ok((mut c, _)) = l.accept() else { return };
+                // (a socket closed with the request unread takes back what it sent)
+                let _ = c.read(&mut [0u8; 8192]);
+                let _ = c.write_all(first);
+                for _ in 0..times {
+                    if c.write_all(each).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(pause));
+                }
+            });
+            addr
+        };
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        let wait = Duration::from_millis(400);
+        let dir = crate::server::tls::tests::Dir::new("connect-drip");
+        let ca = dir.put("ca.pem", &crate::server::tls::tests::Authority::new("Test CA").cert_pem);
+        let cfg = tls_client(&ca.to_string_lossy()).unwrap();
+        // (over TLS: the head of a handshake message of 16,384 bytes, then a byte of it at a time)
+        for (first, tls) in [(&head[..], None), (&b"\x16\x03\x03\x40\x00"[..], Some(&cfg))] {
+            let addr = sends(first, b"x", 20, 250);
+            let t = Instant::now();
+            let got = ask_most(addr, &addr.to_string(), "/v1/models", None, None, tls, wait, 1 << 20);
+            assert!(got.is_err() && t.elapsed() < Duration::from_secs(3), "tls {}: {got:?} after {:?}", tls.is_some(), t.elapsed());
+        }
+        let addr = sends(head, &[b'x'; 65536], 0, 64);
+        let got = ask_most(addr, &addr.to_string(), "/v1/models", None, None, None, Duration::from_secs(20), 256 << 10).map(|(s, b)| (s, b.len()));
+        assert!(got.as_ref().is_err_and(|e| e.contains("more than")), "{got:?}");
+        // (one that ends in time and within the most is read whole)
+        let addr = sends(head, b"abc", 0, 2);
+        assert_eq!(ask_most(addr, &addr.to_string(), "/", None, None, None, Duration::from_secs(20), 256 << 10), Ok((200, "abcabc".into())));
     }
 
     #[test]

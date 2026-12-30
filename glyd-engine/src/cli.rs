@@ -2126,6 +2126,11 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         Ok(None) => {}
         Err(why) => return fail(ui, &Refusal::new(why, "The config file's [mcp] section says the tool servers (docs/config.md)")),
     }
+    // (a server with a key proves by the account's secret that it is this account's before `glyd connect` and the others send the key to it: made here where the account has
+    // none, as on a computer where glyd service never ran; where it cannot be written the server serves, and they say that they cannot tell whose it is)
+    if api_key(a).is_some() {
+        let _ = crate::service::ensure_secret();
+    }
     // (and the folder new weights are loaded from while it runs, #262)
     let weights = &crate::runtime::context::Context::current().weights;
     if let Some(d) = a.flag("weights-dir") {

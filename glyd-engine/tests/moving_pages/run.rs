@@ -414,6 +414,14 @@ impl Up<'_> {
             if status != 401 {
                 return Err(format!("a request with no key: {said}"));
             }
+            // (and glyd connect finds it by its key, on a computer where nothing of Glyd's ran before)
+            if let (Some(key), None, None) = (&self.key, &self.tls, &self.socket) {
+                let port = self.port.to_string();
+                let said = self.place.well(&["connect", "openai", "--port", &port], &[("GLYD_API_KEY".into(), key.clone())])?;
+                if !said.contains(&format!("the server at http://127.0.0.1:{port} serves")) {
+                    return Err(format!("glyd connect does not find it: {said}"));
+                }
+            }
         }
         if has("--allowed-origins") {
             let said = self.ask_with("GET", "/v1/models", None, &format!("Origin: {ORIGIN}\r\n"))?.1.to_lowercase();
