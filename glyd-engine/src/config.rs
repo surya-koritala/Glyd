@@ -550,9 +550,13 @@ pub fn with_key(text: &str, model: Option<&str>, key: &str, value: Option<&str>,
         }
         (None, None) => {}
         (None, Some(v)) => match head.zip(end) {
-            // (after the section's last line that says something)
+            // (after the section's last line that says something; a comment right above the next section is that one's)
             Some((h, e)) => {
-                let last = (h..e).rev().find(|i| !lines[*i].trim().is_empty()).unwrap_or(h);
+                let own = match e < lines.len() {
+                    true => (h + 1..e).rev().find(|i| !lines[*i].trim_start().starts_with('#')).unwrap_or(h) + 1,
+                    false => e,
+                };
+                let last = (h..own).rev().find(|i| !lines[*i].trim().is_empty()).unwrap_or(h);
                 lines.insert(last + 1, format!("{key} = {v}"));
             }
             None => {
@@ -817,6 +821,9 @@ context = 4096
         );
         assert_eq!(with_key(file, None, "port", None, at).unwrap(), file);
         assert_eq!(set("", "keep_alive", "0").unwrap(), "[global]\nkeep_alive = 0\n");
+        // a comment right above the next section stays with it, one of the section's own stays above the new line
+        let next = "[global]\nport = 1\n# mine\n\n# the small one\n[model.short]\npin = true\n";
+        assert_eq!(set(next, "max_loaded", "2").unwrap(), next.replace("# mine\n", "# mine\nmax_loaded = 2\n"));
         assert!(set("", "service.port", "9000").unwrap_err().starts_with("service.port is not a key of [global]"));
         assert_eq!(set("[model.short]\npin = true", "port", "9000").unwrap(), "[model.short]\npin = true\n\n[global]\nport = 9000\n");
         for (t, k, v) in [
