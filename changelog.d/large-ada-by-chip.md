@@ -1,0 +1,1 @@
+- A mixture-of-experts model answers one user faster on an NVIDIA RTX 6000 Ada: a card with the largest Ada chip is known by the chip, not by its name, and computes a step's experts in one launch. The replies are the same.

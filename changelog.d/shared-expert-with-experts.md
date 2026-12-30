@@ -1,0 +1,1 @@
+- A mixture-of-experts model whose layers have a shared expert answers one user faster on an NVIDIA RTX 6000 Ada: the shared expert, its gate and its sum are computed in the launch of the layer's other experts. The replies are the same.

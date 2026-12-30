@@ -6,7 +6,7 @@
 //! (A round of many users on Hopper has another launch, whose bits are its own: `experts_tile`.)
 //!
 //! `glyd-engine expertsbench [--rows 1,4,8,16] [--shapes all|NAME,...] [--reps N (200)] [--mb N (2000)] [--no-speed]` (a development build's) holds both to the step products' bits on
-//! random layers, then times a layer's experts both ways; `expertsbench launches [--rows 64,256,1024,2048] [--skew 0,1]` says where a pass's time goes, launch by launch, before and after.
+//! random layers, then times a layer's experts both ways; `expertsbench beside [--rows 1,4]` holds the shared expert in the same launch to its own launches' bits and times both; `expertsbench launches [--rows 64,256,1024,2048] [--skew 0,1]` says where a pass's time goes, launch by launch, before and after.
 
 use crate::ffi::{err, Pack, Result, Stream, Words};
 use crate::launch;
@@ -63,8 +63,39 @@ pub struct ExpertsCore {
     few: crate::kt::experts_core_int4,
     /// `few` with four blocks a processor, for more than `ROWS` rows
     four: crate::kt::experts_core4_int4,
+    /// `few` with the layer's shared expert (`Beside`)
+    both: crate::kt::experts_both_int4,
     board: crate::kt::experts_board,
     many: crate::kt::experts_many_int4,
+}
+
+/// A check's choice for the shared expert beside the experts (`force_both`), as `FORCE`, and the calls that took both in one launch (`joined`).
+static BOTH: AtomicI32 = AtomicI32::new(0);
+static JOINED: AtomicU64 = AtomicU64::new(0);
+
+/// How a check has a layer's shared expert computed: None the rule's choice, Some(false) by its own launches, Some(true) in the experts' wherever that takes it.
+pub fn force_both(both: Option<bool>) {
+    BOTH.store(both.map_or(0, |b| 1 + b as i32), Ordering::Relaxed);
+}
+
+/// The calls that took the shared expert in the experts' launch so far (a graph's once, when it is captured).
+pub fn joined() -> u64 {
+    JOINED.load(Ordering::Relaxed)
+}
+
+/// Whether a layer's shared expert goes into the experts' launch where that takes it, the same bits: on the GPUs where it was timed and is the faster at 1 to 16 rows, the largest Ada chip's (`fold::by_chip`). A check, or a
+/// development build's GLYD_ENGINE_EXPERTS_BOTH, has it so wherever it can run (1) or nowhere (0). (`plant`: with its output a quarter larger, a fault that a comparison of replies has to see.)
+pub(crate) fn both_wanted() -> bool {
+    match (BOTH.load(Ordering::Relaxed), both_asked()) {
+        (0, None) => crate::fold::by_chip().unwrap_or(false),
+        (0, Some(asked)) => asked,
+        (f, _) => f == 2,
+    }
+}
+
+/// A development build's GLYD_ENGINE_EXPERTS_BOTH.
+fn both_asked() -> Option<bool> {
+    crate::tune!("GLYD_ENGINE_EXPERTS_BOTH").as_deref().map(|v| matches!(v, "1" | "plant"))
 }
 
 /// A check's choice for the process (`force`): 0 the rule's, 1 never one launch, 2 wherever it can run.
@@ -84,6 +115,9 @@ pub fn taken() -> u64 {
 /// What a check says where a development build was asked for one launch at every call that can take it (GLYD_ENGINE_EXPERTS_ONE=1) and no call did: a comparison of the two ways, or a list of words by the one,
 /// would have judged nothing.
 pub fn asked_and_never_ran() -> Option<&'static str> {
+    if joined() == 0 && both_asked() == Some(true) {
+        return Some("GLYD_ENGINE_EXPERTS_BOTH=1 asks for a layer's shared expert in its experts' launch, and no call took it");
+    }
     (taken() == 0 && forced() == Some(true)).then_some("GLYD_ENGINE_EXPERTS_ONE=1 asks for a layer's experts in one launch, and no call took it")
 }
 
@@ -135,11 +169,25 @@ pub(crate) fn pairs_for(code: i64, sms: i64, exact: bool) -> Option<std::ops::Ra
     pairs_an_expert(code, sms).filter(|_| !(exact && crate::fold::generation(code) == crate::fold::HOPPER))
 }
 
+/// The code whose times a GPU's choice goes by: an L40S's where it takes its choices by its chip (`fold::by_chip`), else its own.
+pub(crate) fn code_with(code: i64, by_chip: bool) -> i64 {
+    if by_chip {
+        crate::fold::L40S + crate::fold::ADA
+    } else {
+        code
+    }
+}
+
+/// `pairs_for` the current GPU.
+fn pairs_here() -> Result<Option<std::ops::Range<usize>>> {
+    Ok(pairs_for(code_with(crate::fold::this_gpu()?, crate::fold::by_chip()?), crate::fold::sm_count()?, crate::dynamic::exact()))
+}
+
 /// Whether the current GPU is of a class the kernels of this file, and the router's for many tokens, were measured on (or a check asks for them: `force`).
 pub(crate) fn measured() -> Result<bool> {
     Ok(match forced() {
         Some(f) => f,
-        None => pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact()).is_some(),
+        None => pairs_here()?.is_some(),
     })
 }
 
@@ -178,14 +226,73 @@ pub struct Call<'a> {
     pub y: u64,
 }
 
+/// The shared expert's part of a launch (kernels/experts.cu `BesideArgs`, field for field).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BesideArgs {
+    up: u64,
+    up_scales: u64,
+    down: u64,
+    down_scales: u64,
+    gate: u64,
+    a: u64,
+    g: u64,
+    y: u64,
+    inter: i32,
+    act: i32,
+    limit: f32,
+    scale: f32,
+}
+
+/// The layer's shared expert as part of the call (kernels/experts.cu: Beside): its two matrices ([2 inter, hidden] and [hidden, inter]), its activation (1 SiLU, 2 GELU, and the limit:
+/// infinity for none), its gate's weights (bf16 [hidden]; 0: it has none), its output's factor, and the device addresses of what is written.
+pub struct Beside<'a> {
+    pub up: &'a Pack,
+    pub down: &'a Pack,
+    pub act: (i32, f32),
+    pub gate: u64,
+    pub scale: f32,
+    /// bf16 [t, inter]
+    pub a: u64,
+    /// fp32 [t]
+    pub g: u64,
+    /// bf16 [t, hidden]
+    pub y: u64,
+}
+
+impl Beside<'_> {
+    /// Whether the launch of `call` takes this shared expert too: a decode step's few rows, its matrices in the experts' layout, and both of its products the library's step product with K cut as the kernel cuts it
+    /// (`even`: where replies are exact): the first in four parts of 32 steps, the second whole. Any other cut adds a row's terms in another order, and the bits would be others. (Hopper has products of its own there.)
+    pub fn joins(&self, call: &Call, even: bool) -> Result<bool> {
+        if !self.fits(call) || crate::fold::hopper_gpu()? || ExpertsCore::form(call.up, call.down, call.experts, call.act, (call.t, call.k))? != Some(Form::Few)
+        {
+            return Ok(false);
+        }
+        let parts = |p: &Pack| crate::fold::step_parts(p, call.t as i64, even);
+        Ok(parts(self.up)? == Some(4) && parts(self.down)? == Some(1))
+    }
+
+    /// `joins` as far as the shapes, the layouts and the rows say.
+    fn fits(&self, call: &Call) -> bool {
+        let Some((h, _)) = shape(call.up, call.down, call.experts) else { return false };
+        let v = self.down.cols;
+        let whole = v > 0 && v % 64 == 0 && self.up.rows == 2 * v && self.up.cols == h as i64 && self.down.rows == h as i64;
+        int4(self.up) && int4(self.down) && whole && h == 16 * 4 * 32 && (1..=ROWS).contains(&call.t)
+    }
+}
+
 /// The int32 words of the board of a call of `t` rows of `k` choices, in either form (kernels/experts.cu: Board).
 pub fn board_ints(t: usize, k: usize, hidden: usize) -> usize {
-    64 + 5 * t * k + t + t * (hidden / 64)
+    64 + 5 * t * k + t + t * (hidden / 64) + t.div_ceil(GROUP as usize)
+}
+
+/// Whether a matrix is in the four-bit block layout.
+fn int4(p: &Pack) -> bool {
+    matches!(p.words, Words::Tiered { tiers, .. } if tiers[0] >> 24 == INT4_TAG)
 }
 
 /// The hidden width and the experts' inner one of two stacks this launch takes: the four-bit block layout, whole experts, 64-row blocks. None: the step products'.
 pub fn shape(up: &Pack, down: &Pack, experts: usize) -> Option<(usize, usize)> {
-    let int4 = |p: &Pack| matches!(p.words, Words::Tiered { tiers, .. } if tiers[0] >> 24 == INT4_TAG);
     let (e, h, i) = (experts as i64, up.cols, down.cols);
     let fits = e > 0 && h > 0 && i > 0 && h % 64 == 0 && i % 64 == 0 && up.rows == e * 2 * i && down.rows == e * h;
     (int4(up) && int4(down) && fits).then_some((h as usize, i as usize))
@@ -198,6 +305,7 @@ impl ExpertsCore {
             plan: crate::dev::here()?,
             few: crate::dev::here()?,
             four: crate::dev::here()?,
+            both: crate::dev::here()?,
             board: crate::dev::here()?,
             many: crate::dev::here()?,
         })
@@ -236,8 +344,7 @@ impl ExpertsCore {
             Some(f) => f,
             None => {
                 let few = few_here(experts, (t, k))?;
-                pairs_for(crate::fold::this_gpu()?, crate::fold::sm_count()?, crate::dynamic::exact())
-                    .is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
+                pairs_here()?.is_some_and(|pairs| few || (pairs.start * experts..pairs.end * experts).contains(&(t * k)))
             }
         };
         if wanted {
@@ -245,6 +352,46 @@ impl ExpertsCore {
         } else {
             Ok(None)
         }
+    }
+
+    /// The layer's experts and its shared expert in one launch, queued on `s`: what `run`, the shared expert's two products, its activation, its gate and its add write.
+    ///
+    /// # Safety
+    /// As `run`, and `b.joins(c)`.
+    pub unsafe fn run_both(&self, s: Stream, c: &Call, b: &Beside) -> Result<()> {
+        use crate::dev::Typed;
+        let Some((h, i)) = shape(c.up, c.down, c.experts).filter(|_| b.fits(c)) else {
+            return err(format!("the experts' one launch does not take {} rows of {} choices over {} experts with their shared expert", c.t, c.k, c.experts));
+        };
+        let words = |p: &Pack| match p.words {
+            Words::Tiered { blocks, .. } => Ok(blocks),
+            _ => err("the experts' one launch takes the block words of the four-bit layout"),
+        };
+        let (pairs, v) = (c.t * c.k, b.down.cols as usize);
+        let (a_sm, sms) = crate::fold::per_sm_most(crate::kt::experts_both_int4::NAME, THREADS, core_shared(pairs), core_shared(PAIRS))?;
+        let units = pairs * (i / 64 + h / 64) + c.t.div_ceil(GROUP as usize) * (v / 64 + h / 64);
+        let blocks = ((a_sm * sms) as usize).min(units) as u32;
+        let (e, t, k, h, i, act) = (c.experts as i32, c.t as i32, c.k as i32, h as i32, i as i32, c.act as i32);
+        TAKEN.fetch_add(1, Ordering::Relaxed);
+        JOINED.fetch_add(1, Ordering::Relaxed);
+        let planted = crate::tune!("GLYD_ENGINE_EXPERTS_BOTH").as_deref() == Some("plant");
+        let beside = BesideArgs {
+            up: b.up.data,
+            up_scales: words(b.up)?,
+            down: b.down.data,
+            down_scales: words(b.down)?,
+            gate: b.gate,
+            a: b.a,
+            g: b.g,
+            y: b.y,
+            inter: v as i32,
+            act: b.act.0,
+            limit: b.act.1,
+            scale: if planted { 1.25 * b.scale } else { b.scale },
+        };
+        launch!(self.plan, [1, 1, 1], [32, 1, 1], smem plan_shared(c.experts, pairs), s; c.ids, t, k, e, h, GROUP, c.plan, c.board, c.y)?;
+        launch!(self.both, [blocks, 1, 1], [THREADS, 1, 1], smem core_shared(pairs), s;
+            c.up.data, words(c.up)?, c.down.data, words(c.down)?, e, h, i, t, k, act, c.ids, c.plan, c.board, c.x, c.wts, c.a, c.slots, c.y, beside)
     }
 
     /// The layer's experts queued on `s`.
@@ -812,9 +959,143 @@ mod bench {
         Ok(())
     }
 
+    /// The shared expert in the experts' launch against its own launches, whole layers (router, experts, shared expert): the same bits over random layers, 1 to 16 rows, with a gate and without, with
+    /// the experts' activation and others of its own; then the times.
+    fn beside(dev: &Dev, lib: &Lib, a: &Args) -> Result<()> {
+        use crate::moe::{Act, ExpertStack, MoeCfg, MoeLayer, MoeScratch, MoeWeights, Router, Shared};
+        use crate::moe_rows::Down;
+        use crate::weights::PackBuf;
+        let tiers = [INT4_TAG << 24, 0, 0];
+        let (h, i) = (2048usize, 512usize);
+        let layer = |r: &mut Rng, (experts, k): (usize, usize), (gate, act, scale): (bool, Option<Act>, f32), random: bool| -> Result<MoeLayer> {
+            let mut words = |rows: usize, cols: usize| -> Result<[Buf; 2]> {
+                if !random {
+                    return plain(dev, rows, cols);
+                }
+                Ok(stack(dev, 1, rows, cols, Some(&mut *r))?._bufs)
+            };
+            let ([ud, us], [dd, ds]) = (words(experts * 2 * i, h)?, words(experts * h, i)?);
+            let up = ExpertStack::from_buffers(INT4_TAG, tiers, experts, 2 * i, h, ud, us)?;
+            let down = Down::Block(ExpertStack::from_buffers(INT4_TAG, tiers, experts, h, i, dd, ds)?);
+            let mut pack = |rows: usize, cols: usize| -> Result<PackBuf> {
+                let [d, s] = words(rows, cols)?;
+                Ok(PackBuf::of([d, s, Buf::new(16)?], Words::Tiered { blocks: 0, block_base: 0, tiers }, rows, cols))
+            };
+            let (sup, sdown) = (pack(2 * i, h)?, pack(h, i)?);
+            let router = Buf::new(experts * h * 2)?;
+            router.write(0, &r.rows(experts * h))?;
+            let gate = match gate {
+                true => {
+                    let g = Buf::new(h * 2)?;
+                    g.write(0, &r.rows(h))?;
+                    Some(g)
+                }
+                false => None,
+            };
+            let cfg = MoeCfg { experts, router_hidden: h, hidden: h, inter: i, router: Router::softmax(k), act: Act::SwiGlu { limit: None } };
+            MoeLayer::new(cfg, MoeWeights { router, bias: None, escale: None, up, down }, Some(Shared { inter: i, up: sup, down: sdown, gate, act, scale }))
+        };
+        let mut r = Rng(0x2026_1224_0F2A_0006);
+        let kinds = [(true, None, 1.0), (false, None, 1.0), (true, Some(Act::GeGlu), 0.5), (false, Some(Act::SwiGlu { limit: Some(2.0) }), 0.5)];
+        let (mut runs, mut rows_held) = (0usize, 0usize);
+        let reps = a.num("reps", 200usize)?.div_ceil(20);
+        for (at, &kind) in kinds.iter().enumerate() {
+            let (experts, k) = [(256, 8), (40, 2), (36, 3), (64, 1)][at];
+            let l = layer(&mut r, (experts, k), kind, true)?;
+            let sc = MoeScratch::new(dev, lib, &[&l], ROWS)?;
+            let (x, y) = (Buf::new(ROWS * h * 2)?, Buf::new(ROWS * h * 2)?);
+            for t in 1..=ROWS {
+                x.write(0, &r.rows(t * h))?;
+                let one = |both: bool| -> Result<Vec<u16>> {
+                    force_both(Some(both));
+                    y.fill_async(0x7E, dev.stream)?;
+                    // SAFETY: live device buffers of the layer's sizes.
+                    unsafe { l.forward(lib, &sc, dev.stream, x.ptr, t, y.ptr)? };
+                    dev.sync()?;
+                    let mut out = vec![0u16; ROWS * h];
+                    y.read(0, &mut out)?;
+                    Ok(out)
+                };
+                force(Some(true));
+                let want = one(false)?;
+                for rep in 0..reps {
+                    let before = joined();
+                    let got = one(true)?;
+                    if joined() != before + 1 {
+                        return err(format!(
+                            "{experts} experts, {t} rows, kind {at}: the shared expert was not taken into the experts' launch, so nothing was held"
+                        ));
+                    }
+                    if got != want {
+                        let bad: Vec<usize> = (0..ROWS).filter(|&n| got[n * h..][..h] != want[n * h..][..h]).collect();
+                        let n = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                        println!(
+                            "FAIL {experts} experts, {k} a token, {t} rows, kind {at}, run {rep}: {n} values of rows {bad:?} are not the separate launches'"
+                        );
+                        return err("the shared expert in the experts' launch does not give the bits of its own launches");
+                    }
+                    (runs, rows_held) = (runs + 1, rows_held + t);
+                }
+                // (one value of one row made another between the two ways: the comparison must see that row, and no other)
+                if t == 4 || t == ROWS {
+                    let mut row = r.rows(h);
+                    x.write(3 * h * 2, &row)?;
+                    let was = one(false)?;
+                    row[7] ^= 0x40;
+                    x.write(3 * h * 2, &row)?;
+                    let got = one(true)?;
+                    let bad: Vec<usize> = (0..t).filter(|&n| got[n * h..][..h] != was[n * h..][..h]).collect();
+                    if bad != [3] {
+                        return err(format!("one value of row 3 of {t} made another, and the rows that differ are {bad:?}"));
+                    }
+                }
+            }
+        }
+        println!("ok   the shared expert in the experts' launch, {runs} calls of 1 to 16 rows ({rows_held} rows), every value that of its own launches; a value changed in one row is seen there alone");
+        if a.has("no-speed") {
+            force_both(None);
+            force(None);
+            return Ok(());
+        }
+        let (experts, k) = (256, 8);
+        let n = (a.num("mb", 3000usize)? * 1_000_000).div_ceil(3 * h * i * (2 * 4 + 1) / 16 * experts);
+        let layers = (0..n).map(|_| layer(&mut r, (experts, k), (true, None, 1.0), false)).collect::<Result<Vec<_>>>()?;
+        let sc = MoeScratch::new(dev, lib, &layers.iter().collect::<Vec<_>>(), ROWS)?;
+        let y = Buf::new(ROWS * h * 2)?;
+        println!(
+            "{} (sm_{}{}): us of a whole layer ({experts} experts of {h} by {i}, {k} a token, a shared expert with a gate), {n} layers in turn",
+            dev.name, dev.cc.0, dev.cc.1
+        );
+        println!("{:>5} | {:>8} {:>8} | {:>8} {:>8} | {:>7} | {:>6}", "rows", "apart", "joined", "joined", "apart", "saved", "%");
+        for t in a.flag("rows").unwrap_or("1,2,3,4,8,16").split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--rows {x}: not a number"))))
+        {
+            let t = t?;
+            if !(1..=ROWS).contains(&t) {
+                return err(format!("--rows {t}: 1 to {ROWS}"));
+            }
+            let calls = n.max(12);
+            let x = Buf::new(calls * t * h * 2)?;
+            x.write(0, &r.rows(calls * t * h))?;
+            let one = |both: bool| {
+                force_both(Some(both));
+                // SAFETY: live device buffers of the layers' sizes.
+                time(dev, calls, |c| unsafe { layers[c % n].forward(lib, &sc, dev.stream, x.ptr + (c * t * h * 2) as u64, t, y.ptr) })
+            };
+            let (a1, b1, b2, a2) = (one(false)?, one(true)?, one(true)?, one(false)?);
+            let (apart, both) = ((a1 + a2) / 2.0, (b1 + b2) / 2.0);
+            println!("{t:>5} | {a1:>8.1} {b1:>8.1} | {b2:>8.1} {a2:>8.1} | {:>7.1} | {:>6.1}", apart - both, 100.0 * (apart - both) / apart);
+        }
+        force_both(None);
+        force(None);
+        Ok(())
+    }
+
     pub fn run(a: &Args) -> Result<()> {
         let (dev, lib) = (Dev::new(0)?, Lib::find()?);
         let core = ExpertsCore::load()?;
+        if a.need(1, "").is_ok_and(|what| what == "beside") {
+            return beside(&dev, &lib, a);
+        }
         if a.need(1, "").is_ok_and(|what| what == "launches") {
             return launches(&dev, &lib, &core, a);
         }
@@ -883,7 +1164,7 @@ mod bench {
 mod tests {
     use super::*;
 
-    fn int4(rows: i64, cols: i64) -> Pack {
+    fn pack(rows: i64, cols: i64) -> Pack {
         Pack { data: 0, words: Words::Tiered { blocks: 0, block_base: 0, tiers: [INT4_TAG << 24, 0, 0] }, rows, cols }
     }
 
@@ -949,11 +1230,40 @@ mod tests {
     #[test]
     fn stacks_of_whole_experts_in_the_four_bit_layout_are_taken() {
         let (e, h, i) = (48i64, 1280i64, 512i64);
-        assert_eq!(shape(&int4(e * 2 * i, h), &int4(e * h, i), e as usize), Some((1280, 512)));
-        assert_eq!(shape(&int4(e * i, h), &int4(e * h, i), e as usize), None, "a first matrix with no gate");
-        assert_eq!(shape(&int4(e * 2 * i, h), &int4(e * h, i), 0), None);
-        let mut other = int4(e * h, i);
+        assert_eq!(shape(&pack(e * 2 * i, h), &pack(e * h, i), e as usize), Some((1280, 512)));
+        assert_eq!(shape(&pack(e * i, h), &pack(e * h, i), e as usize), None, "a first matrix with no gate");
+        assert_eq!(shape(&pack(e * 2 * i, h), &pack(e * h, i), 0), None);
+        let mut other = pack(e * h, i);
         other.words = Words::Tiered { blocks: 0, block_base: 0, tiers: [glyd_gpu::pack::INT5_TAG << 24, 0, 0] };
-        assert_eq!(shape(&int4(e * 2 * i, h), &other, e as usize), None, "another level");
+        assert_eq!(shape(&pack(e * 2 * i, h), &other, e as usize), None, "another level");
+    }
+
+    /// A call and its shared expert: four-bit matrices of whole shapes, 1 to 16 rows, a hidden width whose first product the step product cuts in four parts of 32 steps.
+    #[test]
+    fn a_shared_expert_joins_a_few_rows_of_its_own_layout_alone() {
+        let (e, i) = (256i64, 512i64);
+        let fits = |h: i64, t: usize, up: &Pack, down: &Pack| {
+            let (eu, ed) = (pack(e * 2 * i, h), pack(e * h, i));
+            let call = Call { up: &eu, down: &ed, experts: e as usize, act: 1, t, k: 8, x: 0, ids: 0, wts: 0, plan: 0, board: 0, a: 0, slots: 0, y: 0 };
+            Beside { up, down, act: (1, f32::INFINITY), gate: 0, scale: 1.0, a: 0, g: 0, y: 0 }.fits(&call)
+        };
+        let (up, down) = (pack(2 * i, 2048), pack(2048, i));
+        assert!([1, 2, 4, 16].iter().all(|&t| fits(2048, t, &up, &down)));
+        assert!(!fits(2048, 0, &up, &down) && !fits(2048, 17, &up, &down));
+        assert!(fits(2048, 4, &pack(2 * 1024, 2048), &pack(2048, 1024)), "a shared expert wider than the experts");
+        assert!(!fits(1280, 4, &pack(2 * i, 1280), &pack(1280, i)), "another cut of its first product");
+        assert!(!fits(2048, 4, &pack(i, 2048), &down), "a first matrix with no gate");
+        let mut six = pack(2048, i);
+        six.words = Words::Tiered { blocks: 0, block_base: 0, tiers: [glyd_gpu::pack::INT6_TAG << 24, 0, 0] };
+        assert!(!fits(2048, 4, &up, &six), "a matrix of another level");
+    }
+
+    /// The board has a count for each group of 8 rows of the shared expert, after all it had.
+    #[test]
+    fn the_board_has_room_for_the_shared_experts_counts() {
+        for (t, groups) in [(1, 1), (8, 1), (9, 2), (16, 2), (17, 3)] {
+            assert_eq!(board_ints(t, 8, 2048), 64 + 40 * t + t + 32 * t + groups);
+        }
+        assert_eq!((std::mem::size_of::<BesideArgs>(), std::mem::align_of::<BesideArgs>()), (80, 8));
     }
 }

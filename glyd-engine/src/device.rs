@@ -24,6 +24,8 @@ pub enum Attr {
     Integrated = 18,
     /// Windows' TCC mode (1) or a display driver, WDDM (0).
     Tcc = 35,
+    /// The width of the bus to the GPU's memory, in bits.
+    MemoryBus = 37,
     CcMajor = 75,
     CcMinor = 76,
     /// The most shared memory a block may ask for once its kernel opts in.
@@ -877,7 +879,8 @@ mod tests {
     /// The attribute and flag numbers are the driver's (CUDA's cuda.h; an AMD build's table maps the attributes to HIP's).
     #[test]
     fn the_numbers_are_the_drivers() {
-        let attrs = [(Attr::WarpSize, 10), (Attr::Sms, 16), (Attr::Tcc, 35), (Attr::CcMajor, 75), (Attr::CcMinor, 76), (Attr::SmemOptin, 97)];
+        let attrs =
+            [(Attr::WarpSize, 10), (Attr::Sms, 16), (Attr::Tcc, 35), (Attr::MemoryBus, 37), (Attr::CcMajor, 75), (Attr::CcMinor, 76), (Attr::SmemOptin, 97)];
         assert!(attrs.iter().all(|&(a, n)| a as i32 == n));
         assert_eq!([HostMem::Pinned as u32, HostMem::Portable as u32, HostMem::Mapped as u32, HostMem::Shared as u32], [0, 1, 2, 3]);
         // cuda.h's CUtensorMap: 128 bytes, aligned to 128 by CUDA 13's toolkit and to 64 by CUDA 12's (the main fatbin's, build.rs's cfg)
