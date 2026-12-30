@@ -5261,7 +5261,7 @@ fn ernie_5_5s_released_config_is_read_and_described_part_by_part() {
     assert!(crate::dynamic::split::loader(&d).is_ok());
     let x = crate::dynamic::split::lowered_described(&d, 43, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(x.layers.len(), 43);
-    assert!(super::kinds::DSpark::AFTER_NOT_RUN.ends_with("which the executor does not run yet"));
+    assert!(super::kinds::DSpark::CORRECTED_NOT_RUN.ends_with("which the executor does not run yet"));
 }
 
 /// ERNIE-5.5-Flash-Preview's released header: the description reads every one of its 70,826 tensors, the drafter's too, each at the shape the

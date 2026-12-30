@@ -15124,12 +15124,13 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
     ] {
         k.raw(x);
     }
-    // (a DSpark drafter: `n_mtp_layers` of the decoder's layers with the window alone, the format's default where the config does not say)
+    // (a DSpark drafter: `n_mtp_layers` of the decoder's layers with the window alone, the format's default where the config does not say. Its targets are read
+    // after their layers: every V4 release with a drafter keeps `h.mean(dim=2)` of what the layer returns, inference/model.py's `Transformer.forward`)
     let draft = match (comp_template, moe_template) {
         (Some(c), Some(mut m)) => {
             let window = Comp { ratio: 0, overlap: false, rope: main_rope.clone(), indexer: None, ..c };
             (m.router.hash, m.router.bias) = (false, true);
-            dspark_head(&k, k.opt_usize("n_mtp_layers")?.unwrap_or(DSPARK_LAYERS), window, m, Residual::Streams(streams), Norm::rms(eps))?
+            dspark_head(&k, k.opt_usize("n_mtp_layers")?.unwrap_or(DSPARK_LAYERS), window, m, Residual::Streams(streams), Norm::rms(eps), true)?
         }
         _ => None,
     };
@@ -15174,8 +15175,9 @@ const DSPARK_LAYERS: usize = 3;
 
 /// A DeepSeek release's DSpark drafter (`dspark_*` keys; `kinds::DSpark`), where the config has one: `layers` draft layers, each the model's
 /// decoder layer with the window alone (the attention `window` with the model's own form, the feed-forward `moe`) on the model's residual rule,
-/// drafting `dspark_block_size` tokens from main_x of `dspark_target_layer_ids`; a Markov head of `dspark_markov_rank` and a confidence head.
-fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residual, norm: Norm) -> Result<Option<MtpHead>> {
+/// drafting `dspark_block_size` tokens from main_x of `dspark_target_layer_ids`; a Markov head of `dspark_markov_rank` and a confidence head. `after`: where
+/// the release's own code reads a target layer (`DSpark::after`; no key of the config says it).
+fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residual, norm: Norm, after: bool) -> Result<Option<MtpHead>> {
     let Some(block) = k.opt_usize("dspark_block_size")? else { return Ok(None) };
     let targets: Vec<usize> = k
         .raw("dspark_target_layer_ids")
@@ -15188,7 +15190,7 @@ fn dspark_head(k: &Keys, layers: usize, window: Comp, moe: Moe, residual: Residu
         targets,
         markov_rank: k.usize("dspark_markov_rank")?,
         confidence: true,
-        after: false,
+        after,
         flash: None,
     };
     let b = |body: Body| Block { norm_in: norm, body, norm_out: None, residual: residual.clone() };
@@ -15564,13 +15566,14 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
     ] {
         k.raw(x);
     }
-    // (the DSpark drafter: its layers the decoder's with the window alone, their experts its own count)
+    // (the DSpark drafter: its layers the decoder's with the window alone, their experts its own count; its targets read before their layers and after an
+    // Engram block there, as the release's inference/model.py says of its own: "the attention input of its target layers, not their output")
     let window_attn = Comp { ratio: 0, rope: main.clone(), indexer: None, share: None, ..comp_template.ok_or_else(|| Error(format!("{mt}: no layers")))? };
     let mut dmoe = moe_template.ok_or_else(|| Error(format!("{mt}: no layers")))?;
     dmoe.router.top_k = k.opt_usize("dspark_num_experts_per_tok")?.unwrap_or(top_k);
     dmoe.experts = k.opt_usize("dspark_n_routed_experts")?.unwrap_or(ne);
     let n_draft = k.opt_usize("n_mtp_layers")?.unwrap_or(mtp_layers);
-    let draft = dspark_head(&k, n_draft, window_attn, dmoe, Residual::Streams(streams), rn)?;
+    let draft = dspark_head(&k, n_draft, window_attn, dmoe, Residual::Streams(streams), rn, false)?;
     let desc = ModelDesc {
         hidden: d,
         vocab,
@@ -16138,10 +16141,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     }
     // the drafter: a stage a target layer, each the compressed attention's window (with the compressing layers' rotary) and the experts
     let stage = Comp { ratio: 0, ..comp.clone() };
-    let mut draft = if targets.is_empty() { None } else { dspark_head(&k, targets.len(), stage, moe.clone(), residual.clone(), norm)? };
-    if let Some(ds) = draft.as_mut().and_then(|h| h.dspark.as_mut()) {
-        ds.after = true;
-    }
+    let draft = if targets.is_empty() { None } else { dspark_head(&k, targets.len(), stage, moe.clone(), residual.clone(), norm, true)? };
     let desc = ModelDesc {
         hidden: d,
         vocab,
