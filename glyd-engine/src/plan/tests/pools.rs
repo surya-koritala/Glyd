@@ -1530,6 +1530,9 @@ fn a_whole_model_on_the_gpu_leaves_a_conversation_its_room() {
         assert!(f.text.contains("experts in the computer's memory: ") && !f.text.contains("asks first"), "{mib}: {}", f.text);
         let asked = fit(mib, 200, &["--context", &short.to_string()]);
         assert!(asked.json["experts"].is_null() && asked.json["context"] == short, "{mib}: {}", asked.text);
+        // (a cache of experts that was asked for is no choice of the planner's: nothing is said of another form)
+        let cached = fit(mib, 200, &["--expert-cache", "8"]);
+        assert!(cached.json["experts"].is_object() && cached.json["whole_on_gpu_context"].is_null(), "{mib}: {}", cached.text);
         // (a computer whose memory has no room for them)
         let little = fit(mib, 6, &[]);
         assert!(little.json["experts"].is_null() && little.json["context"] == short, "{mib}: {}", little.text);

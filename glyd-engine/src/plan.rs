@@ -8486,9 +8486,9 @@ pub mod sizing {
         }
         // (at penguin too, where the dense engine holds the experts lossless: the expert cache holds them as it holds the release's on the dynamic route, each
         // stack's tiered pack cut per expert, every one in the computer's memory and copied to a place as the router asks: src/dynamic/experts.rs `held`)
-        // (the whole model on the GPU with less context than a conversation takes, which nobody named: its experts go to the computer's memory where they fit there, slower and with the longer context)
+        // (the whole model on the GPU with less context than a conversation takes, where neither that nor a cache of experts was asked for: its experts go to the computer's memory where they fit there, slower and with the longer context)
         let least = crate::plan::PREFERRED_CTX.min(lv.max_pos);
-        let short = fitted.as_ref().ok().filter(|p| asked.is_none() && whole_on_one(p) && p.context < least).map(|p| p.context);
+        let short = fitted.as_ref().ok().filter(|p| asked.is_none() && cache.is_none() && whole_on_one(p) && p.context < least).map(|p| p.context);
         if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some() || short.is_some()) {
             // (its context the one asked, else LOSSY_CTX, every one of its users holding it)
             let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos.max(LOSSY_MIN_CTX));
