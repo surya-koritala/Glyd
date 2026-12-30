@@ -26,6 +26,10 @@
   <a href="https://github.com/sponsors/surya-koritala">Sponsor</a>
 </p>
 
+<p align="center"><img src="docs/img/glyd-speed.svg" alt="Tokens a second on one H100 PCIe, Nemotron. 16 people at once: Glyd 2,220, vLLM 1,902, SGLang 1,515, llama.cpp 571. 32 people at once: Glyd 2,778, vLLM 2,548, SGLang 2,366, llama.cpp 670. A 12B Gemma takes 15.8 GiB in Glyd in place of 22.3, with every weight the same." width="880"></p>
+
+<p align="center"><sub>Nemotron on one H100 PCIe, 30 December 2026. <a href="benchmarks/gpu/h100-nemotron-many-users-2026-12-30/README.md">How we measured, with every command and the rows we do not lead</a>.</sub></p>
+
 Glyd is an open-source inference engine for large language models, written in Rust with its own CUDA kernels. It
 compresses a model's weights, losslessly or at a lossy level you choose, plans the model to the GPUs, RAM
 and disk you have, and serves it with OpenAI-, Anthropic- and Ollama-compatible APIs.
@@ -73,13 +77,14 @@ fit in the GPU's memory; when a new one needs the room, the one used longest ago
 
 The planner picks the best level that fits: penguin where the model fits, else the highest lossy level that does. Ask for
 one with a tag: `glyd run granite4.2:3b:wren`. A mixture of experts may hold what is neither an
-expert nor a feed-forward at more bits than its level's (Nemotron at wren: six); the load's line and `glyd fit` say so. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
+expert nor a feed-forward at more bits than its level's (Nemotron and Qwen4 at wren: six); the load's line and `glyd fit` say so. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
 
 ## Supported hardware
 
 | Vendor | System | GPUs | Status |
 | :--- | :--- | :--- | :--- |
-| NVIDIA | Linux&nbsp;x86_64 | Turing to Blackwell: RTX 20, 30, 40 and 50 series, RTX A-series and Ada, T4, A100, L4, L40S, H100, H200, B200 | Supported |
+| NVIDIA | Linux&nbsp;x86_64 | Turing to Blackwell: RTX 20, 30, 40 and 50 series, RTX A-series and Ada, T4, A100, L4, L40S, H100, H200 | Supported |
+| NVIDIA | Linux&nbsp;x86_64 | B200 | Built, not&nbsp;run |
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview: [run from install to uninstall](benchmarks/gates/alpha-2026-12-28/README.md) on Windows Server 2025, not&nbsp;yet on Windows 10 and 11 |
 | AMD | Linux&nbsp;x86_64 | Radeon RX 6000, 7000 and 9000, the larger GPUs inside Ryzen AI processors, Instinct MI300 and later | Preview: tried on one small GPU inside a Ryzen so far |
@@ -99,7 +104,7 @@ and at kestrel, linnet and wren
 
 ## Supported model families
 
-Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors (packed integers, FP8, MXFP8, NVFP4, MXFP4, INT8), MLX (affine) and bitsandbytes checkpoints decoded the same way.
+Glyd supports model families, not individual models: any size or fine-tune of these families that fits the machine is taken, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors (packed integers, FP8, MXFP8, NVFP4, MXFP4, INT8), MLX (affine) and bitsandbytes checkpoints decoded the same way.
 
 | Family | Levels |
 | :--- | :--- |
@@ -143,6 +148,9 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | <img src="docs/img/families/stepfun-ai.png" alt="" width="20" height="20" align="texttop"> Step | penguin |
 | <img src="docs/img/families/swiss-ai.png" alt="" width="20" height="20" align="texttop"> Apertus | penguin, kestrel, linnet, wren |
 | <img src="docs/img/families/answerdotai.png" alt="" width="20" height="20" align="texttop"> ModernBERT | penguin, kestrel, linnet, wren |
+
+Eighteen of the families have had a release of theirs run whole on a GPU by us. The others, most of whose releases are larger than the GPUs Glyd is tested on,
+are checked on small models built to their releases' layout: [which is which](docs/guide/src/introduction.md#which-families-have-been-run-whole).
 
 The engine tells a family by a model's `config.json`, not by its name. The logos are their owners' trademarks and show who makes each family; none of them endorses Glyd or is affiliated with it.
 

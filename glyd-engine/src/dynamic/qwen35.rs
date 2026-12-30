@@ -181,6 +181,7 @@ fn load_experts(
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: None,

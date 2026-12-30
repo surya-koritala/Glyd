@@ -1841,6 +1841,16 @@ pub fn head_places(users: usize, rows: usize, each: usize) -> usize {
     (1..=users.min(rows)).map(|n| (n * each).min(rows - n)).max().unwrap_or(0)
 }
 
+/// The most tokens copied from a sequence's own text that ride in a step beside a draft head: more than the head's own guesses, for the next token of a long match is nearly always the copy's, and there is no pass of the head to make
+/// it. As many as a sequence with recurrent states has rows held for (`dynamic::VERIFY_ROWS`); a server's only sequence has `alone` (`dynamic::copies_alone`).
+pub const COPY_GUESSES: usize = crate::dynamic::VERIFY_ROWS - 1;
+
+/// `head_places`, and never fewer than one sequence copies from its own text: the guesses of either kind that a step has rows for.
+pub fn guess_places(users: usize, rows: usize, each: usize, alone: usize) -> usize {
+    let copies = if users == 1 { alone } else { COPY_GUESSES };
+    head_places(users, rows, each).max(copies.min(rows.saturating_sub(1)))
+}
+
 /// The guesses a user whose places come before a context that nobody named grows (`sizing::places_first`), on a model with no experts. Between 1 and `HEAD_GUESSES`: each one more makes several users'
 /// replies faster and every user's context shorter, on a GPU the model just fits. One, for the first guess brings the most (measured on an L40S), and the further ones come of what the contexts leave.
 pub const HEAD_FIRST: usize = 1;
@@ -2907,6 +2917,10 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
+    /// The table of the parts the plan has the model by, where that is not the family's own for want of room (`parts::steps`, `sizing::rest_is_short`).
+    pub rest: Option<crate::parts::Parts>,
+    /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
+    pub rest_else: Vec<(crate::parts::Parts, usize)>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -4258,6 +4272,9 @@ pub(crate) fn exact_options(
     probed: bool,
     positions: f64,
 ) -> Option<(Vec<Candidate>, Vec<crate::ui::Refusal>)> {
+    // (a cluster's machines as the daemons give them (`--machine`), planned as `--cluster`'s: `sizing::marked`)
+    let clustered = (machine.name == CLUSTER_NAME && !a.has("cluster")).then(|| a.with(&["cluster"], String::new()));
+    let a = clustered.as_ref().unwrap_or(a);
     let (main, target, devs, reach) = sizing_inputs(a, machine, probed)?;
     let tries: Vec<&'static str> = match level {
         Some(l) => vec![l],
@@ -5299,10 +5316,17 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }
     if let Some(words) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| {
         let dir = std::path::Path::new(model);
-        crate::parts::said(dir.is_dir().then_some(dir), &*crate::cli::model_config(model).ok()?, lp.layout)
+        crate::parts::said(dir.is_dir().then_some(dir), &*crate::cli::model_config(model).ok()?, lp.layout, lp.rest)
     }) {
         v["parts"] = serde_json::json!(words);
         s += &format!("note: at this level {words}\n");
+        let others = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map_or(&[][..], |lp| &lp.rest_else);
+        if !others.is_empty() {
+            v["parts_else"] = others.iter().map(|(t, ctx)| serde_json::json!({"parts": t.words(true), "context": ctx})).collect();
+        }
+        for (t, ctx) in others {
+            s += &format!("note: with --context {ctx} this GPU has {}\n", t.words(true).unwrap_or_default());
+        }
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
     let release = std::path::Path::new(model);
@@ -5313,6 +5337,17 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         v["pack"] = serde_json::json!({"level": level, "disk_bytes": own, "shared_bytes": shared});
         let more = if shared > 0 { format!(", and {} more on another disk than the release's", gb(shared)) } else { String::new() };
         s += &format!("note: a pack of it at {level} (glyd pack {} OUT --level {level}) takes {} on the disk{more}\n", levels::split_tag(&given).0, gb(own));
+    }
+    // (what the first start at the level writes by itself: the one copy of its routed experts, against the disk of this computer)
+    let copy = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|_| f.packed.is_none());
+    if let Some((level, n)) = copy.and_then(|lp| Some((lp.level, crate::cli::experts_copy_bytes(&*crate::cli::model_config(model).ok()?, lp.layout)?))) {
+        let free = if a.has("machine") { None } else { crate::hub::disk_free(&crate::store::existing_ancestor(&crate::store::packed_root())) };
+        v["experts_copy"] = serde_json::json!({"level": level, "disk_bytes": n, "disk_free_bytes": free});
+        let room = free.map_or(String::new(), |f| format!(", of {} free there", gb(f)));
+        s += &format!(
+            "note: the first start at {level} packs its experts once into the cache, about {} on the disk{room}; without that room every start packs them\n",
+            gb(n)
+        );
     }
     if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
         s += &format!("note: {n}\n");
@@ -6534,7 +6569,7 @@ pub mod sizing {
         let headed = |held: u64| plain(held) + held * h.sequence(ctx) + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = |places: u64| p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes(places));
-        let notes = if users > 1 || h.held_alone { users * h.held } else { 0 };
+        let notes = h.notes(users as usize);
         // (past one a user the guesses take what no conversation uses: where the pools hold fewer whole contexts than users, all the GPU has left is the pools')
         let one = users.min(most);
         let top = if held == users { most } else { one };
@@ -6652,6 +6687,43 @@ pub mod sizing {
             return p;
         }
         LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
+    }
+
+    /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`): what a coding agent's first message takes, its tools and rules among it.
+    const REST_CTX: usize = 16384;
+
+    /// Whether the plan `short`, by the table of `parts::steps` that takes the least memory, is taken before the plan `full`, by one closer to the release: where one GPU holds the whole model at `short` and
+    /// `full` puts experts in the computer's memory, or has fewer users, no draft head where `short` has one, or a context that is under the one a plan prefers to anything it could have for less, or under
+    /// `REST_CTX` where `short` has more than a third more.
+    fn rest_is_short(full: &LoadPlan, short: &LoadPlan) -> bool {
+        let as_good = same_but_context(full, short)
+            && full.context >= short.context.min(crate::plan::PREFERRED_CTX)
+            && (full.context >= REST_CTX || full.context * 4 >= short.context * 3);
+        whole_on_one(short) && !as_good
+    }
+
+    /// Whether both plans hold the whole model on one GPU, for as many users, with the same guesses of a draft head.
+    fn same_but_context(a: &LoadPlan, b: &LoadPlan) -> bool {
+        whole_on_one(a) && whole_on_one(b) && a.users == b.users && a.head.held().map(|h| h.guesses) == b.head.held().map(|h| h.guesses)
+    }
+
+    /// The plan to load of `all`, those of the tables of `parts::steps` in their order, each with what it was made of: the first that is not short beside the last (`rest_is_short`), with the others that a person
+    /// may have by asking for their context (`LoadPlan::rest_else`). Where none of them loads, what refuses the last.
+    fn step_of<T>(all: Vec<(crate::parts::Parts, Done<(T, LoadPlan)>)>) -> Done<(T, LoadPlan)> {
+        let least = all.last().and_then(|(_, r)| r.as_ref().ok()).map(|(_, p)| p.clone());
+        let taken = all.iter().position(|(_, r)| r.as_ref().is_ok_and(|(_, p)| least.as_ref().is_none_or(|l| p == l || !rest_is_short(p, l))));
+        let at = taken.unwrap_or(all.len() - 1);
+        let mut others: Vec<(crate::parts::Parts, usize)> = Vec::new();
+        if let Some(Ok((_, p))) = all.get(at).map(|x| &x.1) {
+            for (i, (t, r)) in all.iter().enumerate().filter(|x| x.0 != at) {
+                let Ok((_, o)) = r else { continue };
+                if same_but_context(p, o) && o.context >= crate::plan::PREFERRED_CTX && if i < at { o.context < p.context } else { o.context > p.context } {
+                    others.push((*t, o.context));
+                }
+            }
+        }
+        let (table, plan) = all.into_iter().nth(at).expect("a table");
+        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, ..p }))
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6775,6 +6847,8 @@ pub mod sizing {
                 spread: None,
                 tables: 0,
                 embed: 0,
+                rest: None,
+                rest_else: Vec::new(),
                 copies: 0,
             }
         }
@@ -7385,6 +7459,8 @@ pub mod sizing {
         pub zero: u64,
         /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::notes_planned`); 0: its model has none, or an operation on them that takes no such rows.
         pub held: u64,
+        /// The same of a server's only sequence, whose steps have more guesses.
+        pub held_one: u64,
         /// Its guesses ride only where those rows are held, and take no places for the states after them (`dynamic::held_alone`).
         pub held_alone: bool,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
@@ -7405,6 +7481,15 @@ pub mod sizing {
             self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx, beside))
         }
 
+        /// The bytes of the rows that `users` sequences hold beside their states: none where a server of one takes places for the states after its guesses.
+        pub(crate) fn notes(&self, users: usize) -> u64 {
+            match users {
+                0 | 1 if self.held_alone => self.held_one,
+                0 | 1 => 0,
+                n => n as u64 * self.held,
+            }
+        }
+
         /// The most guesses for a sequence that places are planned for (`HeadRoom::each`).
         pub(crate) fn each(&self) -> usize {
             self.room.as_ref().map_or(super::HEAD_GUESSES, |r| r.each())
@@ -7412,7 +7497,7 @@ pub mod sizing {
 
         /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
         pub(crate) fn places(&self, users: usize) -> usize {
-            self.room.as_ref().map_or_else(|| super::head_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
+            self.room.as_ref().map_or_else(|| super::guess_places(users, self.rows, super::HEAD_GUESSES, super::COPY_GUESSES), |r| r.places(users))
         }
 
         /// The same on a GPU that takes every guess of a head (`dynamic::takes_every_guess`), in steps of as many rows as a block draft model's.
@@ -7453,6 +7538,7 @@ pub mod sizing {
                 rings: Vec::new(),
                 zero: 0,
                 held: 0,
+                held_one: 0,
                 held_alone: false,
                 experts: false,
             }))
@@ -7657,10 +7743,10 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
     ) -> Done<LevelOf> {
-        level_at(a, model, name, layout, c, gen, packed, asked, 0, false)
+        level_at(a, model, name, layout, c, gen, packed, asked, 0, None, false)
     }
 
-    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter; `as_released`: at the lossless level the experts of any family are held as the dynamic route's loader holds them.
+    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and by the table `rest` in the place of the family's where that is given (`parts::steps`); `as_released`: at the lossless level the experts of any family are held as the dynamic route's loader holds them.
     #[allow(clippy::too_many_arguments)]
     fn level_at(
         a: &Args,
@@ -7672,6 +7758,7 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
         part: usize,
+        rest: Option<crate::parts::Parts>,
         as_released: bool,
     ) -> Done<LevelOf> {
         let tag = level_name(layout);
@@ -7691,6 +7778,10 @@ pub mod sizing {
         // (experts stacked a layer in FP8 with an fp32 scale a block, Step5's release: as released at penguin, no block level of them)
         if !matches!(layout, Layout::Tiered | Layout::Twelve) && crate::dynamic::lower::stacked_f8_blocks(&d) {
             return Err(refuse(crate::ffi::Error(crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY.into())));
+        }
+        // (a text diffusion model, before its files are packed at a level its loader refuses)
+        if !matches!(layout, Layout::Tiered | Layout::Twelve) && d.steps.is_some() {
+            return Err(refuse(crate::ffi::Error(crate::denoise::PENGUIN_ONLY.into())));
         }
         // (a lossy level is a save's: one of experts stacked in one tensor a layer, as stored, turned or with their gate and up rows interleaved (Granite
         // Swash's, Ergo's, Inkling's), holds them a pack an expert, `pack::walk`)
@@ -7795,7 +7886,8 @@ pub mod sizing {
             Some((level, manifest)) => crate::parts::Parts::of_save(&manifest, level).map_err(refuse)?,
             None => None,
         };
-        let (parts, of) = (made.unwrap_or_else(|| crate::parts::Parts::of(row.family, moe.is_some(), at)), d.parts());
+        let family = if packed.is_some() { crate::parts::Parts::silent } else { crate::parts::Parts::of };
+        let (parts, of) = (made.unwrap_or_else(|| rest.unwrap_or_else(|| family(row.family, moe.is_some(), at))), d.parts());
         let part_at = |p: &Pack35| parts.at(crate::parts::of_members(&of, p.parts.iter().map(|x| &x.0)));
         // (as `Dyn::unpack_small` makes them: neither the embedding's nor the head's, which other kernels read, nor those of a level that codes whole matrices)
         let of_a_layer = |p: &Pack35| p.parts.iter().all(|(n, _)| *n != d.embed && Some(n) != d.head.as_ref() && !n.contains(".experts."));
@@ -7884,6 +7976,7 @@ pub mod sizing {
                         last,
                         block: true,
                         held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                        held_one: crate::dynamic::notes_planned(&low, 1, true).unwrap_or(0),
                         held_alone: crate::dynamic::held_alone(&low),
                         zero,
                         experts: moe.is_some(),
@@ -7915,6 +8008,7 @@ pub mod sizing {
                     last,
                     block: false,
                     held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                    held_one: crate::dynamic::notes_planned(&low, 1, true).unwrap_or(0),
                     held_alone: crate::dynamic::held_alone(&low),
                     zero,
                     experts: moe.is_some(),
@@ -7972,7 +8066,7 @@ pub mod sizing {
             steps: (crate::dynamic::StepRoom::of(&low, lossy.chunk).of_server(served(a)), asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX), !a.has("no-draft")),
             longer: if layout == Layout::Hummingbird { None } else { pass_more(&d, &low, lossy.chunk, longer_head) },
             wider: 0,
-            layers: Some(LayerBytes { whole, dense, ram, ram_refused, embed: embedding, head: head_bytes, low }),
+            layers: Some(LayerBytes { whole, dense, ram, ram_refused, embed: embedding, head: head_bytes, low: marked(a, low) }),
             tables,
             tower: tower_gpu,
             embed,
@@ -8116,22 +8210,29 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
-        let level = |part: usize| -> Done<LevelOf> {
-            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, false)?;
+        // (`rest`: a table in the place of the family's, `step_of`)
+        let level = |part: usize, rest: Option<crate::parts::Parts>| -> Done<LevelOf> {
+            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, rest, false)?;
             lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
             lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
             Ok(lv)
         };
-        let lv = level(0)?;
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let plan = |lv: &LevelOf| lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, lv);
-        let p = plan(&lv)?;
-        let (lv, p) = pass_for_several(a, lv, p, devs, plan);
-        let (lv, p) = longer_part(lv, p, |part| {
-            let lv = level(part)?;
+        let planned = |rest: Option<crate::parts::Parts>| -> Done<(LevelOf, LoadPlan)> {
+            let lv = level(0, rest)?;
             let p = plan(&lv)?;
-            Ok(pass_for_several(a, lv, p, devs, plan))
-        });
+            let (lv, p) = pass_for_several(a, lv, p, devs, plan);
+            Ok(longer_part(lv, p, |part| {
+                let lv = level(part, rest)?;
+                let p = plan(&lv)?;
+                Ok(pass_for_several(a, lv, p, devs, plan))
+            }))
+        };
+        // (a saved directory holds what it says)
+        let own = packed.is_some() || crate::tune!("GLYD_ENGINE_PARTS").is_some();
+        let steps = c.family().filter(|_| !own).map_or(Vec::new(), |f| crate::parts::steps(f, layout));
+        let (lv, p) = if steps.is_empty() { planned(None)? } else { step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect())? };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
@@ -8784,6 +8885,8 @@ pub mod sizing {
             }),
             tables: 0,
             embed: 0,
+            rest: None,
+            rest_else: Vec::new(),
             copies: 0,
         }
     }
@@ -9895,6 +9998,8 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            rest: None,
+            rest_else: Vec::new(),
             copies: 0,
         })
     }
@@ -10211,7 +10316,7 @@ pub mod sizing {
             return left("the whole model is not on one GPU".into(), p);
         };
         let model = a.pos.get(1).map_or(name, String::as_str);
-        let lv = match level_at(a, model, name, p.layout, c, None, None, Some(p.context), p.chunk, true) {
+        let lv = match level_at(a, model, name, p.layout, c, None, None, Some(p.context), p.chunk, None, true) {
             Ok(lv) => lv,
             Err(r) => return left(r.what, p),
         };
@@ -10268,7 +10373,7 @@ pub mod sizing {
         wider: u64,
     ) -> Done<LoadPlan> {
         // (the sequences' keys, values and states: the description's lowered as the loader lowers it, at the context, for the users)
-        let low = lowered(name, c, ctx + DYN_CHUNK + 16)?;
+        let low = marked(a, lowered(name, c, ctx + DYN_CHUNK + 16)?);
         let bf16 = Some(crate::dynamic::SeqRoom::of(&low, ctx, DYN_CHUNK));
         let held = |seq: Option<crate::dynamic::SeqRoom>, pages: bool| {
             size_dynamic_held(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider, &low, seq, pages)
@@ -10283,6 +10388,15 @@ pub mod sizing {
             (b, _) => b,
         }
         .map(|p| with_notes(a, p, &low, &[]))
+    }
+
+    /// The description `low` as a plan counts its sequences: where the plan is for a cluster's machines (`a`: `--cluster`), each recurrent state twice, for a stage there
+    /// keeps a session's states a second time as they were at its mark (`Dyn::stage_seqs`), which the stages of one computer do not.
+    fn marked(a: &Args, mut low: crate::dynamic::ModelDesc) -> crate::dynamic::ModelDesc {
+        if a.has("cluster") {
+            low.states.iter_mut().for_each(|s| *s *= 2);
+        }
+        low
     }
 
     /// The description of the model `c` lowered as the dynamic route's loaders lower it, for `max_pos` positions (`split::lowered_of`), or the refusal of the
@@ -11142,6 +11256,8 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            rest: None,
+            rest_else: Vec::new(),
             copies: 0,
         })
     }
@@ -11663,6 +11779,8 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            rest: None,
+            rest_else: Vec::new(),
             copies: 0,
         }
     }

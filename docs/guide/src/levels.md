@@ -96,8 +96,8 @@ glyd pack Qwen/Qwen4-35B-A3B OUT --level wren --parts mlp=wren,rest=kestrel --ca
 
 The table has a `KIND=LEVEL` for each kind that is named, with commas between them: `shared` (a shared expert), `mlp` (the feed-forwards),
 `attention`, `recurrent` (the linear attention and other recurrent layers), `embedding`, `head`, and `rest`, everything the others leave, which
-is always needed. A model's routed experts are at `--level`. The line above keeps the experts in four bits a weight and everything else in six:
-a larger pack than plain wren, in which the matrices that every token goes through lose less. The pack says its table in `glyd.json`, and `run`
+is always needed. A model's routed experts are at `--level`. The line above keeps the experts in four bits a weight and everything else in six, as Nemotron and Qwen4 have it at wren
+with no table named: the matrices that every token goes through lose less, in a pack a little larger than one in four bits throughout. The pack says its table in `glyd.json`, and `run`
 and `serve` read it from there.
 
 A kind of part can be at penguin too, which keeps the release's own values: `--parts mlp=wren,rest=penguin`. The pack holds those matrices in

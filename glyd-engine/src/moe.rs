@@ -1104,7 +1104,7 @@ impl MoeKern {
             choose: match crate::tune!("GLYD_ENGINE_CHOICE").as_deref() {
                 Some("0") => false,
                 Some("1") => true,
-                _ => crate::fold::hopper_gpu()?,
+                _ => crate::fold::hopper_gpu()? || crate::fold::by_chip()?,
             }
             .then(|| selects(dev, true))
             .transpose()?,
@@ -2481,28 +2481,8 @@ impl MoeLayer {
                 };
             }
         }
-        // (the experts in one launch where that was measured to be the faster: `ExpertsCore::choice`. The same bits)
-        if let (None, None, true, Down::Block(down)) = (&hopper, way, calls <= 1 && self.cache.is_none() && c.router.zero == 0, &self.w.down) {
-            let whole = [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
-            let (kk, act) = (c.router.top_k, c.fused());
-            let room = sc.ws.bytes >= pairs * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, kk, c.hidden) * 4;
-            if whole && room && ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, kk))?.is_some() {
-                let call = experts_core::Call {
-                    up: &self.w.up.pack,
-                    down: &down.pack,
-                    experts: c.experts,
-                    act,
-                    t,
-                    k: kk,
-                    x,
-                    ids: sc.ids.ptr,
-                    wts: sc.wts.ptr,
-                    plan: sc.plan.ptr,
-                    board: sc.board.ptr,
-                    a: sc.a.ptr,
-                    slots: sc.ws.ptr,
-                    y,
-                };
+        if let (None, None, true) = (&hopper, way, calls <= 1 && self.cache.is_none()) {
+            if let Some(call) = self.one_launch(sc, x, t, y)? {
                 return sc.core.run(s, &call);
             }
         }
@@ -2552,6 +2532,55 @@ impl MoeLayer {
             Down::Rows(_) if self.w.up.tp_rows > 0 => err("experts sliced across GPUs with a second matrix in a row layout"),
             Down::Rows(r) => sc.rk.down(s, c, r, rows, sc.plan.ptr, way.unwrap_or(sc.ids.ptr), sc.part.ptr, sc.part.bytes, t),
         }
+    }
+
+    /// The call that takes the layer's experts in one launch, the same bits, where that was measured to be the faster (`ExpertsCore::choice`); None: the step products. (A layer whose experts are all
+    /// on this GPU, whole.)
+    fn one_launch<'a>(&'a self, sc: &MoeScratch, x: u64, t: usize, y: u64) -> Result<Option<experts_core::Call<'a>>> {
+        let (c, Down::Block(down)) = (&self.cfg, &self.w.down) else { return Ok(None) };
+        let whole = c.router.zero == 0 && [&self.w.up, down].iter().all(|st| st.tp_rows == 0 && st.placed == 0);
+        let (k, act) = (c.router.top_k, c.fused());
+        let room = sc.ws.bytes >= t * k * c.hidden * 4 && sc.board.bytes >= experts_core::board_ints(t, k, c.hidden) * 4;
+        if !whole || !room || ExpertsCore::choice(&self.w.up.pack, &down.pack, c.experts, act, (t, k))?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(experts_core::Call {
+            up: &self.w.up.pack,
+            down: &down.pack,
+            experts: c.experts,
+            act,
+            t,
+            k,
+            x,
+            ids: sc.ids.ptr,
+            wts: sc.wts.ptr,
+            plan: sc.plan.ptr,
+            board: sc.board.ptr,
+            a: sc.a.ptr,
+            slots: sc.ws.ptr,
+            y,
+        }))
+    }
+
+    /// The layer's experts and its shared expert, its gate and its add as one launch where that takes them both (`experts_core::Beside::joins`): the calls of its two parts. None: the shared expert has launches
+    /// of its own.
+    fn joined<'a>(&'a self, by: &dyn DenseBy, sc: &MoeScratch, x: u64, t: usize, y: u64) -> Result<Option<(experts_core::Call<'a>, experts_core::Beside<'a>)>> {
+        let plain = t > 0 && self.hb.is_none() && self.f8.is_none() && self.cache.is_none() && self.hb_cache.is_none() && self.shared8.is_none();
+        let Some(sx) = self.shared.as_ref().filter(|sx| plain && sx.up.tp_rows == 0 && sx.down.tp_rows == 0) else { return Ok(None) };
+        if !experts_core::both_wanted() || !by.may_join() || experts_hopper::recording() {
+            return Ok(None);
+        }
+        let act = match sx.act_of(self.cfg.act) {
+            Act::SwiGlu { limit } => (1, limit.unwrap_or(f32::INFINITY)),
+            Act::GeGlu => (2, f32::INFINITY),
+            _ => return Ok(None),
+        };
+        self.check_tokens(sc, t)?;
+        self.check_room(sc, t)?;
+        let Some(call) = self.one_launch(sc, x, t, y)? else { return Ok(None) };
+        let gate = sx.gate.as_ref().map_or(0, |g| g.ptr);
+        let beside = experts_core::Beside { up: &sx.up.pack, down: &sx.down.pack, act, gate, scale: sx.scale, a: sc.sh.ptr, g: sc.gate.ptr, y: sc.so.ptr };
+        Ok(beside.joins(&call, crate::dynamic::exact())?.then_some((call, beside)))
     }
 
     /// The routed sum of a row layout's parts into y [t, hidden]: the sum is of the pairs whose id in `ids` (int64 [t, k] on the device; 0: the router's) is an expert, and `extra` (fp32 [t, hidden] on the device; 0:
@@ -3160,6 +3189,10 @@ impl MoeLayer {
         if self.cfg.router_hidden != self.cfg.hidden {
             return err("a layer whose router and experts read different widths: its router, experts and shared expert are three calls");
         }
+        if let Some((call, beside)) = self.joined(by, sc, x, t, y)? {
+            self.route(sc, s, x, self.cfg.hidden, t)?;
+            return sc.core.run_both(s, &call, &beside);
+        }
         self.with_shared(by, sc, s, x, t, y, &mut || {
             self.route(sc, s, x, self.cfg.hidden, t)?;
             self.experts(by.lib(), sc, s, x, t, y)
@@ -3176,6 +3209,11 @@ pub trait DenseBy {
     /// # Safety
     /// As `MoeLayer::route`.
     unsafe fn dense(&self, p: &PackBuf, x: u64, t: usize, y: u64, room: (&Buf, &Buf), s: Stream) -> Result<()>;
+
+    /// Whether a shared expert's products may be part of the experts' launch, where nobody sees them one by one.
+    fn may_join(&self) -> bool {
+        true
+    }
 
     /// The second stream on which a shared expert's launches of `t` rows, `packs` its matrices, go beside the routed experts'; None: they have none here, and come after them.
     fn aside_for(&self, _packs: &[&PackBuf], _t: usize) -> Option<&Aside> {

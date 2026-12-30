@@ -1385,3 +1385,15 @@ fn inkling_is_sized_and_planned_from_its_release() {
         assert!(hb.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("experts every token takes"))), "{machine}: {hb:?}");
     }
 }
+
+/// LLaDA2.2-mini, a text diffusion model: a level below 16 bits is refused by the plan, before anything is packed, and penguin is planned.
+#[test]
+fn a_text_diffusion_model_is_planned_at_penguin_alone() {
+    use crate::weights::Layout;
+    let c = mc(&crate::runtime::describe_tests::llada22_mini().to_string());
+    for l in [Layout::Int6, Layout::Int5, Layout::Int4] {
+        let e = sizing::level_of(&args(&["run", "m"]), "m", "LLaDA2.2-mini", l, &c, None, None, None).map(|_| ()).unwrap_err();
+        assert!(e.what.contains(crate::denoise::PENGUIN_ONLY), "{l:?}: {}", e.what);
+    }
+    assert!(sizing::level_of(&args(&["run", "m"]), "m", "LLaDA2.2-mini", Layout::Tiered, &c, None, None, None).is_ok());
+}

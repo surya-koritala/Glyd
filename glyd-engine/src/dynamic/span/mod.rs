@@ -305,6 +305,7 @@ fn files_digest(dir: &Path) -> Result<[u8; 32]> {
     const STRETCH: u64 = 64 << 10;
     let mut h = sha2::Sha256::new();
     let at = |p: &Path, e: std::io::Error| Error(format!("{}: {e}", p.display()));
+    crate::gguf_served::whole(dir, "a cluster", &|l| eprintln!("{l}")).map_err(|e| Error(e.what))?;
     let config = dir.join("config.json");
     h.update(std::fs::read(&config).map_err(|e| at(&config, e))?);
     let files = crate::load_mode::weight_files(dir);

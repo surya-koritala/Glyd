@@ -461,11 +461,28 @@ pub struct Bar {
     to_go: ToGo,
     /// How much of what is done was here before, and is no part of the rate (`Hub::here`).
     pub here: u64,
+    /// The seconds to go where the work itself tells them (`left_of`; none yet within it), in place of the bytes' pace.
+    pub left: Option<Option<f64>>,
+}
+
+/// The seconds to go where `done` parts of `of`, all of about one size, took `took` seconds, the last of them `since` seconds ago: none before two are done, and none after the last.
+pub fn left_of(done: usize, of: usize, took: f64, since: f64) -> Option<f64> {
+    (done >= 2 && done < of).then(|| (took / done as f64 * (of - done) as f64 - since).max(0.0))
 }
 
 impl Bar {
     pub fn new(title: &str, total: u64) -> Bar {
-        Bar { title: title.to_string(), total: total.max(1), done: 0, tenth: 0, begun: Instant::now(), ticks: Vec::new(), to_go: ToGo::default(), here: 0 }
+        Bar {
+            title: title.to_string(),
+            total: total.max(1),
+            done: 0,
+            tenth: 0,
+            begun: Instant::now(),
+            ticks: Vec::new(),
+            to_go: ToGo::default(),
+            here: 0,
+            left: None,
+        }
     }
 
     pub fn update(&mut self, ui: &mut Ui, done: u64, final_: bool) {
@@ -480,10 +497,20 @@ impl Bar {
             let title: String =
                 if self.title.chars().count() > room { self.title.chars().take(room.saturating_sub(1)).collect::<String>() + "~" } else { self.title.clone() };
             ui.status(&format!("{title}{rest}"));
-        } else if tenth > self.tenth {
-            self.tenth = tenth;
-            ui.line(&format!("{}: {}% ({} of {})", self.title, self.tenth * 10, gb(self.done), gb(self.total)));
+        } else {
+            let paced = self.to_go.at(self.begun.elapsed().as_secs_f64(), self.done.saturating_sub(self.here), self.total - self.done);
+            let to_go = self.left.unwrap_or(paced);
+            if tenth > self.tenth {
+                self.tenth = tenth;
+                ui.line(&self.tenths(to_go));
+            }
         }
+    }
+
+    /// The line at each tenth where there is no terminal: how far it is, and the time to go where it is known.
+    fn tenths(&self, to_go: Option<f64>) -> String {
+        let left = to_go.map(|s| format!(", {} left", fmt_time(s))).unwrap_or_default();
+        format!("{}: {}% ({} of {}{left})", self.title, self.tenth * 10, gb(self.done), gb(self.total))
     }
 
     /// What stands behind the title `now` seconds after the start: how far it is, and the rate and the time to go where they are known.
@@ -493,7 +520,8 @@ impl Bar {
         self.ticks.push((now, came));
         let (since, had) = self.ticks[0];
         let rate = if now > since { came.saturating_sub(had) as f64 / (now - since) } else { 0.0 };
-        let to_go = self.to_go.at(now, came, self.total - self.done);
+        let paced = self.to_go.at(now, came, self.total - self.done);
+        let to_go = self.left.unwrap_or(paced);
         let tail = if self.done >= self.total && !final_ {
             " finishing...".to_string()
         } else {
@@ -509,6 +537,22 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tenth_says_how_far_it_is_and_the_time_to_go() {
+        let b = Bar { done: 6_000_000_000, tenth: 3, ..Bar::new("Packing M's experts", 20_000_000_000) };
+        assert_eq!(b.tenths(None), format!("Packing M's experts: 30% ({} of {})", gb(6_000_000_000), gb(20_000_000_000)));
+        assert!(b.tenths(Some(130.0)).ends_with(&format!("of {}, 2m10s left)", gb(20_000_000_000))));
+    }
+
+    /// Parts that take eight seconds each: the time to go is theirs, and runs down within a part.
+    #[test]
+    fn the_time_to_go_of_slow_parts_is_the_parts_own() {
+        assert_eq!((left_of(0, 62, 0.0, 3.0), left_of(1, 62, 8.0, 0.0), left_of(62, 62, 496.0, 0.0)), (None, None, None));
+        assert_eq!((left_of(12, 62, 96.0, 0.0), left_of(12, 62, 96.0, 5.0), left_of(61, 62, 488.0, 20.0)), (Some(400.0), Some(395.0), Some(0.0)));
+        let mut b = Bar { done: 4, left: Some(Some(395.0)), ..Bar::new("Packing", 10) };
+        assert!(b.rest(1.0, false).ends_with(" 6m35s left"));
+    }
 
     /// A wait that nothing else tells of is seen to go on: the mark turns and the seconds are counted beside what is done now, a line printed meanwhile stands above
     /// it, and nothing of it is left at the end. A short wait shows nothing.

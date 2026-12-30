@@ -131,7 +131,7 @@ curl -s http://127.0.0.1:8000/v1/audio/transcriptions -F file=@talk.mp3 -F langu
 ```
 
 WAV, FLAC, MP3, Ogg, M4A and AAC files are read. `/v1/audio/translations` writes the same in English. A model that reads no audio refuses the request and says
-what to serve. These routes have not been run with a release on a GPU yet; [the API reference](api.md) has their fields and bounds (Speech to text).
+what to serve. Every format was tried on a running server, but no release has written down real speech through these routes yet; [the API reference](api.md) has their fields and bounds (Speech to text).
 
 ## The API on one machine, the model on another
 

@@ -500,25 +500,25 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         if let Some(r) = crate::stream::unmade(model, "hummingbird").filter(|_| layout == Layout::Hummingbird) {
             return Err(r);
         }
-        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout, &dir));
         return Ok((dir, None, layout));
     }
     // (penguin of a release the packer makes no lossless save of, experts stacked in one tensor a layer or a matrix stored turned, interleaved or in
     // another type than bf16: the release's own files, read as stored, each matrix packed as it loads; nothing is written to the cache)
     if layout == Layout::Tiered && crate::pack::tiered_unsaved(&dir, &*model_config(model)?).is_some() {
-        ui.borrow_mut().line(&as_stored(&name));
+        ui.borrow_mut().line(&as_stored(&name, &dir));
         return Ok((dir, None, layout));
     }
     // (matrices held at the size of the GGUF file or the FP4 release they come from: read from it as it loads, where a packed copy would hold them decoded)
     if (crate::gguf_held::of(&dir).is_some() && crate::gguf_held::lossless(layout))
         || (crate::fp4_held::of(&dir).is_some() && crate::fp4_held::lossless(layout))
     {
-        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout, &dir));
         return Ok((dir, None, layout));
     }
     // (a server that takes new weights while it runs: at the lossless levels it reads the release as it loads, so that a checkpoint as it was trained can take its place)
     if a.has("weights-dir") && crate::gguf_held::lossless(layout) {
-        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout, &dir));
         return Ok((dir, None, layout));
     }
     // (a lossy level of a row the packer saves only where it is asked to and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
@@ -528,13 +528,13 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         // (its routed experts at a block level saved once into the cache, which every later start reads in place of packing them again (`store::save_experts`):
         // the rest of it packed as it loads, from the release's files)
         if let (true, Ok(source)) = (saves_experts(&*model_config(model)?, layout), Source::find(model)) {
-            let expect = crate::plan::Shape::from_model(&*model_config(model)?).map_or(0, |s| (s.routed * bits(layout) / 8.0) as u64);
+            let expect = experts_copy_bytes(&*model_config(model)?, layout).unwrap_or(0);
             if store::save_experts(&source, model, &*model_config(model)?, layout, expect, ui)?.is_some() {
-                ui.borrow_mut().line(&experts_saved_words(&name, layout));
+                ui.borrow_mut().line(&experts_saved_words(&name, layout, &dir));
                 return Ok((dir, None, layout));
             }
         }
-        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout, &dir));
         return Ok((dir, None, layout));
     }
     // (a release of the dense loader's row at the hummingbird level, a dense model's or one with experts': its directory made here once (src/store.rs
@@ -2132,6 +2132,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         if let Some(why) = weights_fixed(a).or(pair.map(|_| "--with: two models share the GPU's memory")) {
             return fail(ui, &no_new_weights(why));
         }
+        // (the requests that load them carry the account's secret: made here where the account has none, as on a computer where glyd service never ran)
+        if let Err(why) = crate::service::ensure_secret() {
+            return fail(
+                ui,
+                &Refusal::new(format!("--weights-dir: this account's secret, which a request for new weights carries, cannot be written: {why}"), ""),
+            );
+        }
         match crate::server::kv_file_dir(d) {
             Ok(p) => weights.allow(p),
             Err(why) => {
@@ -2292,6 +2299,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         if chatting.is_none() {
             ui.borrow_mut().line(&match k {
                 1 if users > 1 => format!("One user at a time, of the {users} asked for."),
+                1 => "One user at a time.".to_string(),
                 _ if k < users => format!("Up to {k} users at once (the GPU's free memory holds {k} of the {users} asked for)."),
                 _ => format!("Up to {k} users at once."),
             });
@@ -3104,8 +3112,16 @@ fn draft_model(
     let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
     let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
-    let load =
-        OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None, embed: false };
+    let load = OneGpuLoad {
+        o: crate::dynamic::Opts { ctx, ..o.clone() },
+        level: plan.layout,
+        draft: None,
+        head: None,
+        experts: None,
+        saved: None,
+        embed: false,
+        rest: None,
+    };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
     crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
@@ -3135,8 +3151,19 @@ fn no_pre_packed(name: &str, level: &str) -> String {
 }
 
 /// The line of a release whose penguin is its own files (`pack::tiered_unsaved`): nothing is packed and the cache gets no copy, at this start or a later one.
-fn as_stored(name: &str) -> String {
-    format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.")
+fn as_stored(name: &str, dir: &Path) -> String {
+    match crate::gguf::is_made(dir) {
+        true => format!("{name} at the penguin level is read from its GGUF file: nothing is packed, and every start reads it."),
+        false => format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them."),
+    }
+}
+
+/// Where the model in `dir` is read from, in words: its GGUF file, or the release.
+fn read_from(dir: &Path) -> &'static str {
+    match crate::gguf::is_made(dir) {
+        true => "its GGUF file",
+        false => "the release's own files",
+    }
 }
 
 /// The words of the floats wider than bf16, or of another shape, that a directory's matrices are stored in ("float32", "float16"), where more of their
@@ -3160,10 +3187,11 @@ fn rounded_from(dir: &Path) -> Option<&'static str> {
 }
 
 /// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
-fn packed_as_it_loads(name: &str, layout: Layout) -> String {
+fn packed_as_it_loads(name: &str, layout: Layout, dir: &Path) -> String {
     format!(
-        "{name} at the {} level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
-        level_name(layout)
+        "{name} at the {} level is read from {}, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
+        level_name(layout),
+        read_from(dir)
     )
 }
 
@@ -3174,11 +3202,19 @@ fn saves_experts(c: &ModelConfig, layout: Layout) -> bool {
         && crate::runtime::describe::describe_config(c).is_ok_and(|d| crate::hb_pack::moe_layers(&d).is_ok_and(|l| !l.is_empty()))
 }
 
+/// About the bytes of that copy of the routed experts, which the first start at `layout` writes into the cache: of a model whose row saves no level by itself; None: a start writes none.
+pub(crate) fn experts_copy_bytes(c: &ModelConfig, layout: Layout) -> Option<u64> {
+    let row = crate::support::row(c.family()?);
+    let written = row.saves.is_none_or(|s| s.asked) && row.lossy.is_some() && saves_experts(c, layout);
+    written.then(|| crate::plan::Shape::from_model(c).map_or(0, |s| (s.routed * bits(layout) / 8.0) as u64))
+}
+
 /// What `run` says of a release whose routed experts at a block level are saved in the cache (`store::save_experts`).
-fn experts_saved_words(name: &str, layout: Layout) -> String {
+fn experts_saved_words(name: &str, layout: Layout, dir: &Path) -> String {
     format!(
-        "{name} at the {} level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.",
-        level_name(layout)
+        "{name} at the {} level is read from {}, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.",
+        level_name(layout),
+        read_from(dir)
     )
 }
 
@@ -3354,7 +3390,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => vec![&gpu],
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
-    let split = crate::parts::said(Some(&dir), &c, layout).map(|s| format!("not lossless: {s}"));
+    let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
     let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
@@ -4100,6 +4136,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         experts,
         saved: saved.as_ref(),
         embed: plan.embed > 0,
+        rest: plan.rest,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     // (the copies of its smaller matrices that the plan has room for, before anything is captured that reads them)
@@ -4344,12 +4381,20 @@ fn hb_level(model: &str, layout: Layout) -> Layout {
     }
 }
 
-/// The words a dynamic-route plan says its level in.
-fn dynamic_level_words(layout: Layout) -> &'static str {
+/// The words a dynamic-route plan of the model in `dir` says its level in: lossless only of a release's weights, and of a quantized GGUF file's or checkpoint's what they are, as a converter's merged form.
+fn dynamic_level_words(layout: Layout, dir: &Path) -> String {
     if layout == Layout::Hummingbird {
-        "the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly)"
-    } else {
-        "the penguin level (lossless: the release's weights exactly)"
+        return "the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly)".into();
+    }
+    let at = dir.to_string_lossy();
+    let merged = crate::gguf::merged_of(&at).map(|m| crate::gguf::merged_words(&m));
+    match (crate::quantized::lossy_source(&at), merged) {
+        (None, None) => "the penguin level (lossless: the release's weights exactly)".into(),
+        (Some((q, kind)), m) => {
+            let words = crate::quantized::lossy_words(&q, kind, crate::quantized::native_held(dir).is_some());
+            format!("the penguin level ({words}{})", m.map_or(String::new(), |m| format!("; {m}")))
+        }
+        (None, Some(m)) => format!("the penguin level (every weight is the GGUF file's; {m})"),
     }
 }
 
@@ -4571,7 +4616,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         "{name} ({family}): about {} on the GPU{} at {}; {}.",
         gib(total),
         if devices.len() == 1 { "" } else { "s" },
-        dynamic_level_words(layout),
+        dynamic_level_words(layout, &dir),
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
@@ -4786,7 +4831,7 @@ fn load_group(a: &Args, p: &crate::dynamic::span::Place, model: &str, family: &s
     line(&format!(
         "{name} ({family}): about {} on {on} at {}, every layer across them, gathered by NCCL over {} (not encrypted: a private network). Experimental.",
         gib(total),
-        dynamic_level_words(Layout::Tiered),
+        dynamic_level_words(Layout::Tiered, dir),
         p.interface
     ));
     if let Some(w) = &wide {
@@ -6527,7 +6572,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         // (a model of the Hub: its name's last part, as the other lines of a start name it)
         assert_eq!(
-            as_stored(&short_name("baidu/Unlimited-OCR-2")),
+            as_stored(&short_name("baidu/Unlimited-OCR-2"), Path::new("a-release")),
             "Unlimited-OCR-2 at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them."
         );
         // (before its download: no more than that the Hub has no pre-packed repo)
@@ -6536,7 +6581,7 @@ mod tests {
         // (the status while it loads: "as stored" where no glyd-v7 directory is read)
         assert_eq!(loading_status("Unlimited-OCR-2", false), "Reading Unlimited-OCR-2 as stored and loading it onto the GPU...");
         assert_eq!(loading_status("Unlimited-OCR-2", true), "Reading Unlimited-OCR-2 and loading it onto the GPU...");
-        for line in [before, as_stored("Unlimited-OCR-2"), loading_status("Unlimited-OCR-2", false)] {
+        for line in [before, as_stored("Unlimited-OCR-2", Path::new("a-release")), loading_status("Unlimited-OCR-2", false)] {
             let l = line.to_lowercase();
             assert!(!l.contains("packing") && !l.contains("downloading"), "{line}");
         }
@@ -7842,6 +7887,33 @@ mod tests {
         }
         let snapshot = Path::new("hub").join("models--google--gemma-4-12B-it-assistant").join("snapshots").join("0123abcd");
         assert_eq!(dir_said(&snapshot), "google/gemma-4-12B-it-assistant");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first line of a load on the dynamic route calls the penguin level lossless of a release alone: a file at four bits was said to be the release's weights exactly, one line after it was said to be
+    /// as lossy as the file.
+    #[test]
+    fn the_first_line_of_a_quantized_file_does_not_say_lossless() {
+        let root = std::env::temp_dir().join(format!("glyd-first-line-{}", std::process::id()));
+        let of = |name: &str, record: Option<&str>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(r) = record {
+                std::fs::write(dir.join("gguf-source.json"), r).unwrap();
+            }
+            dynamic_level_words(Layout::Tiered, &dir)
+        };
+        assert_eq!(of("release", None), "the penguin level (lossless: the release's weights exactly)");
+        assert_eq!(of("bf16", Some(r#"{"file": "m-BF16.gguf"}"#)), "the penguin level (lossless: the release's weights exactly)");
+        let four = of("four", Some(r#"{"file": "m-Q4_K_S.gguf", "quantized": "Q4_K (330 tensors), Q8_0 (12 tensors)"}"#));
+        assert!(four.starts_with("the penguin level (the weights of a quantized GGUF file (Q4_K (330 tensors), Q8_0 (12 tensors))"), "{four}");
+        assert!(four.contains("as lossy as the file, not the release's weights") && !four.contains("lossless") && !four.contains("exactly"), "{four}");
+        // (and where it is read from)
+        let lines = |dir: &Path| [as_stored("M", dir), packed_as_it_loads("M", Layout::Int4, dir), experts_saved_words("M", Layout::Int4, dir)];
+        assert!(lines(&root.join("four")).iter().all(|l| l.contains("from its GGUF file") && !l.contains("release")), "{:?}", lines(&root.join("four")));
+        assert!(lines(&root.join("release")).iter().all(|l| l.contains("the release's own files")), "{:?}", lines(&root.join("release")));
+        let merged = of("merged", Some(r#"{"file": "m.gguf", "merged": "its gates are folded"}"#));
+        assert!(merged.contains("every weight is the GGUF file's") && !merged.contains("lossless"), "{merged}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

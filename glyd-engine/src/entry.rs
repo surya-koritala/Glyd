@@ -210,7 +210,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if let Some(code) = crate::stream::resolve_args(&mut a) {
         std::process::exit(code);
     }
-    // a model given as a GGUF file (or a Hub repo of GGUF files) is read as a Hugging Face directory (src/gguf.rs)
+    // a model given as a GGUF file (or a Hub repo of GGUF files) is read as a Hugging Face directory (src/gguf.rs), whose weights stay in the file (src/gguf_served.rs)
+    crate::gguf_served::find_from_now();
     if let Some(code) = crate::gguf::resolve_args(&mut a) {
         std::process::exit(code);
     }

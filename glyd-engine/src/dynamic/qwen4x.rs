@@ -123,6 +123,7 @@ pub fn load_stage_hb(
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: None,
@@ -141,7 +142,8 @@ pub fn load_stage_hb(
 /// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
 /// matrices in the computer's memory is refused in words: the family's stay on the GPU. `saved`: the experts at the level saved once from the release
 /// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again. `draft`: with the model's draft head, or with a block draft model beside
-/// it (src/dynamic/block.rs), and so many guesses a sequence (src/dynamic/follow.rs). `embed`: its token embedding on the GPU and not on the host (`Placing::embed`).
+/// it (src/dynamic/block.rs), and so many guesses a sequence (src/dynamic/follow.rs). `embed`: its token embedding on the GPU and not on the host (`Placing::embed`). `rest`: the layout of its
+/// matrices besides the routed experts' where the plan has them at another than the family's table's (`Placing::rest`).
 pub fn stage_held(
     dir: &Path,
     m: &ModelConfig,
@@ -150,6 +152,7 @@ pub fn stage_held(
     saved: Option<&super::experts::SavedExperts>,
     draft: Option<super::block::Drafts>,
     embed: bool,
+    rest: Option<crate::parts::Parts>,
 ) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
     if draft.is_some() && caching.is_some() && super::block::checks_its_guesses() {
@@ -172,6 +175,7 @@ pub fn stage_held(
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest,
         codebooks: None,
         codes: None,
         stored: None,
@@ -190,7 +194,7 @@ pub fn stage_held(
         Some(super::block::Drafts::Block(at, k)) => Some(super::block::beside(at, k, &kinds, &mut d, o.chunk).map_err(|e| e.context(&label))?),
         None => None,
     };
-    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, embed, ..Default::default() })
+    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, embed, rest, ..Default::default() })
 }
 
 /// The experts of the draft head's blocks of the model of `layers` layers described by `kinds`, read from `ck` and held at `level`: each block the expert cache's next layer after the model's.
@@ -289,6 +293,7 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: None,
@@ -512,6 +517,7 @@ pub fn load_cached_stage(dir: &Path, m: &ModelConfig, o: &Opts, k: &Caching, st:
             ordinal: dev,
             f8: None,
             family: m.family(),
+            rest: None,
             codebooks: None,
             codes: Some(codes),
             stored: None,

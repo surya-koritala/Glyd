@@ -5,60 +5,32 @@ use std::{collections::BTreeMap, fs, io::Read, path::Path};
 /// The most files read, and the most bytes of them together.
 const MOST_FILES: usize = 1024;
 const MOST_BYTES: u64 = 512 << 20;
-/// The endings of weight files: a coordinator and its machines hold those to the plan's digests
-/// (`model_files`), and none is read here.
-const WEIGHTS: [&str; 8] = [
-    ".safetensors",
-    ".gguf",
-    ".bin",
-    ".pt",
-    ".pth",
-    ".h5",
-    ".onnx",
-    ".msgpack",
-];
 
-/// The digest of the model's files at `model` that are no weights (its tokenizer, its chat
-/// templates, its settings), each by its name and its bytes as they are read now, with the
-/// context the model runs with. Two machines with the same digest make the same tokens of a
-/// request, and the same text of a reply's tokens.
+/// The digest of the model's own files at `model` (`model_files::is_own`) that are no weights
+/// (its tokenizer, its chat templates, its settings), each by its name and its bytes as they are
+/// read now, with the context the model runs with. Two machines with the same digest make the
+/// same tokens of a request, and the same text of a reply's tokens.
 pub fn words(model: &Path, context: u32) -> Result<Digest, String> {
     let mut files = BTreeMap::new();
     let mut left = MOST_BYTES;
-    let mut directories = vec![(model.to_path_buf(), "")];
-    while let Some((directory, prefix)) = directories.pop() {
-        for entry in
-            fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?
-        {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "a file of the model has a name that is not UTF-8")?;
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-                if prefix.is_empty() && name == "chat_templates" {
-                    directories.push((path, "chat_templates/"));
-                }
-                continue;
-            }
-            if WEIGHTS.iter().any(|w| name.ends_with(w)) {
-                continue;
-            }
-            let said = |e: std::io::Error| format!("{}: {e}", path.display());
-            let mut bytes = Vec::new();
-            fs::File::open(&path)
-                .map_err(said)?
-                .take(left + 1)
-                .read_to_end(&mut bytes)
-                .map_err(said)?;
-            left = left
-                .checked_sub(bytes.len() as u64)
-                .ok_or("the model's files besides its weights are more than 512 MB")?;
-            files.insert(format!("{prefix}{name}"), byte_digest(&bytes));
-            if files.len() > MOST_FILES {
-                return Err("the model has too many files".into());
-            }
+    for (name, path) in crate::model_files::own(model)? {
+        // (a coordinator and its machines hold the weights to the plan's digests: none is read here)
+        if name.ends_with(".safetensors") {
+            continue;
+        }
+        let said = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .map_err(said)?
+            .take(left + 1)
+            .read_to_end(&mut bytes)
+            .map_err(said)?;
+        left = left
+            .checked_sub(bytes.len() as u64)
+            .ok_or("the model's files besides its weights are more than 512 MB")?;
+        files.insert(name, byte_digest(&bytes));
+        if files.len() > MOST_FILES {
+            return Err("the model has too many files".into());
         }
     }
     if files.is_empty() {
@@ -141,6 +113,7 @@ mod tests {
         assert_ne!(of(&a, 4096), of(&a, 8192));
         fs::write(a.path().join("model.safetensors"), "other weights").unwrap();
         fs::write(a.path().join("other/file"), "other").unwrap();
+        fs::write(a.path().join(".gitattributes"), "*.safetensors filter=lfs").unwrap();
         assert_eq!(of(&a, 4096), of(&b, 4096));
         fs::write(a.path().join("generation_config.json"), "{}").unwrap();
         assert_ne!(of(&a, 4096), of(&b, 4096));

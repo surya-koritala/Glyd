@@ -402,6 +402,8 @@ pub struct Held<'a> {
     pub ordinal: i32,
     pub f8: Option<F8<'a>>,
     pub family: Option<crate::support::Family>,
+    /// The layout of what the family's table names no level for, where the plan has it at another (`Placing::rest`).
+    pub rest: Option<crate::parts::Parts>,
     pub codebooks: Option<&'a Rc<crate::moe_hb::HbShared>>,
     pub codes: Option<crate::moe_cb::Codes<'a>>,
     /// The stored formats the model's description names (`Described::stored`), where the stage's loader reads a release by them: a matrix of the block
@@ -415,12 +417,17 @@ pub struct Held<'a> {
 
 impl Held<'_> {
     /// The layout of a block's matrices besides its routed experts', which are at `level`, where they are packed here: by the table a saved directory says (`Parts::of_save`: at penguin it keeps
-    /// them in bf16), else the family's. A saved directory's pack of one is read in the layout it was saved in (`pack_as`), whatever this says.
+    /// them in bf16; `Parts::silent` where it says none), else the family's, with `rest`. A saved directory's pack of one is read in the layout it was saved in (`pack_as`), whatever this says.
     fn dense(&self, v7: V7, level: Layout) -> Layout {
         if let Some(said) = v7.and_then(|(l, m)| crate::parts::Parts::of_save(m, *l).ok().flatten()) {
             return said.at(crate::parts::Part::Shared);
         }
-        self.family.map_or(level, |f| crate::parts::Parts::of(f, true, level).at(crate::parts::Part::Shared))
+        let table = |f| match (v7.is_some(), self.rest) {
+            (true, _) => crate::parts::Parts::silent(f, true, level),
+            (false, Some(t)) => t,
+            (false, None) => crate::parts::Parts::of(f, true, level),
+        };
+        self.family.map_or(level, |f| table(f).at(crate::parts::Part::Shared))
     }
 }
 
@@ -595,9 +602,8 @@ pub fn save_experts(
     std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
     let mut recs = Vec::new();
     let mut bytes = 0u64;
-    for (i, (ix, moe, roles)) in all.iter().enumerate() {
-        let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN)?;
-        let file = format!("experts-{:04}.safetensors", ix.moe);
+    // (a layer's file is written while the next layer's experts are packed: at most one waits beside the one that is written)
+    let write = |(file, ju, jd): (String, Joined, DownHost)| -> Result<()> {
         let [dd, ds] = jd.bytes();
         let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
             ("up.data", "U8", vec![ju.data.len() as u64], &ju.data[..]),
@@ -605,32 +611,51 @@ pub fn save_experts(
             ("down.data", "U8", vec![dd.len() as u64], dd),
             ("down.scales", "U8", vec![ds.len() as u64], ds),
         ];
-        crate::pack::write_safetensors(&out.join(&file), &[("format", "glyd-experts".to_string())], &tensors)?;
-        bytes += (ju.data.len() + ju.scales.len() + dd.len() + ds.len()) as u64;
-        let shape = |s: JoinedShape| {
-            Value::Object(vec![
-                ("tag".into(), Value::from(s.tag as u64)),
-                ("tiers".into(), Value::Array(s.tiers.iter().map(|&t| Value::from(t as u64)).collect())),
-                ("experts".into(), Value::from(s.experts as u64)),
-                ("rows".into(), Value::from(s.rows as u64)),
-                ("cols".into(), Value::from(s.cols as u64)),
-            ])
-        };
-        let up = JoinedShape { tag: ju.tag, tiers: ju.tiers, experts: ju.experts, rows: ju.rows, cols: ju.cols };
-        let (down, rows) = match &jd {
-            DownHost::Block(j) => (JoinedShape { tag: j.tag, tiers: j.tiers, experts: j.experts, rows: j.rows, cols: j.cols }, false),
-            DownHost::Rows(j) => (JoinedShape { tag: j.tag, tiers: [0; 3], experts: j.experts, rows: j.rows, cols: j.cols }, true),
-        };
-        recs.push(Value::Object(vec![
-            ("moe".into(), Value::from(ix.moe as u64)),
-            ("layer".into(), Value::from(ix.layer as u64)),
-            ("file".into(), Value::from(file.as_str())),
-            ("up".into(), shape(up)),
-            ("down".into(), shape(down)),
-            ("down_rows".into(), Value::Bool(rows)),
-        ]));
-        said(i + 1, all.len(), bytes);
-    }
+        crate::pack::write_safetensors(&out.join(&file), &[("format", "glyd-experts".to_string())], &tensors).map(|_| ())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let (to, from) = std::sync::mpsc::sync_channel::<(String, Joined, DownHost)>(0);
+        let writer = scope.spawn(move || from.iter().try_for_each(write));
+        let packed = (|| -> Result<()> {
+            for (i, (ix, moe, roles)) in all.iter().enumerate() {
+                let (ju, jd) = level_packs(moe, roles, &ck, None, level, &PLAIN)?;
+                let file = format!("experts-{:04}.safetensors", ix.moe);
+                let [dd, ds] = jd.bytes().map(<[u8]>::len);
+                bytes += (ju.data.len() + ju.scales.len() + dd + ds) as u64;
+                let shape = |s: JoinedShape| {
+                    Value::Object(vec![
+                        ("tag".into(), Value::from(s.tag as u64)),
+                        ("tiers".into(), Value::Array(s.tiers.iter().map(|&t| Value::from(t as u64)).collect())),
+                        ("experts".into(), Value::from(s.experts as u64)),
+                        ("rows".into(), Value::from(s.rows as u64)),
+                        ("cols".into(), Value::from(s.cols as u64)),
+                    ])
+                };
+                let up = JoinedShape { tag: ju.tag, tiers: ju.tiers, experts: ju.experts, rows: ju.rows, cols: ju.cols };
+                let (down, rows) = match &jd {
+                    DownHost::Block(j) => (JoinedShape { tag: j.tag, tiers: j.tiers, experts: j.experts, rows: j.rows, cols: j.cols }, false),
+                    DownHost::Rows(j) => (JoinedShape { tag: j.tag, tiers: [0; 3], experts: j.experts, rows: j.rows, cols: j.cols }, true),
+                };
+                recs.push(Value::Object(vec![
+                    ("moe".into(), Value::from(ix.moe as u64)),
+                    ("layer".into(), Value::from(ix.layer as u64)),
+                    ("file".into(), Value::from(file.as_str())),
+                    ("up".into(), shape(up)),
+                    ("down".into(), shape(down)),
+                    ("down_rows".into(), Value::Bool(rows)),
+                ]));
+                said(i + 1, all.len(), bytes);
+                // (a writer that is gone says why itself)
+                if to.send((file, ju, jd)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        drop(to);
+        let written = writer.join().unwrap_or_else(|_| err("the thread that writes the experts ended"));
+        written.and(packed)
+    })?;
     let manifest = Value::Object(vec![
         ("format".into(), Value::from(EXPERTS_FORMAT)),
         ("level".into(), Value::from(crate::levels::name_of(level))),
@@ -1838,12 +1863,18 @@ fn held_of(
     Ok(layer)
 }
 
-/// The matrices of the block of experts `m` (its roles `roles`; its experts every token takes after the routed ones) at the block level `level` as `held`
+/// The matrices of the block of experts `m` (its roles `roles`; its experts every token takes after the routed ones) at the block level `level` (all but its routed experts at `dense`) as `held`
 /// and `block` pack them on the host from `ck` with every expert on the GPU (a glyd-v7 directory's packs as saved, `st` the stored formats the loader reads a release by): the experts' first and second matrices,
 /// each expert's packs joined (`block_packs`), the shared expert's two and the latent's own projections (`pack_as`), each its bytes by what it is. What a
 /// save's check holds against its source's (src/pack.rs).
 #[cfg(all(test, feature = "dev"))]
-pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, level: Layout, st: &Stored) -> Result<Vec<(String, Vec<u8>)>> {
+pub(crate) fn host_mats(
+    m: &kinds::Moe,
+    roles: &[(String, Source)],
+    ck: &Checkpoint,
+    (level, dense): (Layout, Layout),
+    st: &Stored,
+) -> Result<Vec<(String, Vec<u8>)>> {
     let v7 = crate::weights::v7_manifest(&ck.dir)?;
     let v7 = v7.as_ref();
     let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
@@ -1871,7 +1902,7 @@ pub(crate) fn host_mats(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpo
         mats.extend([vec![one("latent_down")?], vec![one("latent_up")?]]);
     }
     for members in mats {
-        let p = pack_as(ck, v7, &members, level, st)?;
+        let p = pack_as(ck, v7, &members, dense, st)?;
         out.push((members.join(" + "), [p.data, p.b1, p.b2].concat()));
     }
     Ok(out)
@@ -3071,6 +3102,7 @@ mod tests {
         let (release, _) = crate::runtime::describe::describe_dir(&src).unwrap();
         let a = Checkpoint::open(&src).unwrap();
         for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let dense = crate::parts::Parts::of(crate::support::Family::Qwen4, true, level).at(crate::parts::Part::Shared);
             let out = dir.join(level.name());
             crate::pack::run_with(src.to_str().unwrap(), &out, 4, level, true).unwrap();
             let (save, _) = crate::runtime::describe::describe_dir(&out).unwrap();
@@ -3087,7 +3119,7 @@ mod tests {
                     }
                     stacks += 1;
                 }
-                let read = |roles: &[(String, Source)], ck: &Checkpoint| host_mats(m, roles, ck, level, &release.stored());
+                let read = |roles: &[(String, Source)], ck: &Checkpoint| host_mats(m, roles, ck, (level, dense), &release.stored());
                 assert!(read(parts, &b).unwrap() == read(whole, &a).unwrap(), "{level:?}: the save's packs are not the release's");
                 assert!(read(whole, &b).is_err_and(|e| e.msg.contains("no tensor")), "{level:?}: the release's names, read from the save");
                 blocks += 1;
@@ -3263,7 +3295,7 @@ mod tests {
             }
             // (never the bf16 nearest each weight: the decoding and a block level's packs are refused)
             assert!(up.expert(&ck, 0, 256, 512).unwrap_err().msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY));
-            let lossy = super::host_mats(m, roles, &ck, crate::weights::Layout::Int6, &st).map(|_| ()).unwrap_err();
+            let lossy = super::host_mats(m, roles, &ck, (crate::weights::Layout::Int6, crate::weights::Layout::Int6), &st).map(|_| ()).unwrap_err();
             assert!(lossy.msg.contains(STACKED_F8_BLOCKS_PENGUIN_ONLY), "{}", lossy.msg);
             blocks += 1;
         }
@@ -4054,8 +4086,8 @@ mod tests {
             for (b, blk) in dp.desc.blocks.iter().enumerate() {
                 let crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) = &blk.body else { continue };
                 let (x, y) = (
-                    super::host_mats(m, &dp.blocks[b], &cp, level, &dp.stored()).unwrap(),
-                    super::host_mats(m, &ds.blocks[b], &cs, level, &ds.stored()).unwrap(),
+                    super::host_mats(m, &dp.blocks[b], &cp, (level, level), &dp.stored()).unwrap(),
+                    super::host_mats(m, &ds.blocks[b], &cs, (level, level), &ds.stored()).unwrap(),
                 );
                 assert!(x == y, "{level:?}: block {b}");
             }
@@ -4156,8 +4188,8 @@ mod tests {
             for (b, blk) in dp.desc.blocks.iter().enumerate() {
                 let crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) = &blk.body else { continue };
                 let (x, y) = (
-                    super::host_mats(m, &dp.blocks[b], &cp, level, &dp.stored()).unwrap(),
-                    super::host_mats(m, &ds.blocks[b], &cs, level, &ds.stored()).unwrap(),
+                    super::host_mats(m, &dp.blocks[b], &cp, (level, level), &dp.stored()).unwrap(),
+                    super::host_mats(m, &ds.blocks[b], &cs, (level, level), &ds.stored()).unwrap(),
                 );
                 assert!(x == y, "{level:?}: block {b}");
             }

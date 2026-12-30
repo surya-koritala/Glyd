@@ -163,6 +163,11 @@ impl StageEngine for MetalStage {
         Ok(keep)
     }
 
+    /// Nothing to copy: a Mac's stage has keys and values alone, and goes back to any place among them.
+    fn mark(&mut self, _named: usize) -> Result<()> {
+        Ok(())
+    }
+
     fn verify_rows(&mut self, _tokens: &[u32], _at: usize, _io: &mut Vec<u16>, _head: usize) -> Result<()> {
         err("verify: not on the Metal backend yet")
     }

@@ -803,6 +803,8 @@ pub enum MlxState {
     Native(&'static [&'static str]),
     /// Both: its text models from their own codes, and on the CPU backend.
     RunsNative(&'static [&'static str]),
+    /// One of them run on an NVIDIA GPU, decoded (chat, a tool call, a long prompt; no logits of MLX's beside them); the recorded headers of its releases.
+    RunsNvidia(&'static [&'static str]),
     /// The recorded headers of its MLX releases decode to what its description reads; not run.
     Decodes(&'static [&'static str]),
     /// Its MLX releases are refused, and why.
@@ -838,7 +840,7 @@ pub static MLX: [MlxForms; 40] = {
         mlx("Granite", Native(&["granite-4.2-3b-MLX-w4e8"])),
         mlx("Mellum", Native(&["Mellum2.1-12B-A2.5B-Thinking-6bit"])),
         mlx("Aion", NotChecked),
-        mlx("LFM", Decodes(&["LFM3-1.7B-OptiQ-4bit"])),
+        mlx("LFM", RunsNvidia(&["LFM3-1.7B-MLX-8bit", "LFM3-1.7B-OptiQ-4bit"])),
         mlx("MiMo", NotChecked),
         mlx("MiniMax", NotChecked),
         mlx("ERNIE", NotChecked),
@@ -871,6 +873,7 @@ pub static MLX: [MlxForms; 40] = {
 /// The guide's words for a family whose MLX checkpoints ran decoded, and as stored.
 const MLX_RUN: &str = "loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest";
 const MLX_NATIVE: &str = "runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest";
+const MLX_NVIDIA: &str = "loads; run on an NVIDIA GPU, decoded to 16 bits (its logits not compared with MLX's own)";
 
 impl MlxForms {
     /// The column's words for the family.
@@ -879,6 +882,7 @@ impl MlxForms {
             MlxState::Runs(_) => MLX_RUN.to_string(),
             MlxState::Native(_) => MLX_NATIVE.to_string(),
             MlxState::RunsNative(_) => format!("{MLX_NATIVE}; decoded to 16 bits on the CPU backend, within 1.5% (an Apple M4)"),
+            MlxState::RunsNvidia(_) => MLX_NVIDIA.to_string(),
             MlxState::Decodes(_) => "its MLX releases decode to what its description reads (not run yet)".to_string(),
             MlxState::Refused(why) => format!("refused: {why}"),
             MlxState::NotChecked => "no MLX release checked".to_string(),
@@ -1162,7 +1166,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         assert_eq!(MLX.iter().map(|m| m.family).collect::<Vec<_>>(), GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), "README.md's families, in its order");
         for m in &MLX {
-            if let MlxState::Runs(f) | MlxState::Native(f) | MlxState::RunsNative(f) | MlxState::Decodes(f) = m.state {
+            if let MlxState::Runs(f) | MlxState::Native(f) | MlxState::RunsNative(f) | MlxState::RunsNvidia(f) | MlxState::Decodes(f) = m.state {
                 assert!(!f.is_empty(), "{}: names no recorded header", m.family);
                 for h in f {
                     assert!(root.join(format!("glyd-engine/tests/fixtures/headers/{h}.json")).exists(), "{}: no recorded header {h}", m.family);

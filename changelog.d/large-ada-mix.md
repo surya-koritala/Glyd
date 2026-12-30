@@ -1,0 +1,1 @@
+- One user's replies come faster still on an NVIDIA RTX 6000 Ada from a model with gated residual streams, Qwen 4's among them: each layer's mix of its streams is cut over all of the card's processors. Its sums differ in their last bits, so a reply may be worded differently than before.

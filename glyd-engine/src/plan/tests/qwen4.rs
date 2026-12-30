@@ -26,9 +26,17 @@ fn qwen4_on_the_presets() {
     let f = fit("rtx4090");
     assert_eq!(f.json["level"].as_str(), Some("wren"), "{}", f.text);
     assert!(f.json["experts"].is_null(), "{}", f.text);
+    // (the one copy that a first start writes, said before it: 40 layers of 256 experts of 2,048 x 512 three times at 4.x bits)
+    let copy = f.json["experts_copy"]["disk_bytes"].as_u64().unwrap();
+    assert!(
+        (16 << 30..20 << 30).contains(&copy) && f.text.contains("the first start at wren packs its experts once into the cache, about "),
+        "{copy}: {}",
+        f.text
+    );
     let f = fit("h100");
     assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
     assert!(f.text.contains("its tables read by rows"), "{}", f.text);
+    assert!(f.json["experts_copy"].is_null(), "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
@@ -185,7 +193,7 @@ fn the_releases_draft_head_is_planned_beside_a_server() {
             assert!(w.gpu_total() <= free && (w.context, w.users, w.weights) == (p.context, p.users, p.weights), "{free}: {w:?}");
             match &w.head {
                 Head::Held(x) => {
-                    assert!(w.notes == users as u64 * h.held && x.place == 0 && x.bytes >= h.weights && x.instead_of.is_none(), "{x:?}");
+                    assert!(w.notes == h.notes(users) && x.place == 0 && x.bytes >= h.weights && x.instead_of.is_none(), "{x:?}");
                     held += 1;
                 }
                 Head::Left(why) => {
@@ -581,9 +589,10 @@ fn the_notes_of_the_states_are_a_servers_of_several_users() {
         let words = ["serve", &model, "--machine", "a6000", "--context", "2048", "--users", users];
         let (guessed, plain) = (plan(&words), plan(&[&words[..], &["--no-draft"]].concat()));
         assert_eq!(plain.notes, notes, "{users} users: {}", plain.text());
-        // (a sequence's 16 rows in place of 9, each user's rounded up to 256 bytes)
+        // (a sequence's 16 rows in place of 9, and 24 of a server's only one, each user's rounded up to 256 bytes)
         let users = users.parse::<u64>().unwrap();
-        assert!((users * 11_241_472 * 16).abs_diff(guessed.notes * 9) <= users * 16 * 256, "{users} users: {}", guessed.text());
+        let rows = if users == 1 { 24 } else { 16 };
+        assert!((users * 11_241_472 * rows).abs_diff(guessed.notes * 9) <= users * rows * 256, "{users} users: {}", guessed.text());
     }
     // (the release's own weights, whose plan says its GPU's bytes: the notes among them, and with its draft head the rows of its guesses, the head's own bytes and its keys and values)
     let penguin = model.replace(":wren", ":penguin");

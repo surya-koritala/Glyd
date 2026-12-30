@@ -307,3 +307,29 @@ fn glyd_cluster_enrolls_a_machine_the_operator_approves_and_lists_it() {
     let (ok, out) = cluster(&glyd, &d, &worker, &["leave"]);
     assert!(ok, "{out}");
 }
+
+/// The files a cluster counts as a model's own (`starlings_cli::model_files::is_own`) are those a download takes of a release (`glyd_engine::hub::wanted`), so a copy that
+/// another tool made of the same release, with all else its page has, is the same model.
+#[test]
+fn a_cluster_counts_the_files_that_a_download_takes() {
+    let weights = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
+    let read = "config.json generation_config.json model.safetensors.index.json tokenizer.json tokenizer_config.json tokenizer.tiktoken tekken.json merges.txt vocab.json \
+                tiktoken.model chat_template.jinja preprocessor_config.json tokenizer-compat/chat_template.jinja README.md LICENSE LICENSE-MODEL.pdf NOTICE USE_POLICY.md";
+    let not = ".gitattributes .gitignore figure.png modeling_x.py encoding_x.py pytorch_model.bin model.gguf original/config.json original/consolidated.safetensors assets/a.json \
+               SECURITY.md .license";
+    let entry = |path: &str| glyd_engine::hub::Entry { path: path.into(), size: 9, blob: String::new(), sha256: None };
+    let files = weights.into_iter().chain(read.split_whitespace()).chain(not.split_whitespace()).map(entry).collect();
+    let remote = glyd_engine::hub::Remote {
+        repo: "org/name".into(),
+        revision: "main".into(),
+        commit: "0".repeat(40),
+        files,
+        dtypes: vec![],
+        license: Default::default(),
+        gated: None,
+    };
+    let taken: Vec<String> = glyd_engine::hub::wanted(&remote).into_iter().map(|e| e.path).collect();
+    let counted: Vec<String> = remote.files.iter().map(|e| e.path.clone()).filter(|p| starlings_cli::model_files::is_own(p)).collect();
+    assert_eq!(counted, taken);
+    assert_eq!(taken.len(), weights.len() + read.split_whitespace().count());
+}

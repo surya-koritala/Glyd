@@ -40,6 +40,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, hc: Optio
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: None,

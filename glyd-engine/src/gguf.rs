@@ -17,12 +17,13 @@ use crate::args::Args;
 use crate::ffi::{err, Error, Result};
 use crate::gguf_arch::{self, Out, Values};
 use crate::gguf_quant;
+use crate::gguf_served::{self, WEIGHTS};
 use crate::hub::{self, Hub};
 use crate::mapped::Mapping;
 use crate::ui::{Done, Refusal, Ui};
 use glyd_gpu::json::{self, Value as J};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The file's first bytes.
@@ -563,7 +564,7 @@ impl File {
     }
 
     /// The files' lengths added, and each file's length and modification time as text.
-    fn stamp(&self) -> (u64, String) {
+    pub(crate) fn stamp(&self) -> (u64, String) {
         let one = |p: &Part| {
             let t = std::fs::metadata(&p.path)
                 .ok()
@@ -573,6 +574,17 @@ impl File {
             format!("{}:{t}", p.file_len)
         };
         (self.parts.iter().map(|p| p.file_len).sum(), self.parts.iter().map(one).collect::<Vec<_>>().join(","))
+    }
+
+    /// Its files.
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.parts.iter().map(|p| p.path.clone()).collect()
+    }
+
+    /// The file tensor `t` is in, and where its bytes begin there.
+    pub(crate) fn place(&self, t: &Tensor) -> (&Path, u64) {
+        let p = &self.parts[t.part];
+        (&p.path, p.data_offset + t.offset)
     }
 
     /// Tensor `t`'s bytes, in the mapping; an error for a type whose size is not known.
@@ -894,8 +906,8 @@ pub fn quantized(g: &Gguf) -> Option<String> {
 /// What a command says of a quantized file `file` whose quantized types are `types` (`quantized`), before it reads or plans it.
 fn quantized_said(file: &str, types: &str) -> String {
     format!(
-        "glyd: {file} holds quantized weights: {types}. Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the \
-         file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at"
+        "glyd: {file} holds quantized weights: {types}. Each is decoded to the values llama.cpp computes from it (rounded to the nearest bf16), so the model is as lossy as the file is, not the release's \
+         weights; the memory it takes goes by the level it runs at, not by the file's size"
     )
 }
 
@@ -909,7 +921,7 @@ pub fn quantized_of(dir: &str) -> Option<String> {
 }
 
 /// The file a directory made of a GGUF keeps of where it came from.
-const SOURCE: &str = "gguf-source.json";
+pub(crate) const SOURCE: &str = "gguf-source.json";
 
 /// What the converter merged in the GGUF file a directory was made from, in words (`gguf_arch::Row::merged`: the file is read as the converter wrote it,
 /// not as the release); None for another directory. `dir` may carry a level's tag.
@@ -939,7 +951,7 @@ fn quantized_refusal(file: &str, types: &[(String, usize)]) -> Refusal {
 }
 
 /// A value as the release has it: the converter's change `how` undone.
-fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
+pub(crate) fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
     Ok(match how {
         Values::Stored => v,
         Values::LessOne => v - 1.0,
@@ -974,6 +986,8 @@ fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
 
 /// A stored tensor's values whole, as f32: a 16-bit or f32 tensor's, a quantized one's decoded from its blocks.
 fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
+    #[cfg(test)]
+    tests::DECODED.with(|d| d.set(d.get() + t.elements()));
     let data = f.data(t)?;
     let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
     if gguf_quant::block(t.ty).is_some() {
@@ -986,30 +1000,32 @@ fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
     floats(t.ty, data).ok_or_else(|| bad("is of a type not read"))
 }
 
-/// `rows_of` for a release's tensor the file stores as parts of its heads (`Out::join`): each part's values whole (decoded where quantized), then each
-/// row of the release's from its part, a part stored turned read down its columns, in the part's own columns of the row (`Op::Block`: zeros in the
-/// others).
-fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+/// `rows_in` for a release's tensor the file stores as parts of its heads (`Out::join`): each row of the release's from its part's own row, in the part's own columns of it (`Op::Block`: zeros in the
+/// others); a part stored turned is read whole (decoded where quantized) and down its columns.
+fn joined_rows(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let per: u64 = o.join.iter().map(|p| p.rows).sum();
     let heads = if per == 0 { 0 } else { o.rows / per };
     let mut parts = Vec::with_capacity(o.join.len());
     for p in &o.join {
         let t = &f.gguf.tensors[p.src];
-        let v = values_of(f, t)?;
-        if Some(v.len() as u64) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(p.cols)) || p.col.checked_add(p.cols).is_none_or(|e| e > o.cols) {
-            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, v.len(), p.rows, p.cols), ""));
+        if Some(t.elements()) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(p.cols)) || p.col.checked_add(p.cols).is_none_or(|e| e > o.cols) {
+            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, t.elements(), p.rows, p.cols), ""));
         }
-        parts.push(v);
+        parts.push(if p.turned { values_of(f, t)? } else { Vec::new() });
     }
-    let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
-    for i in 0..o.rows {
+    let (mut row, mut own): (Vec<f32>, Vec<f32>) = (Vec::with_capacity(o.cols as usize), Vec::with_capacity(o.cols as usize));
+    for i in rows {
         let (k, first, step) = o.joined(i).ok_or_else(|| Refusal::new(format!("{}: row {i} is in none of its parts", o.name), ""))?;
         let p = &o.join[k];
+        if p.turned {
+            own.clear();
+            own.extend((0..p.cols).map(|j| parts[k][(first + j * step) as usize]));
+        } else if !stored_row(f, &f.gguf.tensors[p.src], first / p.cols, p.cols, &mut own)? {
+            return Err(Refusal::new(format!("{}: {} has no row {} of {}", o.name, f.gguf.tensors[p.src].name, first / p.cols, p.cols), ""));
+        }
         row.clear();
         row.resize(o.cols as usize, 0.0);
-        for j in 0..p.cols {
-            row[(p.col + j) as usize] = parts[k][(first + j * step) as usize];
-        }
+        row[p.col as usize..(p.col + p.cols) as usize].copy_from_slice(&own);
         each(&row, None)?;
     }
     Ok(())
@@ -1017,17 +1033,17 @@ fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) ->
 
 /// `rows_of` for a tensor of a quantized type: each row decoded from its blocks (a row is whole blocks: the parser holds a tensor's first dimension to
 /// its type's block; a quantized vector, which llama.cpp does not write, is refused).
-fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+fn quantized_rows(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let t = &f.gguf.tensors[o.src];
     let data = f.data(t)?;
-    let cols = o.cols as usize;
+    let cols = o.wide as usize;
     let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
     let (values, size) = gguf_quant::block(t.ty).ok_or_else(|| bad("is of a type not decoded"))?;
     if cols % values != 0 {
         return Err(bad("has rows that are not whole blocks"));
     }
     let (mut stored, mut vals): (Vec<f32>, Vec<f32>) = (Vec::with_capacity(cols), Vec::with_capacity(cols));
-    for i in 0..o.rows {
+    for i in rows {
         let r = o.row(i) as usize;
         let blocks = data.get(r * (cols / values) * size..(r + 1) * (cols / values) * size).ok_or_else(|| bad("is shorter than its rows"))?;
         stored.clear();
@@ -1042,50 +1058,69 @@ fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>)
 }
 
 /// `rows_of` for a release's tensor the file stores turned (`Out::turn`) or spreads over tensors (`Out::gather`): each stored tensor's values whole
-/// (decoded where quantized), then each row of the release's from them.
-fn gathered_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+/// (decoded where quantized; a row at a time where it is not turned), then each row of the release's from them.
+fn gathered_rows(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     if o.batch > 1 {
-        return turned_stack_rows(f, o, each);
-    }
-    let mut whole: std::collections::BTreeMap<usize, Vec<f32>> = std::collections::BTreeMap::new();
-    for s in o.sources() {
-        let t = &f.gguf.tensors[s];
-        let v = values_of(f, t)?;
-        // (a turned tensor is the release's rows by its columns; a spread one's rows are whole rows of the release's columns)
-        let fits = match o.turn {
-            Some(_) => v.len() as u64 == o.rows * o.cols,
-            None => v.len() as u64 % o.cols == 0 && o.gather.iter().filter(|g| g.0 == s).all(|g| (g.1 + 1) * o.cols <= v.len() as u64),
-        };
-        if !fits {
-            return Err(Refusal::new(format!("{}: {} values, which do not hold {}'s rows of {}", t.name, v.len(), o.name, o.cols), ""));
-        }
-        whole.insert(s, v);
+        return turned_stack_rows(f, o, rows, each);
     }
     let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
-    for i in 0..o.rows {
+    let Some(flip) = o.turn else {
+        let mut stored = Vec::with_capacity(o.cols as usize);
+        for i in rows {
+            let (s, r) = o.gather[i as usize];
+            let t = &f.gguf.tensors[s];
+            if !stored_row(f, t, r, o.cols, &mut stored)? {
+                return Err(Refusal::new(format!("{}: {} values, which do not hold {}'s rows of {}", t.name, t.elements(), o.name, o.cols), ""));
+            }
+            row.clear();
+            for x in &stored {
+                row.push(undone(o.values, *x, &o.name)?);
+            }
+            each(&row, None)?;
+        }
+        return Ok(());
+    };
+    // (a turned tensor is the release's rows by its columns)
+    let t = &f.gguf.tensors[o.src];
+    let v = values_of(f, t)?;
+    if v.len() as u64 != o.rows * o.cols {
+        return Err(Refusal::new(format!("{}: {} values, which do not hold {}'s rows of {}", t.name, v.len(), o.name, o.cols), ""));
+    }
+    for i in rows {
+        let r = if flip { o.rows - 1 - i } else { i };
         row.clear();
-        match o.turn {
-            Some(flip) => {
-                let (v, r) = (&whole[&o.src], if flip { o.rows - 1 - i } else { i });
-                for j in 0..o.cols {
-                    row.push(undone(o.values, v[(j * o.rows + r) as usize], &o.name)?);
-                }
-            }
-            None => {
-                let (s, r) = o.gather[i as usize];
-                for x in &whole[&s][(r * o.cols) as usize..((r + 1) * o.cols) as usize] {
-                    row.push(undone(o.values, *x, &o.name)?);
-                }
-            }
+        for j in 0..o.cols {
+            row.push(undone(o.values, v[(j * o.rows + r) as usize], &o.name)?);
         }
         each(&row, None)?;
     }
     Ok(())
 }
 
+/// Row `r` of `cols` values of the stored tensor `t`, as f32, into `out`: false where the tensor has no such row, or no rows of so many values.
+fn stored_row(f: &File, t: &Tensor, r: u64, cols: u64, out: &mut Vec<f32>) -> Done<bool> {
+    out.clear();
+    let (values, size) = match gguf_quant::block(t.ty) {
+        Some((v, b)) => (v as u64, b as u64),
+        None => (1, if t.ty == F32 { 4 } else { 2 }),
+    };
+    if cols % values != 0 || r.checked_add(1).and_then(|n| n.checked_mul(cols)).is_none_or(|n| n > t.elements()) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    tests::DECODED.with(|d| d.set(d.get() + cols));
+    let n = (cols / values * size) as usize;
+    let Some(b) = f.data(t)?.get(r as usize * n..(r as usize + 1) * n) else { return Ok(false) };
+    if !gguf_quant::dequantize(t.ty, b, out) {
+        let Some(v) = floats(t.ty, b) else { return Ok(false) };
+        *out = v;
+    }
+    Ok(true)
+}
+
 /// `rows_of` for a stack of matrices the file stores each turned (`Out::batch`: an expert's [out, in] where the release's is [in, out]): a matrix at a
 /// time, its stored values decoded alone, then each of its rows from its stored columns.
-fn turned_stack_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+fn turned_stack_rows(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let t = &f.gguf.tensors[o.src];
     let bad = |what: String| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
     let per = if o.batch == 0 || o.rows % o.batch != 0 { 0 } else { o.rows / o.batch };
@@ -1104,12 +1139,16 @@ fn turned_stack_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8
     let span = (size / block * bytes) as usize;
     let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
     for b in 0..o.batch as usize {
+        let (first, last) = (rows.start.max(b as u64 * per), rows.end.min((b as u64 + 1) * per));
+        if first >= last {
+            continue;
+        }
         let part = data.get(b * span..(b + 1) * span).ok_or_else(|| bad("is shorter than its matrices".into()))?;
         let mut v = Vec::with_capacity(size as usize);
         if !(gguf_quant::dequantize(t.ty, part, &mut v) || floats(t.ty, part).map(|x| v = x).is_some()) {
             return Err(bad("is of a type not read".into()));
         }
-        for i in 0..per {
+        for i in first - b as u64 * per..last - b as u64 * per {
             row.clear();
             for j in 0..o.cols {
                 row.push(undone(o.values, v[(j * per + i) as usize], &o.name)?);
@@ -1120,26 +1159,31 @@ fn turned_stack_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8
     Ok(())
 }
 
-/// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
-/// tensor stored as released, its bytes (`raw`).
+/// The release's tensor `o` of the file `f` whole, a row at a time: `rows_in`.
 pub(crate) fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    rows_in(f, o, 0..o.rows, each)
+}
+
+/// Rows `rows` of the release's tensor `o` of the file `f`, one at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
+/// tensor stored as released, its bytes (`raw`).
+pub(crate) fn rows_in(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     if !o.join.is_empty() {
-        return joined_rows(f, o, each);
+        return joined_rows(f, o, rows, each);
     }
     if o.turn.is_some() || !o.gather.is_empty() {
-        return gathered_rows(f, o, each);
+        return gathered_rows(f, o, rows, each);
     }
     let t = &f.gguf.tensors[o.src];
     if gguf_quant::block(t.ty).is_some() {
-        return quantized_rows(f, o, each);
+        return quantized_rows(f, o, rows, each);
     }
     let data = f.data(t)?;
     let width = if t.ty == F32 { 4 } else { 2 };
-    let cols = o.cols as usize;
+    let cols = o.wide as usize;
     let raw = t.ty == BF16 && o.values == Values::Stored;
     let mut vals: Vec<f32> = Vec::with_capacity(cols);
     let mut bytes: Vec<u8> = Vec::with_capacity(cols * 2);
-    for i in 0..o.rows {
+    for i in rows {
         let start = o.row(i) as usize * cols * width;
         let row = &data[start..start + cols * width];
         if raw {
@@ -1175,7 +1219,7 @@ pub(crate) fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u
 /// stored as 1 + w); else in f32 where it is a vector (the decay's logarithm, a norm the release keeps in f32) or a tensor the converter stores in f32
 /// whatever the file's type (`kept_wide`: a router). Another matrix of values past bf16 is refused: the engine does not round a 16-bit GGUF's weights.
 /// `lossy`: the file is a quantized one, whose matrices are rounded to bf16 (a quantized tensor's decoded values, and a matrix it keeps in F16 or F32).
-fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
+pub(crate) fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
     // (a tensor joined from parts or rows of several is stored as released where every one is BF16)
     if o.values == Values::Stored && o.sources().iter().all(|&s| f.gguf.tensors[s].ty == BF16) {
@@ -1238,85 +1282,11 @@ pub(crate) fn bf16_nearest(v: f32) -> u16 {
     }
 }
 
-/// Writes the release's tensors `outs` of `f` to `out` as a safetensors file under their Hugging Face names: each in bf16, or in f32 where it is a vector
-/// whose values are past bf16 (`in_bf16`). `lossy`: the file is a quantized one, whose matrices are rounded to bf16.
-fn write_safetensors(f: &File, outs: &[Out], out: &Path, lossy: bool) -> Done<()> {
-    let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", out.display()), "");
-    let mut entries = Vec::new();
-    let mut plan: Vec<(&Out, bool)> = Vec::new();
-    let mut pos = 0u64;
-    // (in the order of their names: the file is the same whatever the parts the tensors were in)
-    let mut sorted: Vec<&Out> = outs.iter().collect();
-    sorted.sort_by(|a, b| a.name.cmp(&b.name));
-    for o in sorted {
-        // (a list of the metadata the release holds as int64: as it is)
-        let bf = match &o.floats {
-            // (a list of the metadata the release holds as floats: in bf16 where every value is one)
-            Some(v) => v.iter().all(|x| f32::from_bits((bf16_nearest(*x) as u32) << 16) == *x),
-            None => o.ints.is_none() && in_bf16(f, o, lossy)?,
-        };
-        let (dtype, width) = match (o.ints.is_some(), bf) {
-            (true, _) => ("I64", 8),
-            (false, true) => ("BF16", 2),
-            (false, false) => ("F32", 4),
-        };
-        let bytes = o.rows * o.cols * width;
-        entries.push((
-            o.name.clone(),
-            J::Object(vec![
-                ("dtype".into(), J::String(dtype.into())),
-                ("shape".into(), J::Array(o.shape.iter().map(|d| J::Number(d.to_string())).collect())),
-                ("data_offsets".into(), J::Array(vec![J::Number(pos.to_string()), J::Number((pos + bytes).to_string())])),
-            ]),
-        ));
-        pos += bytes;
-        plan.push((o, bf));
-    }
-    entries.insert(0, ("__metadata__".into(), J::Object(vec![("format".into(), J::String("pt".into()))])));
-    let mut header = json::to_compact(&J::Object(entries)).into_bytes();
-    while header.len() % 8 != 0 {
-        header.push(b' ');
-    }
-    let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(out).map_err(io)?);
-    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
-    w.write_all(&header).map_err(io)?;
-    let mut buf: Vec<u8> = Vec::new();
-    for (o, bf) in plan {
-        if let Some(v) = &o.ints {
-            w.write_all(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(io)?;
-            continue;
-        }
-        if let Some(v) = &o.floats {
-            let b: Vec<u8> =
-                if bf { v.iter().flat_map(|x| bf16_nearest(*x).to_le_bytes()).collect() } else { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-            w.write_all(&b).map_err(io)?;
-            continue;
-        }
-        let t = &f.gguf.tensors[o.src];
-        // (a run of a BF16 tensor stored as released: its bytes as they are)
-        if let (Some(a), true, Values::Stored) = (o.contiguous(), t.ty == BF16, o.values) {
-            let n = (o.cols * 2) as usize;
-            w.write_all(&f.data(t)?[a as usize * n..(a + o.rows) as usize * n]).map_err(io)?;
-            continue;
-        }
-        rows_of(f, o, &mut |vals, raw| {
-            buf.clear();
-            match raw {
-                Some(b) => buf.extend_from_slice(b),
-                None if bf => buf.extend(vals.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes())),
-                None => buf.extend(vals.iter().flat_map(|v| v.to_le_bytes())),
-            }
-            w.write_all(&buf).map_err(io)
-        })?;
-    }
-    w.flush().map_err(io)
-}
-
 /// What a run reads of a GGUF file before its weights are decoded (`taken`).
-struct Taken {
+pub(crate) struct Taken {
     row: &'static gguf_arch::Row,
     config: String,
-    outs: Vec<Out>,
+    pub(crate) outs: Vec<Out>,
     tokenizer: String,
     tokenizer_config: String,
 }
@@ -1335,6 +1305,30 @@ fn taken(f: &File, file: &str) -> Done<Taken> {
     crate::support::family(&config, file)?;
     let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
     Ok(Taken { row, config, outs, tokenizer, tokenizer_config })
+}
+
+/// Whether the directory `dir` was made of a GGUF file (`materialize`, `plan_dir`).
+pub(crate) fn is_made(dir: &Path) -> bool {
+    dir.join(SOURCE).is_file()
+}
+
+/// What names the directory made of the file `f`, whose release's tensors are `outs`, beside the file's own name.
+pub(crate) fn key_of(f: &File, outs: &[Out]) -> String {
+    let mut h = Sha256::new();
+    // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
+    h.update(gguf_arch::VERSION.as_bytes());
+    h.update(f.header_bytes());
+    // (a directory made of such a file before its draft layer was read lacks it: made again, and no other file's)
+    if outs.iter().any(|o| o.name.starts_with("mtp.")) {
+        h.update(b"mtp");
+    }
+    h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The release's tensors of the file `f`, and whether it is a quantized one.
+pub(crate) fn outs_of(f: &File) -> Done<(Vec<Out>, bool)> {
+    let (_, _, outs) = read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?))?;
+    Ok((outs, quantized(&f.gguf).is_some()))
 }
 
 /// Why a run refuses the GGUF file at `path`, in its own words (`taken`); None for a file it takes. Nothing is written.
@@ -1365,11 +1359,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let Taken { row, config, outs, tokenizer, tokenizer_config } = taken(&f, &file)?;
     let lossy = quantized(g);
     sampling_said(g).iter().for_each(|l| log(l));
-    let mut h = Sha256::new();
-    // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
-    h.update(gguf_arch::VERSION.as_bytes());
-    h.update(f.header_bytes());
-    let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let key = key_of(&f, &outs);
     let stem = split_of(&first).map_or(first.strip_suffix(".gguf").unwrap_or(&first), |(prefix, _, _)| prefix);
     let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
     let dir = root.join(format!("{stem}-{key}"));
@@ -1388,37 +1378,37 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     // (the Hub repo of a file in the Hub's cache, kept beside: `glyd rm REPO` and `glyd ls` know the copy by it once the repo's files are gone. It is not
     // part of what makes the copy the file's own: a copy made before it was kept is the file's still, and is given it)
     let repo = crate::models::repo_of_path(path);
-    let recorded = match &repo {
-        Some(r) => json::to_python(&J::Object(source.iter().cloned().chain([("repo".into(), J::String(r.clone()))]).collect()), 2),
-        None => json::to_python(&J::Object(source.clone()), 2),
-    };
+    // (and where the file is, which another process that opens the directory reads the weights from: its folder in full, its own name as it is, which is a link in the Hub's cache and says which part of a
+    // split it is)
+    let folder = f.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let at = folder.canonicalize().ok().zip(f.path.file_name()).map_or_else(|| f.path.clone(), |(d, n)| d.join(n)).to_string_lossy().into_owned();
+    let place = std::iter::once(("at".to_string(), J::String(at))).chain(repo.iter().map(|r| ("repo".into(), J::String(r.clone()))));
+    let recorded = json::to_python(&J::Object(source.iter().cloned().chain(place).collect()), 2);
     let source = json::to_python(&J::Object(source), 2);
     let bare = |t: &str| match json::parse(t) {
-        Ok(J::Object(o)) => Some(o.into_iter().filter(|(k, _)| k != "repo").collect::<Vec<_>>()),
+        Ok(J::Object(o)) => Some(o.into_iter().filter(|(k, _)| k != "repo" && k != "at").collect::<Vec<_>>()),
         _ => None,
     };
-    if dir.join("model.safetensors").exists() && dir.join("config.json").exists() {
+    if dir.join(WEIGHTS).exists() && dir.join("config.json").exists() {
         if let Some(t) = std::fs::read_to_string(dir.join(SOURCE)).ok().filter(|t| bare(t).is_some() && bare(t) == bare(&source)) {
-            if repo.is_some() && t != recorded {
+            if t != recorded && (repo.is_some() || json::parse(&t).ok().is_none_or(|v| v.get("repo").is_none())) {
                 let _ = std::fs::write(dir.join(SOURCE), &recorded);
             }
             // (a copy made before its license files were kept has them from now: #243)
             crate::license::keep(&release_dir(path), &dir);
+            crate::records::made_in(root);
+            gguf_served::serve(f, outs, lossy.is_some(), &dir.join(WEIGHTS))?;
             return Ok(dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", root.display()), "");
     std::fs::create_dir_all(root).map_err(io)?;
+    crate::store::clear_unfinished(root);
     let tmp = root.join(format!(".tmp-{}-{stem}-{key}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
-    log(&format!(
-        "glyd: {} {file} as a Hugging Face checkpoint ({:.1} GB of bf16 weights) in {}",
-        if lossy.is_some() { "decoding" } else { "reading" },
-        g.tensors.iter().map(|t| t.elements() * 2).sum::<u64>() as f64 / 1e9,
-        crate::os::tilde(&dir)
-    ));
+    log(&format!("glyd: {file}'s weights are {} as they are loaded, and no copy of them is written", if lossy.is_some() { "decoded" } else { "read from it" }));
     // (what is read back within an ulp and not bit for bit, said)
     for (how, stored) in [(Values::LogNeg, "-exp(A_log)"), (Values::Log, "exp(A_log)")] {
         let near: Vec<&str> = outs.iter().filter(|o| o.values == how).map(|o| o.name.as_str()).collect();
@@ -1430,31 +1420,32 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             ));
         }
     }
-    let made = (|| -> Done<()> {
-        for (name, text) in [
-            ("config.json", &config),
-            ("generation_config.json", &generation_json(g)),
-            ("tokenizer.json", &tokenizer),
-            ("tokenizer_config.json", &tokenizer_config),
-        ] {
+    let generation = generation_json(g);
+    let made = || -> Done<()> {
+        for (name, text) in
+            [("config.json", &config), ("generation_config.json", &generation), ("tokenizer.json", &tokenizer), ("tokenizer_config.json", &tokenizer_config)]
+        {
             std::fs::write(tmp.join(name), text).map_err(io)?;
         }
         std::fs::write(tmp.join(SOURCE), &recorded).map_err(io)?;
         // (the release's LICENSE, use policy and NOTICE go with the copy, and out with it: #243)
         crate::license::keep(&release_dir(path), &tmp);
-        write_safetensors(&f, &outs, &tmp.join("model.safetensors"), lossy.is_some())
-    })();
-    if let Err(e) = made {
+        gguf_served::serve(f, outs, lossy.is_some(), &tmp.join(WEIGHTS))
+    };
+    if let Err(e) = made() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
     if std::fs::rename(&tmp, &dir).is_err() {
         // (another run made it first)
         let _ = std::fs::remove_dir_all(&tmp);
-        if !dir.join("model.safetensors").exists() {
+        if !dir.join(WEIGHTS).exists() {
             return Err(Refusal::new(format!("{}: cannot be made", dir.display()), ""));
         }
     }
+    // (it was read by the name it had while it was made)
+    crate::records::made_in(root);
+    gguf_served::moved(&tmp, &dir)?;
     Ok(dir)
 }
 
@@ -1690,7 +1681,9 @@ pub fn plan_dir_of(g: &Gguf, label: &str, repo: Option<&str>, root: &Path, data:
             std::fs::write(tmp.join(SOURCE), source).map_err(io)?;
         }
         // the file's tensors by their headers, as the planner reads them (src/sizes.rs: the Hugging Face names the engine loads, the bytes the file holds)
-        crate::sizes::Table::from_gguf(&outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
+        let mut table = crate::sizes::Table::from_gguf(&outs);
+        crate::dynamic::tables::as_stored(&mut table, &config, &|n| outs.iter().find(|o| o.name == n).and_then(|o| gguf_served::stored_bytes(g, o)));
+        table.write(&tmp.join(crate::sizes::GGUF_TENSORS));
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
@@ -1734,6 +1727,18 @@ fn hub_headers(hub: &Hub, remote: &hub::Remote, parts: &[hub::Entry]) -> Done<(G
 /// planning command (`plan_dir`): the directory has the config alone, and a repo that is not downloaded is read by its files' headers, not downloaded.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
     resolve_in(model, log, plan, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
+}
+
+/// What a run of the GGUF file `file` takes of the disk, for `glyd fit`: the bytes `need` still to download, against those `free` where downloads go.
+fn disk_said(file: &str, need: u64, free: Option<u64>) -> String {
+    let gb = |n: u64| format!("{:.1} GB", n as f64 / 1e9);
+    let after = "a run writes no copy of its weights but the packed one of its level, where that level keeps one";
+    match (need, free) {
+        (0, _) => format!("glyd: {file} is downloaded already; {after}"),
+        (n, Some(f)) if f < n => format!("glyd: {file} is {} to download, and the disk has {} free: not enough. After it {after}", gb(n), gb(f)),
+        (n, Some(f)) => format!("glyd: {file} is {} to download, of {} free on the disk; after it {after}", gb(n), gb(f)),
+        (n, None) => format!("glyd: {file} is {} to download; after it {after}", gb(n)),
+    }
 }
 
 /// The snapshot of `repo` in the Hub's cache `cache` that its `refs/main` names (`Hub::pin` writes it once a download is whole), where there is one.
@@ -1851,6 +1856,8 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
             log(&quantized_said(&label, &types));
         }
         sampling_said(&g).iter().for_each(|l| log(l));
+        let free = hub::disk_free(&crate::store::existing_ancestor(hub_cache));
+        log(&disk_said(base(pick), hub.missing(&remote, &wanted), free));
         if crate::gguf_held::asked() {
             crate::gguf_held::note(&dir, None, &g, &read(&g, &data)?.2).iter().for_each(|l| log(l));
         }
@@ -1897,13 +1904,10 @@ fn pull_in(model: &str, log: &dyn Fn(&str), cache: &Path, hub_cache: &Path, hub:
         .ok()
         .and_then(|v| v.get("file").and_then(J::as_str).map(str::to_string))
         .unwrap_or_else(|| "its GGUF file".into());
-    let gb = std::fs::metadata(dir.join("model.safetensors")).map_or(0.0, |m| m.len() as f64 / 1e9);
     let (name, at) = (split_level(model).0, crate::os::tilde(dir));
     Ok(Some(match quantized_of(&dir.to_string_lossy()) {
-        Some(types) => {
-            format!("Pulled {name}: {file} ({types}) decoded into {at} ({gb:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the file")
-        }
-        None => format!("Pulled {name}: {file} read into {at} ({gb:.1} GB of bf16 weights), which glyd run and glyd serve read"),
+        Some(types) => format!("Pulled {name}: {file} ({types}), which glyd run and glyd serve read where it is: as lossy as the file, and no copy of its weights is made ({at} has the model's small files)"),
+        None => format!("Pulled {name}: {file}, which glyd run and glyd serve read where it is: no copy of its weights is made ({at} has the model's small files)"),
     }))
 }
 
@@ -1949,6 +1953,20 @@ pub(crate) mod tests {
     /// A one-layer Qwen3 of hidden 4 (2 heads of 2, one kv head), a vocabulary of the 256 bytes (as the GPT-2 byte-to-unicode map spells them), `<|im_start|>`, `<|im_end|>` and `<think>`.
     pub(crate) fn tiny_qwen3(weights: u32, norm: u32) -> Vec<u8> {
         tiny_parts(weights, norm, 1).remove(0)
+    }
+
+    thread_local! {
+        // (the values of stored rows and of whole stored tensors that this thread decoded)
+        pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A Qwen3 whose embedding is stored at Q8_0.
+    pub(crate) fn tiny_q8() -> Vec<u8> {
+        tiny_model(1, 256, &|name, x| match name == "token_embd.weight" {
+            true => (gguf_quant::Q8_0, crate::gguf_held::blocks(gguf_quant::Q8_0, x.len(), &mut (name.len() as u64 * 977))),
+            false => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        })
+        .remove(0)
     }
 
     /// `tiny_qwen3` as the `parts` files of a split: the metadata in the first (which holds no tensors where there are more files), the tensors dealt out to the others.
@@ -2298,6 +2316,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_files_part_of_the_disk_is_said() {
+        let said = |need, free| disk_said("m.gguf", need, free);
+        assert!(said(42_680_000_000, Some(83_000_000_000))
+            .starts_with("glyd: m.gguf is 42.7 GB to download, of 83.0 GB free on the disk; after it a run writes no copy"));
+        assert!(said(42_680_000_000, Some(42_000_000_000)).contains("42.0 GB free: not enough"));
+        assert!(said(42_680_000_000, None).starts_with("glyd: m.gguf is 42.7 GB to download; after"));
+        assert!(said(0, Some(1)).starts_with("glyd: m.gguf is downloaded already; a run"));
+    }
+
+    #[test]
     fn a_gguf_of_types_not_decoded_is_refused_naming_them() {
         let dir = temp("quant");
         let file = dir.join("tiny-TQ2_0.gguf");
@@ -2436,7 +2464,9 @@ pub(crate) mod tests {
         let out = materialize(&file, &dir.join("cache"), &|l| said.borrow_mut().push(l.to_string())).unwrap();
         let types = "Q4_K (1 tensors), Q6_K (1 tensors), Q5_K (1 tensors), Q8_0 (1 tensors), Q4_0 (1 tensors), Q5_1 (1 tensors)";
         assert!(
-            said.borrow()[0].contains(types) && said.borrow()[0].contains("as lossy as the file") && said.borrow()[1].contains("decoding tiny-Q4_K_M.gguf"),
+            said.borrow()[0].contains(types)
+                && said.borrow()[0].contains("as lossy as the file")
+                && said.borrow()[1].contains("tiny-Q4_K_M.gguf's weights are decoded as they are loaded"),
             "{said:?}"
         );
         assert_eq!(quantized_of(&out.to_string_lossy()).as_deref(), Some(types));
@@ -3339,8 +3369,9 @@ pub(crate) mod tests {
         // offline, `pull` by either name says the same as it did: the file that is here, decoded already
         assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &never, true).unwrap().unwrap(), line);
         let bare = pull_in("org/model", &log, &cache, &hub_dir, &never, true).unwrap().unwrap();
-        assert!(bare.starts_with("Pulled org/model: tiny-Q8_0.gguf (Q8_0 (1 tensors)) decoded into ") && bare.ends_with("as lossy as the file"), "{bare}");
-        // `run` and `serve` read the decoded copy, `fit` and the planning commands the headers' directory alone
+        let here = "tiny-Q8_0.gguf (Q8_0 (1 tensors)), which glyd run and glyd serve read where it is: as lossy as the file, and no copy";
+        assert!(bare.starts_with(&format!("Pulled org/model: {here}")), "{bare}");
+        // `run` and `serve` read the file through its directory, `fit` and the planning commands the headers' directory alone
         for name in ["org/model:Q8_0", "org/model"] {
             let copy = resolve_in(name, &log, false, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
             assert!(Path::new(&copy).join("model.safetensors").exists() && copy.contains("gguf"), "{name}: {copy}");
@@ -3405,7 +3436,8 @@ pub(crate) mod tests {
         got.sort();
         got.dedup();
         assert_eq!(got, ["LICENSE", "README.md", "tiny-Q8_0.gguf"]);
-        assert!(line.starts_with("Pulled org/model:Q8_0: tiny-Q8_0.gguf (Q8_0 (1 tensors)) decoded into ") && line.ends_with("as lossy as the file"), "{line}");
+        let here = "tiny-Q8_0.gguf (Q8_0 (1 tensors)), which glyd run and glyd serve read where it is: as lossy as the file, and no copy";
+        assert!(line.starts_with(&format!("Pulled org/model:Q8_0: {here}")), "{line}");
         let license = format!("License: apache-2.0. Model card: http://127.0.0.1:{}/org/model", m.port);
         assert!(said.borrow().contains(&license), "{said:?}");
         assert!(said.borrow().iter().any(|l| l.contains("holds quantized weights: Q8_0 (1 tensors)") && l.contains("as lossy as the")), "{said:?}");
@@ -3422,7 +3454,10 @@ pub(crate) mod tests {
         assert!(said.borrow().iter().any(|l| l.ends_with("is GGUF files: tiny-Q8_0.gguf downloaded already")), "{said:?}");
         // `ORG/NAME-GGUF`: the file a run takes, the 16-bit one
         let line = pull_in("org/model", &log, &cache, &hub_dir, &hub, false).unwrap().unwrap();
-        assert!(line.starts_with("Pulled org/model: tiny-BF16.gguf read into ") && !line.contains("lossy"), "{line}");
+        assert!(
+            line.starts_with("Pulled org/model: tiny-BF16.gguf, which glyd run and glyd serve read where it is: no copy") && !line.contains("lossy"),
+            "{line}"
+        );
         assert!(stored().iter().any(|p| p == "tiny-BF16.gguf") && !stored().iter().any(|p| p == "parser.py"));
         assert_eq!(copies(&cache).len(), 2);
         // a quantization the repo does not have: refused, nothing downloaded

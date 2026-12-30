@@ -113,6 +113,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         ordinal: o.device,
         f8: None,
         family: m.family(),
+        rest: None,
         codebooks: None,
         codes: None,
         stored: Some(&stored),

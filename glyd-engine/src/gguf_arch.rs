@@ -198,6 +198,9 @@ pub enum Op {
     /// Values stored as exp(-x) (in f32: what a rotary's frequencies are divided by, where the release holds the logarithm of what they are multiplied by):
     /// x again, the release's own where a bf16 x makes the stored value (within an ulp of its exponential), else the logarithm in f32.
     LogInv,
+    /// One of `of` equal runs of the stored matrix's columns, the `at`th from 0: the converter wrote several matrices of the release that read inputs side by side as one, and every name of the row that
+    /// takes its columns takes its run (the front of Qwen 4's draft layer, whose two products read the token's embedding and the model's last state).
+    Columns { at: u64, of: u64 },
     /// A causal convolution the converter stores [1, C, 1, K]: the release's [C, 1, K].
     Conv,
     /// Experts stacked [experts, 2·rows, cols] whose gate and up rows the release interleaves (gate row i at 2i, up row i at 2i + 1) and the converter
@@ -1816,8 +1819,8 @@ pub const ROWS: &[Row] = &[
     // products stored as two (joined back, each expert's gate rows then its up rows), each residual's mixing product merged with its injection
     // ([down | inject], split back), and the n-gram table's shards joined into one (split back into the release's 128, a number the file does not hold
     // but both releases have) with its hash constants, int64 tensors of the release, as lists of the metadata. The base and padding of the n-gram tables
-    // are not in the file: `Get::Ngram` takes them from the tables' sizes and checks them. The draft layer the converter counts with the layers is left
-    // (its front's two products are stored as one, by their columns).
+    // are not in the file: `Get::Ngram` takes them from the tables' sizes and checks them. The draft layer the converter counts with the layers, the block
+    // after the last, is the release's `mtp.`: a layer of its names, and a front whose two products are stored as one, side by side (`Op::Columns`).
     Row {
         archs: &["qwen4exp"],
         when: None,
@@ -1852,6 +1855,7 @@ pub const ROWS: &[Row] = &[
             ("text_config.output_gate_type", Get::Lit("\"sigmoid\"")),
             ("text_config.mamba_ssm_dtype", Get::Lit("\"float32\"")),
             ("text_config.shared_expert_intermediate_size", Get::Uo("expert_shared_feed_forward_length")),
+            ("text_config.mtp_num_hidden_layers", Get::Uo("nextn_predict_layers")),
             ("text_config.hc_count", Get::U("hyper_connection.count")),
             ("text_config.hc_lowrank", Get::U("hyper_connection.low_rank")),
             ("text_config.indexer_n_heads", Get::U("attention.indexer.head_count")),
@@ -1884,6 +1888,13 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.hc_ffn_down_inject.weight", &[("blk.{L}.hc_ffn_down.weight", &["hc_lowrank"]), ("blk.{L}.hc_ffn_inject.weight", &[])]),
         ],
         tensors: &[&[
+            ("blk.{L}.nextn.eh_proj.weight", "mtp.fc_embedding.weight", &[Op::Columns { at: 0, of: 2 }]),
+            ("blk.{L}.nextn.eh_proj.weight", "mtp.fc_hidden.weight", &[Op::Columns { at: 1, of: 2 }]),
+            ("blk.{L}.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight", &[Op::LessOne]),
+            ("blk.{L}.nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight", &[Op::LessOne]),
+            ("blk.{L}.nextn.hc_head_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.nextn.hc_head_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight", &[]),
+            ("blk.{L}.nextn.hc_head_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight", &[]),
             ("output_hc_norm.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight", &[Op::LessOne]),
             ("output_hc_down.weight", "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &[]),
             ("output_hc_up.weight", "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &[]),
@@ -2901,8 +2912,10 @@ pub struct Out {
     pub rows: u64,
     pub cols: u64,
     steps: Vec<Step>,
-    /// The columns' order where they are tiled (`Step::Tile` on the columns).
+    /// The columns' order where they are tiled (`Step::Tile` on the columns), or which of the stored ones they are (`Step::Part`, `Op::Columns`).
     col_step: Option<Step>,
+    /// The columns of a stored row: more than `cols` where it takes a run of them (`Op::Columns`).
+    pub wide: u64,
     pub values: Values,
     /// Where the file stores it as parts of its heads (`Op::Join`): the parts, in order (`src` is the first's); empty for one stored tensor's rows.
     pub join: Vec<Piece>,
@@ -2930,6 +2943,7 @@ impl Out {
             cols,
             steps: Vec::new(),
             col_step: None,
+            wide: cols,
             values: Values::Stored,
             join: Vec::new(),
             ints: None,
@@ -3069,6 +3083,9 @@ fn view_rows(shape: &[u64]) -> u64 {
     }
 }
 
+/// A layer's tensors that only its own keys and values are made with.
+const KV_OF_ITS_OWN: [&str; 3] = [".attn_k.weight", ".attn_k_norm.weight", ".attn_v.weight"];
+
 /// The release's tensors that the file's tensors are, by `row`'s names, for the config made of the file (`config`); of the draft layers (past the
 /// config's `num_hidden_layers`), those the description reads (`read`: a draft head of the model's own), the others left as the description leaves them.
 /// A stored tensor the row has no name for, or one that means a form the engine does not run, is refused by name.
@@ -3083,6 +3100,8 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
     // (the draft layers the converter counts after the layers: their tensors are left; a tensor of a layer past those is refused)
     let arch = g.str("general.architecture").unwrap_or_default();
     let draft = g.u64(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+    // (the layers from here on read the keys and values of an earlier one)
+    let own_kv = layers.saturating_sub(g.u64(&format!("{arch}.attention.shared_kv_layers")).unwrap_or(0));
     let names: Vec<(&str, &str, &[Op])> = row.tensors.iter().flat_map(|g| g.iter().copied()).collect();
     // (a name with a condition applies where it holds: `Op::With`)
     let applies = |ops: &[Op], layer: Option<u64>| {
@@ -3156,6 +3175,27 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
             if let Some(l) = v.layer.filter(|&l| l >= layers && l - layers >= draft) {
                 return Err(Refusal::new(format!("{}: a tensor of layer {l}, where the GGUF has {layers} layers and {draft} draft layers", v.name), ""));
             }
+            // (the columns of a stored matrix that several of the release's take: one each)
+            let runs = names.iter().filter(|(p, _, ops)| matches(p, &v.name).is_some() && ops.iter().any(|op| matches!(op, Op::Columns { .. })));
+            let runs: Vec<(&str, &[Op])> = runs.map(|(_, hf, ops)| (*hf, *ops)).collect();
+            if !runs.is_empty() {
+                for (hf, ops) in runs {
+                    let Some(&Op::Columns { at, of }) = ops.iter().find(|op| matches!(op, Op::Columns { .. })) else { continue };
+                    if in_draft && !read.contains(hf) {
+                        continue;
+                    }
+                    let &[rows, wide] = &v.shape[..] else {
+                        return Err(Refusal::new(format!("{}: {:?}, where matrices side by side are one of two dimensions", v.name, v.shape), ""));
+                    };
+                    if ops.len() != 1 || at >= of || wide % of != 0 || !v.steps.is_empty() {
+                        return Err(Refusal::new(format!("{}: its {wide} columns are not {of} matrices side by side", v.name), ""));
+                    }
+                    let cols = wide / of;
+                    let part = Step::Part { rows: wide, from: at * cols, to: (at + 1) * cols };
+                    out.push(Out { col_step: Some(part), wide, ..Out::of(hf.to_string(), vec![rows, cols], v.src, rows, cols) });
+                }
+                continue;
+            }
             let found = names
                 .iter()
                 .enumerate()
@@ -3166,8 +3206,19 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                         Some(l) => v.name.strip_prefix(&format!("blk.{l}."))?,
                         None => v.name.as_str(),
                     };
-                    index.align(v.layer, rest).map(|(hf, ops)| (usize::MAX, hf, ops))
+                    // (of a draft layer that the release keeps apart from the model's: the name a layer of the model has it by, the last one that has)
+                    let of_a_layer = || {
+                        (0..layers).rev().filter(|_| in_draft).find_map(|l| {
+                            let (hf, ops) = index.align(Some(l), rest)?;
+                            Some((hf.replacen(&format!("layers.{l}."), "layers.{L}.", 1), ops))
+                        })
+                    };
+                    index.align(v.layer, rest).or_else(of_a_layer).map(|(hf, ops)| (usize::MAX, hf, ops))
                 });
+            // (the keys and values of a layer that reads another's cache: a release may hold them still, and nothing computes with them)
+            if v.layer.is_some_and(|l| l >= own_kv && l < layers) && KV_OF_ITS_OWN.iter().any(|n| v.name.ends_with(n)) {
+                continue;
+            }
             let Some((at, hf, ops)) = found else {
                 if !in_draft {
                     unaligned.push((v.name.clone(), v.layer, v.src, v.shape.clone()));
@@ -3186,6 +3237,14 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                 Some(l) if hf.contains("{P}") => hf.replace("{L}", &l.to_string()).replace("{P}", &(l - 1).to_string()),
                 Some(l) => hf.replace("{L}", &l.to_string()),
                 None => hf.to_string(),
+            };
+            // (a draft layer after the model's that the release keeps under `mtp.`, by the names of a layer of the model)
+            let name = match v.layer.filter(|_| in_draft && !read.contains(&name.replace("{E}", "0"))) {
+                Some(l) => match name.split_once(&format!("layers.{l}.")) {
+                    Some((_, rest)) => format!("mtp.layers.{}.{rest}", l - layers),
+                    None => name,
+                },
+                None => name,
             };
             // (a draft layer's tensor that the description does not read is left)
             if in_draft && !read.contains(&name.replace("{E}", "0")) {
@@ -3222,7 +3281,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     Op::LogNeg => values = Values::LogNeg,
                     Op::Log => values = Values::Log,
                     Op::LogInv => values = Values::LogInv,
-                    Op::With(_) | Op::Spread { .. } => {}
+                    Op::With(_) | Op::Spread { .. } | Op::Columns { .. } => {}
                     Op::Conv => conv = true,
                     Op::Turn { flip } => {
                         // (a matrix, or matrices stacked (an expert a matrix): each turned)
@@ -3776,6 +3835,13 @@ mod tests {
     /// What llama.cpp's converter writes of the release `cfg`, `ts` for `row` (its GGUF form, from its keys and names): the metadata, then the tensors.
     /// `fuse`: the merged tensors the converter makes. `draft`: a draft layer the converter counts with the layers.
     fn convert(row: &Row, cfg: &Value, ts: &BTreeMap<String, T>, fuse: &[&str], draft: bool) -> (Vec<(String, Meta)>, Vec<(String, Vec<u64>, u32, Vec<f32>)>) {
+        // (a draft head under `mtp.`: its layers after the model's, by the names of those)
+        let count = cu(cfg, "num_hidden_layers");
+        let after = |n: &str| -> Option<String> {
+            let (j, rest) = n.strip_prefix("mtp.layers.")?.split_once('.')?;
+            Some(format!("model.language_model.layers.{}.{rest}", count + j.parse::<usize>().ok()?))
+        };
+        let ts: &BTreeMap<String, T> = &ts.iter().map(|(n, t)| (after(n).unwrap_or(n.clone()), t.clone())).collect();
         let arch = row.archs[0];
         let mut meta: Vec<(String, Meta)> = vec![("general.architecture".into(), Meta::Str(arch.into())), ("general.file_type".into(), Meta::U32(32))];
         let mut m: BTreeMap<String, Meta> = BTreeMap::new();
@@ -4144,6 +4210,17 @@ mod tests {
                 }
                 continue;
             }
+            // a draft head's own tensor, in the block after the model's: matrices of the release side by side as one (`Op::Columns`), or one as it is below
+            let own = gp.contains("{L}") && !hf.contains("{L}") && !hf.contains("{P}");
+            if ops.iter().any(|o| matches!(o, Op::Columns { .. })) {
+                let parts: Vec<&T> = names.iter().filter(|(p, _, _)| p == gp).filter_map(|(_, x, _)| ts.get(*x)).collect();
+                if let Some(first) = parts.first() {
+                    let (rows, cols) = (first.shape[0] as usize, first.shape[1] as usize);
+                    let v: Vec<f32> = (0..rows).flat_map(|r| parts.iter().flat_map(move |t| t.v[r * cols..(r + 1) * cols].iter().copied())).collect();
+                    out.insert(gp.replace("{L}", &layers.to_string()), (vec![rows as u64, (cols * parts.len()) as u64], v));
+                }
+                continue;
+            }
             let per_layer = gp.contains("{L}");
             // a part of a tensor of heads: its rows of each head, after the parts the row lists before it ([heads, rows, cols], or each head turned; a part
             // that fills its own columns, [heads · rows, its columns], the release's other columns of its rows zeros, which the converter drops)
@@ -4196,7 +4273,7 @@ mod tests {
                 out.insert(gp.to_string(), (vec![rows, stack[0].shape[1]], stack.iter().flat_map(|t| t.v.iter().copied()).collect()));
                 continue;
             }
-            for l in 0..if per_layer { span } else { 1 } {
+            for l in if own { layers..layers + 1 } else { 0..if per_layer { span } else { 1 } } {
                 let gname = gp.replace("{L}", &l.to_string());
                 if !holds(ops, l) || !taken.insert(hf_of(hf, l, None)) {
                     continue;
@@ -4225,7 +4302,7 @@ mod tests {
                         Op::Log => v.iter_mut().for_each(|x| *x = x.exp()),
                         Op::LogInv => v.iter_mut().for_each(|x| *x = (-*x).exp()),
                         Op::Conv => shape = vec![1, shape[0], 1, *shape.last().unwrap()],
-                        Op::Experts | Op::With(_) | Op::Join { .. } | Op::Block { .. } | Op::Shards { .. } | Op::Spread { .. } => {}
+                        Op::Experts | Op::With(_) | Op::Join { .. } | Op::Block { .. } | Op::Shards { .. } | Op::Spread { .. } | Op::Columns { .. } => {}
                         Op::Rope(k) => v = rope_forward(&v, rows, cols, cu(cfg, k)),
                         Op::Interleave(k) => {
                             // (each expert's rows put in two halves: its gate rows, then its up rows)
@@ -4614,6 +4691,7 @@ mod tests {
         let file = dir.join(format!("{arch}-BF16.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
         // a planning command's directory of the header alone (its first bytes: the data of the tensors the converter writes first, a rotary's table of
         // frequencies, as a Hub's prefix of the file has them): the run's config, and the planner's table of the release's tensors at their shapes
         let bytes = std::fs::read(&file).unwrap();
@@ -5177,7 +5255,110 @@ mod tests {
         cfg["text_config"]["model_type"] = "qwen4_moe_text".into();
         let merged =
             ["blk.{L}.attn_qkv_gate.weight", "blk.{L}.ssm_beta_alpha.weight", "blk.{L}.hc_attn_down_inject.weight", "blk.{L}.hc_ffn_down_inject.weight"];
+        round_trip_at("qwen4exp", cfg.clone(), &wide, &merged, false, &|_| None, true);
+        // (with its draft head, the block after the last: read as the release's `mtp.`)
+        cfg["text_config"]["mtp_num_hidden_layers"] = 1.into();
+        assert!(crate::runtime::describe::describe(&cfg).unwrap().names().iter().any(|n| n == "mtp.fc_hidden.weight"));
         round_trip_at("qwen4exp", cfg, &wide, &merged, false, &|_| None, true);
+    }
+
+    /// The front of Qwen 4's draft layer as the published files hold it: its two products side by side in one matrix of blocks. Each is read from its own half of every row, the first from the first; and a file that
+    /// counts no draft layer has a model without a draft head.
+    #[test]
+    fn a_qwen4_ggufs_draft_front_is_read_from_its_blocks() {
+        let mut cfg = manifest("qwen4x");
+        for t in cfg["text_config"]["layer_types"].as_array_mut().unwrap() {
+            if t == "indexed_attention" {
+                *t = "full_attention".into();
+            }
+        }
+        cfg["text_config"]["mtp_num_hidden_layers"] = 1.into();
+        let row = row("qwen4exp").unwrap();
+        let ts = release(&cfg, &["A_log"], 0x5eed_0031);
+        let (meta, mut tensors) = convert(row, &cfg, &ts, &[], false);
+        let front = tensors.iter_mut().find(|t| t.0.ends_with(".nextn.eh_proj.weight")).unwrap();
+        assert_eq!(front.1[1], 2 * front.1[0]);
+        front.2 = crate::gguf_quant::Q8_0;
+        let dir = temp("qwen4exp-front");
+        let file = dir.join("front.gguf");
+        std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
+        let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
+        let read = ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"].map(|n| crate::formats::tensor(&ck, n).unwrap().1);
+        for (n, got) in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"].iter().zip(&read) {
+            assert!(got.len() == ts[*n].v.len() && got.iter().zip(&ts[*n].v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}");
+        }
+        assert!(read[0] != read[1], "the two halves are told apart");
+        // (no draft layer counted, and none there)
+        let bare: Vec<_> = tensors.into_iter().filter(|t| !t.0.starts_with(&format!("blk.{}.", cu(&cfg, "num_hidden_layers")))).collect();
+        let meta: Vec<_> = meta
+            .into_iter()
+            .filter(|m| !m.0.ends_with("nextn_predict_layers"))
+            .map(|(k, v)| match v {
+                Meta::U32(n) if k.ends_with(".block_count") => (k, Meta::U32(n - 1)),
+                v => (k, v),
+            })
+            .collect();
+        let (_, mine, outs) =
+            crate::gguf::read(&Gguf::parse(&gguf_bytes(&meta, &bare)).unwrap(), &|t| bare.iter().find(|x| x.0 == t.name).map(|x| x.3.clone()))
+                .unwrap_or_else(|e| panic!("{}", e.what));
+        assert!(crate::runtime::describe::describe(&mine).unwrap().desc.mtp.is_empty() && !outs.iter().any(|o| o.name.starts_with("mtp.")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A positive number as a half-precision one, cut toward nought; below the smallest normal one in steps of 2^-24.
+    fn half_of(x: f32) -> u16 {
+        let (b, e) = (x.to_bits(), (x.to_bits() >> 23) as i32 - 112);
+        if e <= 0 {
+            (x * 16_777_216.0) as u16
+        } else {
+            ((e.min(30) as u32) << 10 | (b >> 13) & 0x3ff) as u16
+        }
+    }
+
+    /// The GGUF that llama.cpp's converter makes of the Qwen 4 model in GLYD_TEST_GGUF_MODEL (a small random one, in 16 bits), written to GLYD_TEST_GGUF_OUT for a run by hand; with GLYD_TEST_GGUF_Q8=1
+    /// its matrices whose rows are whole blocks as Q8_0.
+    #[test]
+    #[ignore = "needs GLYD_TEST_GGUF_MODEL and GLYD_TEST_GGUF_OUT"]
+    fn a_qwen4_gguf_written_for_a_run() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n}"));
+        let dir = PathBuf::from(var("GLYD_TEST_GGUF_MODEL"));
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+        let mut ts: BTreeMap<String, T> = BTreeMap::new();
+        for n in ck.names().filter(|n| !n.starts_with("model.visual.")) {
+            let info = ck.get(n).unwrap().1.clone();
+            let ints = (info.dtype == "I64").then(|| ck.read(n).unwrap().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect());
+            let v = if ints.is_some() { Vec::new() } else { crate::formats::tensor(&ck, n).unwrap().1 };
+            ts.insert(n.to_string(), T { shape: info.shape.clone(), wide: info.dtype == "F32", v, ints });
+        }
+        // (a fault to compare with: the front's two products in each other's place)
+        if std::env::var("GLYD_TEST_GGUF_TURNED").is_ok_and(|v| v == "1") {
+            let [a, b] = ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"].map(|n| ts.remove(n).unwrap());
+            ts.extend([("mtp.fc_embedding.weight".to_string(), b), ("mtp.fc_hidden.weight".to_string(), a)]);
+        }
+        let (meta, mut tensors) = convert(row("qwen4exp").unwrap(), &cfg, &ts, &[], false);
+        if std::env::var("GLYD_TEST_GGUF_Q8").is_ok_and(|v| v == "1") {
+            tensors.iter_mut().filter(|t| t.2 == BF16 && t.1.len() >= 2 && t.1.last().is_some_and(|c| c % 32 == 0)).for_each(|t| t.2 = crate::gguf_quant::Q8_0);
+        }
+        let mut bytes = gguf_bytes(&meta, &tensors);
+        // (a block's own scale, as llama.cpp's quantizer has it: its largest value 127; the other tests' one scale for all would leave little of a small matrix)
+        let g = Gguf::parse(&bytes).unwrap();
+        for (t, (_, _, _, v)) in g.tensors.iter().zip(&tensors).filter(|(t, _)| t.ty == crate::gguf_quant::Q8_0) {
+            let mut at = (g.data_offset + t.offset) as usize;
+            for block in v.chunks_exact(32) {
+                let scale = block.iter().fold(0.0f32, |m, x| m.max(x.abs())) / 127.0;
+                let half = half_of(scale);
+                let used = crate::gguf::f16_to_f32(half);
+                bytes[at..at + 2].copy_from_slice(&half.to_le_bytes());
+                for (i, x) in block.iter().enumerate() {
+                    bytes[at + 2 + i] = if used > 0.0 { (x / used).round().clamp(-127.0, 127.0) as i8 as u8 } else { 0 };
+                }
+                at += 34;
+            }
+        }
+        std::fs::write(var("GLYD_TEST_GGUF_OUT"), bytes).unwrap();
     }
 
     /// A tiny random model's config (tests/fixtures/NAME_tiny_manifest.json: a release's config cut down).
@@ -5338,23 +5519,26 @@ mod tests {
     }
 
     /// A released Qwen 4 GGUF's recorded header against its release's config (`cfg`) and tensors (`release`, name and shape): the file's description is
-    /// the release's text model's without its draft head (the file holds no tower, which is a file of its own, and its draft layer is left), it runs under
-    /// the release's row of the support table, and its tensors are the release's text model's, name for name at their shapes.
+    /// the release's text model's, with its draft head where the file holds one (it holds no tower, which is a file of its own), it runs under the release's
+    /// row of the support table, and its tensors are the release's text model's and its draft head's, name for name at their shapes.
     fn a_recorded_qwen4_gguf_is_its_release(gguf: &str, mut cfg: Value, release: BTreeMap<String, Vec<u64>>) {
         let (g, record) = recorded_gguf_with(gguf);
         let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
         assert_eq!(row.family, "Qwen 4", "{gguf}");
         let o = cfg.as_object_mut().unwrap();
         o.remove("vision_config");
+        let head = g.u64("qwen4exp.nextn_predict_layers").unwrap_or(0) > 0;
         let tc = o["text_config"].as_object_mut().unwrap();
-        for k in ["mtp", "mtp_num_hidden_layers"] {
-            tc.remove(k);
+        for k in ["mtp", "mtp_num_hidden_layers"].iter().filter(|_| !head) {
+            tc.remove(*k);
         }
         let (a, b) =
             (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
         assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
         assert_eq!(runs_as(&mine), runs_as(&cfg), "{gguf}");
-        let want: BTreeMap<String, Vec<u64>> = release.into_iter().filter(|(n, _)| !n.starts_with("mtp.") && !n.starts_with("model.visual.")).collect();
+        let want: BTreeMap<String, Vec<u64>> =
+            release.into_iter().filter(|(n, _)| (head || !n.starts_with("mtp.")) && !n.starts_with("model.visual.")).collect();
+        assert_eq!(want.keys().filter(|n| n.starts_with("mtp.")).count(), if head { 31 } else { 0 }, "{gguf}: the draft head");
         let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
         assert_eq!(got.len(), want.len(), "{gguf}: the tensors");
         assert_eq!(got, want, "{gguf}: the tensors");
@@ -5707,6 +5891,7 @@ mod tests {
         let file = dir.join(format!("{arch}-Q8_0.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        crate::gguf_served::tests::held_to_the_whole(&out);
         assert!(crate::gguf::quantized_of(&out.to_string_lossy()).is_some_and(|q| q.starts_with("Q8_0 (")));
         let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
         assert_eq!(ck.names().collect::<std::collections::BTreeSet<_>>(), ts.keys().map(String::as_str).collect());

@@ -200,8 +200,10 @@ How another machine joins:
   its last conversation until another takes its place, and a prompt that begins as an earlier one did (the same instructions
   and files, say) goes on from there too. As with `glyd serve` without `--exact-replies`, such an answer can part from the one
   a prompt read from its first token gets, where two tokens are nearly as likely. A model with recurrent states goes on at a
-  conversation's end alone, and one with a sliding window near its end, from a place where all its layers still hold their
-  window; where the client changed an earlier turn, or left the reasoning out, they read the prompt again.
+  conversation's end, or shortly before its last answer where the client changed that answer or left its reasoning out; a
+  question asked again in other words is read from its start on models with recurrent states. One with a sliding window goes
+  on near a conversation's end, from a place where all its layers still hold their window, and reads the prompt again where
+  it parts earlier. The plan counts a model's recurrent states twice a session.
 - What one token's requests leave is found by that token's requests alone, and ends when the token is withdrawn or runs out.
   Callers who share a token and are not to learn of each other's prompts each send a `cache_salt` (any string that is not
   empty; a gateway before the callers sets it): a request with one finds only what requests with the same one left. The usage

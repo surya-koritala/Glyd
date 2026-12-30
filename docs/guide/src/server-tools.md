@@ -12,9 +12,9 @@ Put the tool servers into the [config file](config.md):
 
 ```toml
 [mcp.servers.files]
-command = "mcp-files"                  # a program that speaks MCP on its standard input and output
-args = ["--read-only", "/srv/docs"]
-tools = ["search", "read"]             # the tools the model may call
+command = "mcp-server-filesystem"      # a program that speaks MCP on its standard input and output
+args = ["/srv/docs"]
+tools = ["list_directory", "read_text_file"] # the tools the model may call
 
 [mcp.servers.tickets]
 url = "https://tickets.example.com/mcp" # or a server that speaks MCP over HTTP
@@ -22,10 +22,10 @@ token_env = "TICKETS_TOKEN"            # the variable that holds its token
 tools = ["find"]
 ```
 
-Then start the server as always. It says what it found:
+(`mcp-server-filesystem` is a published program: `npm install -g @modelcontextprotocol/server-filesystem`.) Then start the server as always. It says what it found:
 
 ```
-glyd: tool server files: 2 of its 5 tools are offered to the model (search, read)
+glyd: tool server files: 2 of its 18 tools are offered to the model (read_text_file, list_directory)
 ```
 
 A server with no `tools` offers none, and its line names the tools it has, so you can start without them and pick. `tools = ["*"]` allows every tool of a
@@ -43,7 +43,7 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-The model is told your tools beside any the request brings, under the server's name and the tool's (`files__search`). The reply is the model's last word, and
+The model is told your tools beside any the request brings, under the server's name and the tool's (`files__read_text_file`). The reply is the model's last word, and
 `server_tools` beside it lists each call with its arguments and what it gave. In a stream each call is told as it begins and as it ends. A call of a tool the
 request brought itself goes back to the client, as without tool servers. `"tool_choice": "none"` turns them off for one request.
 

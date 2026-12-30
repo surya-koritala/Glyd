@@ -27,6 +27,9 @@ pub enum Rule {
     Indel { threshold: f64, edit: f64, most: usize, tokens: BlockEdits },
 }
 
+/// Why a text diffusion model is at no level below 16 bits.
+pub const PENGUIN_ONLY: &str = "a text diffusion model, which runs lossless alone (penguin)";
+
 /// The setting that names a rule: `confidence`, `edit` or `indel`; unset, the model's own (`Rule::of`).
 pub const SETTING: &str = "GLYD_DENOISE";
 

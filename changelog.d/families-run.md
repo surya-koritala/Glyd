@@ -1,0 +1,1 @@
+- The README and the guide say which model families have had a release run whole on a GPU and which have been checked on small models of their layout only, and that the B200's kernels are built but have not run on one.

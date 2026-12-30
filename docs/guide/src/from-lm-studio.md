@@ -13,7 +13,7 @@ glyd run ~/.lmstudio/models/PUBLISHER/MODEL             # an MLX model is a fold
 ```
 
 - The files are read where they are. Glyd never changes, moves or deletes them, and nothing is downloaded.
-- The first run decodes a quantized model into a 16-bit copy in Glyd's own cache, 2 bytes a weight, so it takes more disk and memory than the file
+- A quantized model is decoded as it is loaded, with no second copy of it on the disk, and it takes more memory than the file
   ([Quantized GGUF files](first-run.md#quantized-gguf-files)).
 - A GGUF's vision part (`mmproj`) is not read, so such a model reads no images.
 - If you moved LM Studio's models folder, `glyd ls` does not find it; the path of a file or folder works from anywhere.
