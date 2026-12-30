@@ -441,7 +441,7 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
     if ran.is_empty() {
         s += "None of the setups ran.\n";
     } else if choice.busy {
-        s += "Something else used the graphics card meanwhile, so these figures are not a fair answer and nothing is offered. Close it and try again.\n";
+        s += "Something else kept the computer busy meanwhile, so these figures are not a fair answer and nothing is offered. Close it and try again.\n";
     } else if ran.len() == 1 && ran[0].at == 0 && !came.iter().any(|c| matches!(c, Came::Failed(_))) {
         s += "There is nothing to try against what you have now: this model has nothing to guess ahead by.\n";
     } else if choice.best == Some(0) {
@@ -626,6 +626,20 @@ fn passed(merged: &crate::args::Args) -> Vec<(String, Option<String>)> {
     merged.flags.iter().filter_map(|(k, v)| Some((own(k)?, v.clone()))).collect()
 }
 
+/// What others do that spoils what is timed now, in words: work on the card or on the processor, or memory of the card taken or let go since the start, when they held `before` MiB.
+/// Memory that is merely held spoils nothing: the plan reckons with what is left.
+fn disturbs(now: &crate::bench::Others, before: f64) -> Option<String> {
+    if now.card > 10.0 {
+        Some(format!("something else works on the graphics card ({:.0}% of its time)", now.card))
+    } else if now.cpu > 50.0 {
+        Some(format!("something else keeps the processor busy ({:.0}% of it)", now.cpu))
+    } else if (now.used_mib - before).abs() > 1024.0 {
+        Some("another program took memory of the graphics card, or let it go".into())
+    } else {
+        None
+    }
+}
+
 /// The bench's server and loads.
 struct Servers {
     /// The model as `glyd serve` is given it, at its level.
@@ -634,22 +648,24 @@ struct Servers {
     base: Vec<(String, Option<String>)>,
     to: For,
     up: Option<crate::bench::Tried>,
+    /// The card's memory that others held as it began, in MiB.
+    used: f64,
     began: std::time::Instant,
 }
 
 impl Bench for Servers {
     fn busy(&mut self) -> bool {
         self.up = None;
-        // (the memory of the server that has just ended is given back within a moment)
-        let mut used = crate::bench::card_in_use();
+        // (the server that has just ended lets its memory go within a moment)
+        let mut now = crate::bench::others_now();
         for _ in 0..4 {
-            if !used.0 {
-                break;
+            if disturbs(&now, self.used).is_none() {
+                return false;
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
-            used = crate::bench::card_in_use();
+            now = crate::bench::others_now();
         }
-        used.0
+        disturbs(&now, self.used).is_some()
     }
 
     fn serve(&mut self, c: &Candidate) -> Result<(), String> {
@@ -774,17 +790,20 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         return Ok(0);
     }
     let freed = Freed(crate::service::make_way(a), a);
-    let (busy, used) = crate::bench::card_in_use();
-    if busy {
-        let why = format!("something else uses the graphics card now ({used:.0} MiB of its memory), so nothing measured would be a fair answer");
-        return Err(Refusal::new(why, "Close it (glyd ps and nvidia-smi show what it is), then try again"));
+    let others = crate::bench::others_now();
+    if let Some(why) = disturbs(&others, others.used_mib) {
+        return Err(Refusal::new(format!("{why}, so nothing measured now would be a fair answer"), "Close it, or wait until it is done, then try again"));
+    }
+    if others.used_mib > 1024.0 {
+        let gb = others.used_mib * 1048576.0 / 1e9;
+        eprintln!("Other programs hold {gb:.1} GB of the graphics card's memory: what is found is for what they leave.");
     }
     let card = crate::dev::Dev::probe(0).map_or("this computer".to_string(), |g| g.name);
     // (by what the model's last start here took; a visit is about ten seconds. Where it never started here, what it may take)
     let start = crate::plan::last_start(&fit.pos[1], &first.level, &card);
     let reckoned = start.map_or(minutes, |s| ((starts(servers(&all)) as f64 * (s + 2.0) + all.len() as f64 * 20.0) / 60.0).min(minutes));
     eprintln!("{}", before(all.len(), &short_card(&card), reckoned));
-    let mut servers = Servers { model, base: base.flags.clone(), to, up: None, began: std::time::Instant::now() };
+    let mut servers = Servers { model, base: base.flags.clone(), to, up: None, used: others.used_mib, began: std::time::Instant::now() };
     let (came, busy) = run(&all, minutes * 60.0, &mut servers, &mut |l| eprintln!("  {l}"));
     drop(servers);
     let all = &all[..came.len()];
@@ -1096,6 +1115,14 @@ mod tests {
         let mut b = Two(vec![]);
         let (came, _) = run(&all[..2], 600.0, &mut b, &mut |_| {});
         assert_eq!((b.0, came), (vec![200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]), "one server for the two");
+    }
+
+    #[test]
+    fn work_spoils_a_timing_and_memory_that_is_held_does_not() {
+        let now = |card: f64, cpu: f64, used_mib: f64| disturbs(&crate::bench::Others { card, cpu, used_mib }, 9_000.0);
+        assert_eq!((now(3.0, 20.0, 9_000.0), now(10.0, 50.0, 9_900.0)), (None, None));
+        assert!(now(60.0, 0.0, 9_000.0).unwrap().contains("graphics card (60%") && now(0.0, 80.0, 9_000.0).unwrap().contains("processor busy (80%"));
+        assert!(now(0.0, 0.0, 12_000.0).is_some() && now(0.0, 0.0, 1_000.0).is_some());
     }
 
     /// In a coding agent's shell nothing is tried, written or taken back, whatever is asked: the reason comes before the model is looked for (there is none of this name).

@@ -900,17 +900,44 @@ impl Tried {
     }
 }
 
-/// Whether another program works on the graphics card or holds its memory now, by five looks (`busy_before`), and the MiB in use.
-pub(crate) fn card_in_use() -> (bool, f64) {
+/// What other programs do on this computer now, in a second of looks at it: how busy the graphics card and the processor are, of 100, and the MiB of the card's memory in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Others {
+    pub card: f64,
+    pub cpu: f64,
+    pub used_mib: f64,
+}
+
+pub(crate) fn others_now() -> Others {
+    let from = cpu_times();
     let looks: Vec<Value> = (0..5)
         .map(|i| {
             std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 300 }));
             gpu_now()
         })
         .collect();
-    let of = |k: &str| median(&looks.iter().filter_map(|l| l[k].as_f64()).collect::<Vec<_>>());
-    let used = of("memory_used_mib").unwrap_or(0.0);
-    (busy_before(of("utilization_pct"), used, false), used)
+    let of = |k: &str| median(&looks.iter().filter_map(|l| l[k].as_f64()).collect::<Vec<_>>()).unwrap_or(0.0);
+    let cpu = from.zip(cpu_times()).map_or(0.0, |(a, b)| cpu_share(a, b));
+    Others { card: of("utilization_pct"), cpu, used_mib: of("memory_used_mib") }
+}
+
+/// The processor's time since it started, busy and in all (Linux: the first line of /proc/stat, whose fourth and fifth numbers are its idle time).
+fn cpu_times() -> Option<(u64, u64)> {
+    cpu_line(std::fs::read_to_string("/proc/stat").ok()?.lines().next()?)
+}
+
+fn cpu_line(line: &str) -> Option<(u64, u64)> {
+    let of: Vec<u64> = line.strip_prefix("cpu ")?.split_whitespace().filter_map(|x| x.parse().ok()).take(8).collect();
+    let all: u64 = of.iter().sum();
+    (of.len() >= 5).then(|| (all - of[3] - of[4], all))
+}
+
+fn cpu_share(from: (u64, u64), to: (u64, u64)) -> f64 {
+    let all = to.1.saturating_sub(from.1);
+    if all == 0 {
+        return 0.0;
+    }
+    to.0.saturating_sub(from.0) as f64 * 100.0 / all as f64
 }
 
 /// The JSON at `url`, asked for with the key of `agent` where it has one.
@@ -2044,6 +2071,13 @@ mod tests {
         // (a spread of rel_sd around base, alternating: the sample sd is about rel_sd * base)
         let r: Vec<f64> = (0..n).map(|i| base * (1.0 + if i % 2 == 0 { rel_sd } else { -rel_sd })).collect();
         stats(&r)
+    }
+
+    #[test]
+    fn the_processors_share_is_read_of_its_times() {
+        let (a, b) = (cpu_line("cpu  100 0 100 700 100 0 0 0 0 0").unwrap(), cpu_line("cpu  350 0 150 1300 200 0 0 0 9 9").unwrap());
+        assert_eq!((a, b, cpu_share(a, b), cpu_share(a, a)), ((200, 1000), (500, 2000), 30.0, 0.0));
+        assert!(cpu_line("cpu0 1 2 3 4 5").is_none() && cpu_line("cpu  1 2").is_none());
     }
 
     /// The server a bench starts has a key of the run's own, in its environment and not in its words, and the bench's client sends it: a program that stands in for `serve`
