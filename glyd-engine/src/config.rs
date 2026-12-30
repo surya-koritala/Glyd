@@ -232,6 +232,12 @@ impl File {
 
     /// The sections that are `model`'s, the one that names its level last: a section is a model's where both names stand for the same model (`ident`) and the
     /// section names no level, or the model's.
+    /// What the file has for the flag `name`: the model's own section, over `[global]`.
+    pub fn value_of(&self, name: &str, model: &str, ident: Ident) -> Option<String> {
+        let in_ = |set: &[(&'static str, Val)]| set.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| v.clone());
+        self.sections_for(model, ident).into_iter().rev().find_map(|s| in_(&s.set)).or_else(|| in_(&self.global))
+    }
+
     pub fn sections_for(&self, model: &str, ident: Ident) -> Vec<&Section> {
         let (repo, level) = ident(model);
         let mine: Vec<(&Section, bool)> = self

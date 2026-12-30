@@ -3515,9 +3515,12 @@ impl Server {
         let ids = listed(&local, &self.pool.loaded_as(), &key_of);
         // (each downloaded model with the license its card states, #243: null where no card of it is here, or for a model that is not one of the store's)
         let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
+        // (the room for an answer that the person set for Glyd Code, which goes by it while it runs; null: none)
+        let models = self.models();
+        let room = |id: &str| models.file.value_of("reply-room", id, &crate::config::ident).and_then(|n| n.parse::<u64>().ok());
         let mut data: Vec<serde_json::Value> = ids
             .iter()
-            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id)}))
+            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id), "reply_room": room(id)}))
             .collect();
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {

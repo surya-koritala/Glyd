@@ -187,6 +187,15 @@ const ROWS: &[Row] = &[
         "The computer's memory that keeps conversations which had to leave the graphics card, so that they go on without being read again. \
          Give it more if you go back and forth between long conversations.",
     ),
+    typed(
+        "reply_room",
+        Part::More,
+        "Room for each answer",
+        "a number of tokens",
+        256.0,
+        16_777_216.0,
+        "The most tokens of one answer in Glyd Code. Its thinking counts as part of it.",
+    ),
     // (and what it saves with this model, or why it does not: `packed`)
     pick(
         "kv",
@@ -223,7 +232,7 @@ impl Row {
         }
         match self.key {
             "keep_alive" if parse_duration(value) == Ok(None) => UNTIL_NEEDED.into(),
-            "context" => format!("{} tokens", grouped(value)),
+            "context" | "reply_room" => format!("{} tokens", grouped(value)),
             "kv_host_memory" => format!("{value} GiB"),
             _ => value.to_string(),
         }
@@ -340,6 +349,7 @@ fn default_words(row: &Row, agent: bool) -> String {
         "level" => "the one that fits this computer".into(),
         "context" if agent => "what fits, up to 65,536 tokens".into(),
         "context" => "what fits".into(),
+        "reply_room" => "Automatic".into(),
         "users" if agent => crate::code::USERS.into(),
         "keep_alive" if agent => UNTIL_NEEDED.into(),
         "pin" => "Off".into(),
@@ -407,6 +417,7 @@ impl Change {
     fn holds(&self) -> &'static str {
         match (self.row.key, self.row.part) {
             ("keep_alive" | "pin" | "max_loaded" | "model_folders", _) => "It holds at once.",
+            ("reply_room", _) => "It holds in a few seconds, from the next answer on: the model does not load again.",
             (_, Part::Model) => "It holds the next time the model is loaded.",
             _ => "It holds for each model the next time it is loaded.",
         }
@@ -507,6 +518,12 @@ impl Server {
             let undrafted = r.key == "no_draft" && packs && matches!(packed, Some(Ok(_)));
             let shown = value.as_deref().or(took.as_deref()).map_or(usual.clone(), |v| r.say(v));
             let shown = if undrafted { "Off".to_string() } else { shown };
+            // (what it comes to with the chat length that the model has now)
+            let window = info.as_ref().and_then(|i| i["limits"]["context_tokens"].as_u64()).map(|n| n as usize);
+            let shown = match window.filter(|_| r.key == "reply_room" && value.is_none()) {
+                Some(w) => format!("{usual}, {} tokens now", grouped(&crate::code::reply_room(w).to_string())),
+                None => shown,
+            };
             let flag = r.flag().map(|f| f.name).unwrap_or(r.key);
             let thinks_not =
                 r.key == "no_think" && info.as_ref().and_then(|i| i["capabilities"].as_array()).is_some_and(|c| !c.iter().any(|c| c == "thinking"));
@@ -675,6 +692,16 @@ impl Server {
         }
     }
 
+    /// That an answer of `n` tokens leaves the conversation its part of the chat length that `spec`'s model has, or would have. Err: the most that does.
+    fn leaves_room(&self, n: usize, spec: &Spec) -> Result<(), No> {
+        let has = self.info_of(&spec.arg).and_then(|i| i["limits"]["context_tokens"].as_u64()).map(|n| n as usize);
+        let window = has.or_else(|| self.plan_of(spec).and_then(|v| planned(&v, self.models().agent).ok()));
+        let Some((window, most)) = window.map(|w| (w, crate::code::most_room(w))).filter(|(_, most)| n > *most) else { return Ok(()) };
+        let [n, w, m] = [n, window, most].map(|n| grouped(&n.to_string()));
+        let why = format!("An answer of {n} tokens leaves too little of the chat length of {w} for the conversation. The most that does is {m}.");
+        Err(No { code: 422, why, nearest: Some(most.to_string()) })
+    }
+
     fn too_long(&self, asked: usize, most: usize, why: &str) -> No {
         let (a, m) = (grouped(&asked.to_string()), grouped(&most.to_string()));
         No { code: 422, why: format!("A chat length of {a} tokens does not fit: {why}. The longest that fits is {m}."), nearest: Some(most.to_string()) }
@@ -711,6 +738,9 @@ impl Server {
             Value::String(s) => Some(row.read(s)?),
             other => Some(row.read(&other.to_string())?),
         };
+        if let (Some(n), Some(spec)) = (value.as_deref().filter(|_| row.key == "reply_room").and_then(|v| v.parse::<usize>().ok()), &old) {
+            self.leaves_room(n, spec)?;
+        }
         // (a value is changed where it stands, if that is a model's section; a model's own goes into its section, another into [global])
         let section = match (&from, row.part) {
             (Origin::File(Some(s)), _) => Some(s.clone()),
@@ -1228,6 +1258,35 @@ mod tests {
         assert_eq!(kept.text(), "[global]\nkeep_alive = \"1h\"\nmax_loaded = 7\n\n[model.\"a/x\"]\nkeep_alive = \"2h\"\npin = true\n");
         save("all", "max_loaded", Value::Null);
         assert_eq!(status()["max_loaded"], 2);
+    }
+
+    /// The room for an answer is Glyd Code's own: nothing loads again for it, the list of models says it, and one that leaves the conversation too little is refused with the most that does.
+    #[test]
+    fn the_room_for_an_answer_holds_without_a_load() {
+        let kept = Kept::new("");
+        let (addr, sv) = live_with(&Fakes::new(), Some(Duration::from_secs(300)), None, true, kept.models());
+        let spec = sv.spec_now(&sv.models(), "a/x").unwrap();
+        sv.pool.release(sv.pool.acquire(&spec).unwrap());
+        let set = |v: Value| ask(addr, json!({"do": "save", "model": "a/x", "part": "more", "key": "reply_room", "value": v}));
+        let listed = || {
+            serde_json::from_str::<Value>(&sv.models_json()).unwrap()["data"].as_array().unwrap().iter().find(|m| m["id"] == "a/x").unwrap()["reply_room"]
+                .clone()
+        };
+        assert_eq!(listed(), Value::Null);
+        let window = sv.plan_of(&spec).and_then(|v| planned(&v, false).ok()).unwrap();
+        let most = crate::code::most_room(window);
+        let (code, v) = set(json!((most + 1).to_string()));
+        assert_eq!((code, v["error"]["nearest"].as_str()), (422, Some(most.to_string().as_str())), "{v}");
+        assert!(why(&v).contains("too little of the chat length"), "{v}");
+        let (code, v) = set(json!(most.to_string()));
+        assert_eq!((code, &v["again"]), (200, &json!(false)), "{v}");
+        assert!(v["words"].as_str().unwrap().contains("does not load again") && sv.pool.is_loaded(&spec.arg), "{v}");
+        assert_eq!((listed(), kept.text()), (json!(most), format!("[global]\nreply_room = {most}\n")));
+        let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
+        assert_eq!(row(&shown, "more", "reply_room")["shown"], format!("{} tokens", grouped(&most.to_string())));
+        set(Value::Null);
+        assert_eq!(listed(), Value::Null);
+        assert!(row(&ask(addr, json!({"do": "show", "model": "a/x"})).1, "more", "reply_room")["shown"].as_str().unwrap().starts_with("Automatic"));
     }
 
     /// What `glyd tune` wrote at the person's word holds in the service from the next load on, and the window that asked is told of the file; nothing begins unasked, beside a reply, or
