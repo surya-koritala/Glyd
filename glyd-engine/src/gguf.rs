@@ -3062,13 +3062,14 @@ pub(crate) mod tests {
         });
         std::fs::write(&file, &model[0]).unwrap();
         let never = || -> Hub { panic!("nothing is asked of the Hub") };
-        let fit = |level: &str, own: bool| {
+        let fit_with = |level: &str, own: bool, more: &[&str]| {
             let (name, said) = (format!("{}{level}", file.display()), std::cell::RefCell::new(Vec::new()));
             let made =
                 resolve_in(&name, &|l| said.borrow_mut().push(l.to_string()), true, own, &dir.join("cache"), &dir.join("hub"), &never, true).unwrap().unwrap();
-            let f = crate::plan::fit_report(&args(&["fit", &made, "--machine", "rtx4090"])).unwrap_or_else(|r| panic!("{}", r.what));
+            let f = crate::plan::fit_report(&args(&[&["fit", &made, "--machine"], more].concat())).unwrap_or_else(|r| panic!("{}", r.what));
             (f, said.into_inner().join("\n"))
         };
+        let fit = |level: &str, own: bool| fit_with(level, own, &["rtx4090"]);
         let (own, said) = fit("", true);
         assert!(said.contains("holds quantized weights: Q4_K") && said.contains("as lossy as the file") && !said.contains("decoded"), "{said}");
         assert!(own.text.contains("This GGUF runs as the file has it:\n  Held as the file has it: Q4_K (") && !own.text.contains("Unpacked"), "{}", own.text);
@@ -3081,6 +3082,13 @@ pub(crate) mod tests {
         assert!(held.len() == 1 && held[0]["type"] == "Q4_K" && own.json["gguf"]["unpacked"].as_array().unwrap().is_empty(), "{:?}", own.json["gguf"]);
         // (the longest context that is tried, not the 8,192 tokens of the family's row, which the unpacked file has)
         assert_eq!(own.json["context"].as_u64(), Some(32768), "{}", own.text);
+        // (which takes no user's place: a shorter one where the longest does not hold all that are asked for)
+        let (many, _) = fit_with("", true, &["rtx4090", "--users", "1024"]);
+        let context = many.json["context"].as_u64().unwrap();
+        assert!((8192..32768).contains(&context) && !many.text.contains("of the 1024 users"), "{}", many.text);
+        // (on the GPU whose products of a few rows read these blocks: no other form is the faster one, and the figure is the packs' pace)
+        let (l4, _) = fit_with("", true, &["l4"]);
+        assert!(!l4.text.contains("Faster, and close") && l4.json["gguf"]["faster"].is_null(), "{}", l4.text);
         let serve = own.json["launch"]["serve"].as_str().unwrap();
         assert!(!serve.contains(":penguin") && serve.contains(" --context "), "{serve}");
         for (level, may) in [(":penguin", true), ("", false)] {

@@ -444,7 +444,7 @@ fn held_of(g: &Gguf, outs: &[Out]) -> HashMap<String, Kept> {
 
 impl Held {
     /// Whether every matrix held is of types that the products of a few rows read.
-    fn few_rows(&self) -> bool {
+    pub(crate) fn few_rows(&self) -> bool {
         let read = |&ty: &u32| kind(ty).is_some_and(|k| FEW_ROWS >> k & 1 != 0);
         !self.tensors.is_empty() && self.tensors.values().all(|k| k.types.iter().all(read))
     }

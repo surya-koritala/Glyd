@@ -3764,7 +3764,8 @@ fn taken(
 fn roomier_than_own(options: &[Candidate], max_ctx: usize, close: &dyn Fn(&str) -> bool) -> Option<Candidate> {
     let least = sizing::REST_CTX.min(max_ctx);
     let own = options.iter().find(|o| o.level == "penguin" && o.placement.is_some())?;
-    let roomy: Vec<Candidate> = options.iter().filter(|o| o.context >= least && close(o.level)).cloned().collect();
+    let whole = |o: &&Candidate| matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_)));
+    let roomy: Vec<Candidate> = options.iter().filter(whole).filter(|o| o.context >= least && close(o.level)).cloned().collect();
     (own.context < least).then(|| choose(&roomy, max_ctx)).flatten()
 }
 
@@ -4732,10 +4733,16 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (a machine or a cluster that is described is planned for as it is said, whatever this computer has)
     let here = a.flag("machine").is_none() && a.flag("cluster").is_none();
     let metal = if here { metal_choice(a, &config, held)? } else { None };
-    let machine = match &metal {
+    let mut machine = match &metal {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
+    // (a GGUF as the file has it whose products of a few rows read it at the pace of the packs, `skinny::gguf_here`: at their share of the memory's rate, not the lossless layout's)
+    if level.is_none() && crate::gguf_held::of(std::path::Path::new(model)).is_some_and(|h| h.few_rows()) {
+        for d in machine.devices.iter_mut().filter(|d| crate::skinny::gguf_here(d.cc, d.sms)) {
+            d.consts.wl = d.consts.w;
+        }
+    }
     let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };
     // (a pass bounded by construction: a model and context whose one-token pass is too long on the Apple GPU is refused, as `run` refuses it)
     if let (Some(_), Some(d)) = (&metal, &described) {
@@ -10407,10 +10414,12 @@ pub mod sizing {
             std::iter::successors(Some(ctx), |&c| (c / 2 >= LOSSY_MIN_CTX).then_some(c / 2)).collect()
         };
         let users = users_asked(a)?;
-        let mut first = None;
+        let (mut first, last) = (None, tries.last().copied().unwrap_or(ctx));
         for ctx in tries {
             let plan = |wider: u64| size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider);
             match plan(0) {
+                // (a context nobody named takes no user's place: the row's own is the last that is tried)
+                Ok(p) if p.users < users && ctx != last => continue,
                 Ok(p) => return Ok(own_head(a, name, dir, c, devs, several_dynamic(a, name, c, devs, p, plan)?)),
                 Err(r) => {
                     first.get_or_insert(r);
@@ -11655,6 +11664,12 @@ mod tests {
         assert_eq!(crate::support::row(Qwen4).default_ctx, Some(8192));
         assert_eq!((of(Qwen4, 8192, true, None), of(Qwen4, 12288, true, None)), (Some(("wren", 20608)), Some(("wren", 20608))));
         assert_eq!((of(Qwen4, 16384, true, None), of(Qwen4, 32768, true, None)), (Some(("penguin", 16384)), Some(("penguin", 32768))));
+        let mut in_ram = opt("wren", gpu(), 32768, 20.0);
+        in_ram.placement = Some(Placement::ExpertsInRam { gpu: 0, cache: 1 << 30, hit: 0.9, disk: 0, copied: true });
+        assert!(
+            roomier_than_own(&[opt("penguin", gpu(), 8192, 20.0), in_ram], 32768, &|_| true).is_none(),
+            "no level that keeps its experts in the computer's memory"
+        );
         assert_eq!(of(Qwen3, 8192, true, None), Some(("penguin", 8192)), "wren is far from a file of the family");
         assert_eq!(
             (of(Qwen4, 8192, false, None), of(Qwen4, 8192, false, Some(8192))),
