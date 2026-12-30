@@ -870,8 +870,8 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     Ok(dir)
 }
 
-/// Removes the folders in `root` that a copy being made was written to (`.tmp-PID-...`) by a run that ended before it was whole: one whose process is gone and that nothing was written to for half a
-/// minute (a process of another container that shares the folder is not seen here, and writes all the time), or, where a process cannot be asked for, for an hour.
+/// Removes the folders in `root` that a copy being made was written to (`.tmp-PID-...`) by a run that ended before it was whole: one whose process is gone and that nothing was written to for ten
+/// minutes (a process of another container that shares the folder is not seen here, and writes all the time), or, where a process cannot be asked for, for an hour.
 pub(crate) fn clear_unfinished(root: &Path) {
     #[cfg(unix)]
     fn gone(pid: i32) -> bool {
@@ -891,7 +891,7 @@ pub(crate) fn clear_unfinished(root: &Path) {
         let files = std::fs::read_dir(e.path()).into_iter().flatten().flatten().filter_map(|f| f.metadata().ok()?.modified().ok());
         let last = files.chain(e.metadata().ok().and_then(|m| m.modified().ok())).max();
         let idle = last.and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs());
-        if idle > if gone(pid) { 30 } else { 3600 } {
+        if idle > if gone(pid) { 600 } else { 3600 } {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
