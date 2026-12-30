@@ -3906,8 +3906,9 @@ mod tests {
     }
 
     /// A Mac's worker (#200): its stage is the Metal backend's, whose boundary is the residual alone, one bf16 tensor [rows, hidden] (every add made), the
-    /// same on every stage; its device is the Apple GPU; it samples on the host, and verify is not offered. A model the Metal backend does not run (Qwen3.5's linear
-    /// attention) does not start, and says so before a weight is read; a pass longer than the Apple GPU's is refused.
+    /// same on every stage; its device is the Apple GPU; it samples on the host, and verify is not offered. A model the Metal backend does not run (Unlimited
+    /// OCR's second release: an indexer by the entmax of its blocks) does not start, and says so before a weight is read; a pass longer than the Apple GPU's is
+    /// refused.
     #[cfg(all(feature = "dev", target_os = "macos"))]
     #[test]
     fn a_macs_worker_describes_one_residual_and_refuses_what_metal_does_not_run() {

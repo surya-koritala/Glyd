@@ -414,9 +414,12 @@ pub struct Held<'a> {
 }
 
 impl Held<'_> {
-    /// The layout of a block's matrices besides its routed experts', which are at `level`, where they are packed here. A saved directory holds each of them as a pack, read in the layout it was
-    /// saved in (`pack_as`), whatever this says.
-    fn dense(&self, level: Layout) -> Layout {
+    /// The layout of a block's matrices besides its routed experts', which are at `level`, where they are packed here: by the table a saved directory says (`Parts::of_save`: at penguin it keeps
+    /// them in bf16), else the family's. A saved directory's pack of one is read in the layout it was saved in (`pack_as`), whatever this says.
+    fn dense(&self, v7: V7, level: Layout) -> Layout {
+        if let Some(said) = v7.and_then(|(l, m)| crate::parts::Parts::of_save(m, *l).ok().flatten()) {
+            return said.at(crate::parts::Part::Shared);
+        }
         self.family.map_or(level, |f| crate::parts::Parts::of(f, true, level).at(crate::parts::Part::Shared))
     }
 }
@@ -1561,7 +1564,7 @@ fn held_of(
     // (averaged with the routed sum: its output times 1/2 as it is added, the routed weights halved by the router's scale: `cfg_shared`)
     let shared_scale = if m.shared_average { 0.5 } else { 1.0 };
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
-    let dense = at.map_or(level, |(_, h)| h.dense(level));
+    let dense = at.map_or(level, |(_, h)| h.dense(v7, level));
     let packed = |members: Vec<String>| -> Result<PackBuf> { kept_as(ck, v7, &members, dense, st) };
     // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; two routers' too, one above the other as they are stored
     // apart or stacked (`MoeLayer::route`); another's is a bf16 product, of a router stored in fp32 too (MiniMax M3's): `router_bf16`)
@@ -1918,7 +1921,7 @@ fn block_of(
     if m.experts_from.is_some() {
         return Ok(Box::new(Reader::load(m, roles, hidden, ck, level, h)?));
     }
-    let dense = h.dense(level);
+    let dense = h.dense(crate::weights::v7_manifest(&ck.dir)?.as_ref(), level);
     if let Some(codes) = h.codes {
         if level != Layout::Hummingbird {
             return err(format!("a codes pack's experts are its hummingbird level's: {} is asked", level.name()));
@@ -2057,7 +2060,7 @@ impl Reader {
             }
             false => None,
         };
-        let dense = h.dense(level);
+        let dense = h.dense(v7, level);
         let packed = |members: Vec<String>| -> Result<PackBuf> { kept_as(ck, v7, &members, dense, st) };
         // (averaged with the routed sum: its output times 1/2, the bank's routed weights halved by its router's scale, as `held` holds the holder's)
         let scale = if m.shared_average { 0.5 } else { 1.0 };
@@ -2602,7 +2605,7 @@ pub(crate) fn latent_resident(
         let (r, c) = (sx.up.pack.rows as usize, sx.up.pack.cols as usize);
         sx.up = PackBuf::shape_only(r, c)?;
     }
-    let dense = at.1.dense(level);
+    let dense = at.1.dense(crate::weights::v7_manifest(&ck.dir)?.as_ref(), level);
     let first: Vec<String> = match m.shared {
         Some(_) => vec![one("latent_down")?, one("shared_gate")?, one("shared_up")?],
         None => vec![one("latent_down")?],

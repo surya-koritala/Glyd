@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 /// Required: in a step of 16 rows or fewer, or of as many rows that decode as the engine says (`Dyn::exact_rows_most`), every logit is the reference's, bit for bit; in steps of 17 rows that decode and more, to as many as the engine says
 /// (`Dyn::same_rows_most`: 64 where its few-row products are measured), every logit is that of the step of 17, bit for bit. Where a row alone has other bits than one beside others (`Dyn::alone_apart`: experts that take one launch from 2 rows on),
 /// the steps of 2 to 16 rows are held to the bit against the step of 2, that one against the row beside another sequence, and a prompt beside a row against that prompt beside another row; the row alone, and the prompt alone, within the bound. With --users 128, where such steps are run in 80, 96, 112 or 128 rows (`Dyn::steps_between`), those of 65 to 128 rows are
-/// every one that of the step of 65, bit for bit (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's, plants a fault that they have to show);
+/// every one that of the step of 65, bit for bit (GLYD_ENGINE_STEP_ROWS=fed-uneven, a development build's, plants a fault that they have to show); with --users 192, where larger ones are run in 144, 160, 176 or 192, those that
+/// are run in one of these have one set of bits, bit for bit, whatever their count, within the bound of the row alone, and how far one size is from the next is counted;
 /// in a larger one every row within the kind's bound (`BESIDE_KL`; --kl in place of its largest KL where one is given), or past it only where a router or an indexer chose otherwise.
 /// Such rows are run again with their choices kept, and the first choice made apart is printed. On a random model at a level that loses no bit each of the two runs, and the case's rows together, are then held to the CPU's f32 reference on that run's own choices (`by_reference`); a real
 /// model, or a level whose values the reference does not read, has none to run, and its first choice apart has to be a near tie (`Judge`). The other sequence's content changes nothing where a step's rows are held to the bit. An engine that simulates its release's quantizations
@@ -91,7 +92,11 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
     let bound: Option<f64> = a.flag("kl").map(|b| b.parse().map_err(|_| Error(format!("--kl {b}: a number")))).transpose()?;
     let random = a.flag("dir").is_none();
     let o = match random {
-        true => DynOpts { ctx: a.num("ctx", 1024usize)?, chunk: a.num("chunk", 64usize)?, ..dyn_opts(level_layout(level)?) },
+        true => DynOpts {
+            ctx: a.num("ctx", 1024usize)?,
+            chunk: a.num("chunk", a.num("users", 64usize)?.clamp(64, crate::sched::MAX_USERS))?,
+            ..dyn_opts(level_layout(level)?)
+        },
         false => DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, part: 0, graph: true, device: 0, layout: level_layout(level)? },
     };
     let mut e = match sim {
@@ -128,19 +133,16 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
         }
         None => None,
     };
-    // (more sequences than a server holds, a row each: its own steps are of more than 64 rows only by the guesses beside them. Asked for, and not come to, is said, for a check that leaves such rows out says nothing of them)
+    // (steps of more than 64 rows asked for, and not come to, are said: a check that leaves such rows out says nothing of them)
     let users: usize = a.num("users", 64usize)?;
-    if users > 64 && between {
-        e.seqs_to(users);
-    }
     let Some((k, s)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < 2 {
         return err(format!("{case}: {k} sequences"));
     }
-    if users > 64 && (!between || k <= 64) {
+    if users > 64 && k <= 64 {
         return err(format!(
             "{case}: steps of more than 64 rows are not compared here: {k} sequences for {users}, and steps of 80, 96 and 112 rows are {} on this GPU and pack",
-            if between { "on" } else { "off" }
+            if between > 0 { "on" } else { "off" }
         ));
     }
     // (GLYD_ENGINE_BATCH_PREFILL=0: the round is two passes and every reply is to be the reply alone, so only the steps of rows that decode are run, and at every size not a bit may differ)
@@ -322,8 +324,8 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
             }
         }
     }
-    // (past 64 rows, where a step is run in 80, 96, 112 or 128 of them: one set of bits again, whichever of the graphs runs it)
-    if between && k > 64 {
+    // (past 64 rows, where a step is run in 128 of them, or in 80, 96 or 112: one set of bits again, whichever of the graphs runs it)
+    if k > 64 {
         let (first, first_ch) = among(s, 65, 0)?;
         let pairs: Vec<(&[f32], &[f32])> = reference.iter().zip(&first).map(|(w, g)| (&w[..], &g[..])).collect();
         report(s, "65 rows a step, the row with 64 other sequences' rows, against alone", held(65), &pairs, &paired(&ref_ch, &first_ch), &|s| {
@@ -334,6 +336,32 @@ fn sizes(a: &crate::args::Args, case: &str, dir: &Path, read: &Path, sim: Simula
             let pairs: Vec<(&[f32], &[f32])> = first.iter().zip(&got).map(|(w, g)| (&w[..], &g[..])).collect();
             report(s, &format!("{n} rows a step, the row with {} other sequences' rows, against the step of 65", n - 1), Hold::Bits, &pairs, &[], &never)?;
         }
+    }
+    // (past 128 rows each size has a tile of its own, and a row the bits of the size its step is run in: held to the bit against another count of rows run in the same one, within the bound against the row alone, and counted from one size to the next)
+    let mut before: Option<(usize, Rows)> = None;
+    for (few, full) in [(129usize, 144usize), (145, 160), (161, 176), (177, 192)].into_iter().filter(|&(_, n)| between > 128 && n <= k) {
+        let (first, first_ch) = among(s, few, 0)?;
+        let of = |a: &[Vec<f32>], b: &[Vec<f32>]| a.iter().cloned().zip(b.iter().cloned()).collect::<Vec<_>>();
+        let sides = of(&reference, &first);
+        let pairs: Vec<(&[f32], &[f32])> = sides.iter().map(|(w, g)| (&w[..], &g[..])).collect();
+        let what = format!("{few} rows a step, the row with {} other sequences' rows, against alone", few - 1);
+        report(s, &what, Hold::Bound, &pairs, &paired(&ref_ch, &first_ch), &|s| Ok(traced(alone(s)?, among(s, few, 0)?)))?;
+        let sides = of(&first, &among(s, full, 0)?.0);
+        let pairs: Vec<(&[f32], &[f32])> = sides.iter().map(|(w, g)| (&w[..], &g[..])).collect();
+        report(s, &format!("{full} rows a step, the row with {} other sequences' rows, against the step of {few}", full - 1), Hold::Bits, &pairs, &[], &never)?;
+        if let Some((n, rows)) = &before {
+            let sides = of(&rows.0, &first);
+            let pairs: Vec<(&[f32], &[f32])> = sides.iter().map(|(w, g)| (&w[..], &g[..])).collect();
+            report(
+                s,
+                &format!("{few} rows a step, the row with {} other sequences' rows, against the step of {n}", few - 1),
+                Hold::Counted,
+                &pairs,
+                &[],
+                &never,
+            )?;
+        }
+        before = Some((few, (first, first_ch)));
     }
     if strict {
         s.trace_choices(false);

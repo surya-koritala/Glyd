@@ -229,7 +229,7 @@ pub fn load_stage_with(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching
 }
 
 /// The whole model of `dir` on one GPU with its draft head (its DSpark drafter: `lower::draft_head` of the compressed attention's lowering, src/dynamic/head.rs)
-/// drafting `k` tokens a round (at most `VERIFY_ROWS` - 1 and the head's block), every expert on the GPU; the model taps its target layers' inputs for it
+/// drafting `k` tokens a round (at most `VERIFY_ROWS` - 1 and the head's block), every expert on the GPU; the model taps its target layers for it
 /// (`Op::Tap`). `sim`: the release's simulated quantizations on or off (the load's own where None, GLYD_V4_SIM).
 pub fn load_drafting(dir: &Path, o: &Opts, k: usize, sim: Option<bool>) -> Result<Dyn> {
     let vo = V4Opts::of(o.layout.unwrap_or(Layout::Tiered), o.ctx);

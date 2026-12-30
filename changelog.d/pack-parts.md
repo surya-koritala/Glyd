@@ -1,0 +1,1 @@
+- `glyd pack MODEL OUT --level wren --parts mlp=wren,rest=kestrel` packs each kind of part of a model at a level of its own, with or without `--calibrate`; `glyd run` and `glyd serve` take the pack as any other.

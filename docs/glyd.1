@@ -1416,6 +1416,8 @@ Flags:
 .br
 \-\-level LEVEL: the level of the save: kestrel (six bits a weight), linnet (five) or wren (four)
 .br
+\-\-parts TABLE: the level of each kind of part, KIND=LEVEL by commas: mlp=wren,rest=kestrel (the kinds: shared, mlp, attention, recurrent, embedding, head and rest, which is needed; the routed experts are at \-\-level)
+.br
 \-\-texts FILE: the texts of \-\-calibrate: a JSON list of lists of the model's token ids, in place of the ones glyd has
 .br
 \-\-threads N: the processor's threads that pack (16)

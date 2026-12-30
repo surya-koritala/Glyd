@@ -11,8 +11,9 @@ use crate::ffi::{Result, Stream};
 use check::Event;
 use std::cell::Cell;
 
-/// The most rows of a pass whose launches go beside others: past them each fills the GPU by itself.
+/// The most rows of a pass whose launches go beside others as the engine comes, and the most that a development build's GLYD_ENGINE_ASIDE_ROWS may ask for.
 pub(crate) const ROWS: usize = 64;
+pub(crate) const MOST: usize = 128;
 
 /// The workspace and the counts that the library's products take.
 pub type Room<'a> = (&'a Buf, &'a Buf);
@@ -45,6 +46,11 @@ fn few(switch: Option<&str>) -> bool {
     matches!(switch, Some("shared" | "1"))
 }
 
+/// The most rows of a pass that has launches there, by what a development build asks for.
+pub(crate) fn rows(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.parse().ok()).map_or(ROWS, |n: usize| n.min(MOST))
+}
+
 /// The second stream, its events and its room.
 pub struct Aside {
     side: Side,
@@ -53,6 +59,8 @@ pub struct Aside {
     ws: Buf,
     done: Buf,
     places: [bool; 2],
+    /// The most rows of a pass that has it (`ROWS`).
+    rows: usize,
     few: Cell<bool>,
     #[cfg(feature = "dev")]
     check: check::Check,
@@ -68,6 +76,7 @@ impl Aside {
             ws: Buf::zeroed(ws.max(16))?,
             done: Buf::zeroed(4 << 18)?,
             places,
+            rows: rows(crate::tune!("GLYD_ENGINE_ASIDE_ROWS").as_deref()),
             few: Cell::new(few(crate::tune!("GLYD_ENGINE_ASIDE").as_deref())),
             #[cfg(feature = "dev")]
             check: Default::default(),
@@ -80,6 +89,11 @@ impl Aside {
             return false;
         }
         self.places[place as usize]
+    }
+
+    /// Whether a pass of `n` rows may have launches there. Which of its products may, their kernels say (src/dynamic/aside.rs `stands_aside`).
+    pub(crate) fn takes(&self, n: usize) -> bool {
+        (1..=self.rows).contains(&n)
     }
 
     /// Whether the engine was made with `place`, whether or not a check has its launches on the engine's own stream for now.
@@ -324,5 +338,6 @@ mod tests {
         assert_eq!(asked(Some("1"), false), [true, true]);
         assert_eq!([None, Some("0"), Some("products"), Some("shared"), Some("1")].map(few), [false, false, false, true, true]);
         assert_eq!((Place::SharedExpert as usize, Place::Product as usize), (0, 1), "`asked` names them in this order");
+        assert_eq!([None, Some("96"), Some("128"), Some("176"), Some("0"), Some("many")].map(rows), [64, 96, 128, 128, 0, 64]);
     }
 }
