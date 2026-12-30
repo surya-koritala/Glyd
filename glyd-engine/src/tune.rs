@@ -48,6 +48,7 @@ pub struct Held {
     pub form: Option<String>,
     pub context: usize,
     pub users: usize,
+    /// Its replies are guessed ahead, where the model has something to guess by (which its server says, `Bench::drafts`).
     pub drafts: bool,
     /// Every weight is on the graphics card.
     pub whole: bool,
@@ -91,7 +92,6 @@ pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String
     let mut out = vec![Candidate { setup: now.clone(), held }];
     for setup in asked {
         let Ok(held) = plan(&setup) else { continue };
-        // (a model with nothing to draft by holds the same either way: the same server twice)
         let known = |c: &Candidate| {
             let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.drafts, h.whole);
             key(&c.held) == key(&held)
@@ -100,20 +100,18 @@ pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String
             out.push(Candidate { setup, held });
         }
     }
-    Ok(out)
+    Ok(side_by_side(out))
 }
 
 impl Held {
     /// What the loader's plan `lp` holds, for a server started with `no_draft` or without it.
     fn of(lp: &crate::plan::LoadPlan, no_draft: bool) -> Held {
-        let head = lp.head.held().is_some();
         Held {
             level: lp.level.to_string(),
             form: lp.rest.as_ref().map(|t| t.words(true).unwrap_or_else(|| t.to_string())),
             context: lp.context,
             users: lp.users,
-            // (a draft head or model, or the lookup in the prompt that the plan keeps room for)
-            drafts: !no_draft && (head || lp.draft > 0 || lp.guesses > 0),
+            drafts: !no_draft,
             whole: lp.experts.is_none() && lp.spread.as_ref().is_none_or(|s| s.host_bytes == 0 && s.dense == 0),
             whole_at: lp.whole_at,
             other_forms: lp.rest_else.iter().map(|(_, context)| *context).collect(),
@@ -138,15 +136,36 @@ pub fn planned(model: &str, base: &crate::args::Args, s: &Setup) -> Result<Held,
     }
 }
 
-/// The order in which `n` setups are served: each once, then each once more the other way round (A B C, C B A), so that a card that grows warm and a program that comes and goes
+/// Whether `b` can be timed on the server of `a`: it holds the same, and `a`'s guesses ahead or as `b` does. A request can say that its reply is not guessed.
+fn serves(a: &Candidate, b: &Candidate) -> bool {
+    let key = |h: &Held| (h.level.clone(), h.form.clone(), h.context, h.users, h.whole);
+    key(&a.held) == key(&b.held) && (a.held.drafts || !b.held.drafts)
+}
+
+/// The setups with those that one server serves side by side, each at its first one's place: the one in use stays first.
+fn side_by_side(all: Vec<Candidate>) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    for c in all {
+        let at = out.iter().rposition(|o| serves(o, &c) || serves(&c, o)).map_or(out.len(), |i| i + 1);
+        out.insert(at, c);
+    }
+    out
+}
+
+/// How many servers the setups of `all` take, one after another: those side by side that one serves have one.
+fn servers(all: &[Candidate]) -> usize {
+    (0..all.len()).filter(|&i| i == 0 || !(serves(&all[i - 1], &all[i]) || serves(&all[i], &all[i - 1]))).count()
+}
+
+/// The order in which `n` setups are timed: each once, then each once more the other way round (A B C, C B A), so that a card that grows warm and a program that comes and goes
 /// meet them all alike. The one that ends the first half begins the second, on the server that is up.
 pub fn turns(n: usize) -> Vec<usize> {
     (0..n).chain((0..n).rev()).collect()
 }
 
-/// The servers those turns start.
-pub fn starts(n: usize) -> usize {
-    (2 * n).saturating_sub(1)
+/// The starts that those turns take, of setups that take `servers` one after another.
+pub fn starts(servers: usize) -> usize {
+    (2 * servers).saturating_sub(1)
 }
 
 /// What serves the setups and times them: the bench's server and loads (`Servers`), or a test's.
@@ -155,16 +174,18 @@ trait Bench {
     fn busy(&mut self) -> bool;
     /// Ends the server that is up, and serves this setup.
     fn serve(&mut self, c: &Candidate) -> Result<(), String>;
-    /// One visit's speed, on the server that is up: every setup's first visit is asked the same, and every second one.
-    fn visit(&mut self, second: bool) -> Result<f64, String>;
+    /// Whether the server that is up guesses ahead at all.
+    fn drafts(&self) -> bool;
+    /// The speed of the setup `c` on the server that is up: every setup's first visit is asked the same, and every second one.
+    fn visit(&mut self, c: &Candidate, second: bool) -> Result<f64, String>;
     /// The seconds since the start.
     fn clock(&self) -> f64;
 }
 
-/// How many of `n` setups there is time for in `seconds`, where a start takes `start` and a visit `visit`: two at the least, else there is nothing to compare.
-fn in_time(n: usize, seconds: f64, start: f64, visit: f64) -> usize {
-    let takes = |n: usize| starts(n) as f64 * start + 2.0 * n as f64 * visit;
-    (2..=n).rev().find(|&k| takes(k) <= seconds).unwrap_or(2).min(n)
+/// How many of the setups `all` there is time for in `seconds`, where a start takes `start` and a visit `visit`: two at the least, else there is nothing to compare.
+fn in_time(all: &[Candidate], seconds: f64, start: f64, visit: f64) -> usize {
+    let takes = |n: usize| starts(servers(&all[..n])) as f64 * start + 2.0 * n as f64 * visit;
+    (2..=all.len()).rev().find(|&k| takes(k) <= seconds).unwrap_or(2).min(all.len())
 }
 
 /// Whether setup `i` is so far behind one that gives up nothing more than it does that a second round would change nothing: its best round under the other's worst by more than `BEHIND`.
@@ -185,7 +206,7 @@ fn behind(i: usize, all: &[Candidate], came: &[Came]) -> bool {
 /// known once the first is done, and the last setups are left out where it is short. `say`: a line as each is done.
 fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnMut(String)) -> (Vec<Came>, bool) {
     let mut came: Vec<Came> = vec![Came::Speeds(Vec::new()); all.len()];
-    let (mut n, mut busy, mut up) = (all.len(), false, None);
+    let (mut n, mut busy, mut up, mut plain_only) = (all.len(), false, None, false);
     let first = bench.clock();
     let mut order: std::collections::VecDeque<(usize, bool)> = std::collections::VecDeque::from([(0, false)]);
     let mut done = 0;
@@ -194,22 +215,30 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
         if matches!(came[i], Came::Failed(_)) || second && behind(i, &all[..n], &came[..n]) {
             continue;
         }
+        // (the one without guesses that has a twin with them: not timed where the model turns out to have nothing to guess by, as the two are then one)
+        let twin = |j: usize| j != i && serves(&all[j], &all[i]);
+        if plain_only && !all[i].held.drafts && (0..n).any(twin) {
+            continue;
+        }
         let (mut started, mut went) = (bench.clock(), Ok(()));
-        if up != Some(i) {
+        if !up.is_some_and(|u: usize| serves(&all[u], &all[i])) {
             busy |= bench.busy();
             started = bench.clock();
             up = None;
-            went = bench.serve(&all[i]);
+            // (the server of its twin with guesses serves both)
+            let of = (0..n).find(|&j| twin(j)).unwrap_or(i);
+            went = bench.serve(&all[of]);
+            if went.is_ok() {
+                up = Some(of);
+                plain_only |= all[of].held.drafts && !bench.drafts();
+            }
         }
         let ready = bench.clock();
-        let speed = went.and_then(|()| {
-            up = Some(i);
-            bench.visit(second)
-        });
+        let speed = went.and_then(|()| bench.visit(&all[i], second));
         if done == 1 {
             // (the rest of the turns, of as many setups as there is time for)
             let visit = bench.clock() - ready;
-            n = in_time(all.len(), seconds - (started - first), ready - started, visit);
+            n = in_time(all, seconds - (started - first), ready - started, visit);
             order.extend(turns(n).into_iter().enumerate().skip(1).map(|(k, i)| (i, k >= n)));
             if n < all.len() {
                 say(format!("There is time for {n} of the {} setups: --minutes N gives it more.", all.len()));
@@ -413,8 +442,10 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
         s += "None of the setups ran.\n";
     } else if choice.busy {
         s += "Something else used the graphics card meanwhile, so these figures are not a fair answer and nothing is offered. Close it and try again.\n";
+    } else if ran.len() == 1 && ran[0].at == 0 && !came.iter().any(|c| matches!(c, Came::Failed(_))) {
+        s += "There is nothing to try against what you have now: this model has nothing to guess ahead by.\n";
     } else if choice.best == Some(0) {
-        s += &format!("What you have now is already the best of the {} tried.\n", came.len());
+        s += &format!("What you have now is already the best of the {} tried.\n", ran.len());
     }
     let ran_at = |i: usize| ran.iter().any(|r| r.at == i);
     for i in choice.best.into_iter().chain(choice.longer).filter(|i| *i != 0) {
@@ -632,14 +663,21 @@ impl Bench for Servers {
         Ok(())
     }
 
-    fn visit(&mut self, second: bool) -> Result<f64, String> {
+    fn drafts(&self) -> bool {
+        self.up.as_ref().is_some_and(|t| t.drafts())
+    }
+
+    fn visit(&mut self, c: &Candidate, second: bool) -> Result<f64, String> {
+        let plain = !c.held.drafts;
         let t = self.up.as_mut().ok_or("no server is up")?;
-        t.again(if second { 5_000 } else { 2_000 });
+        // (its twin on the same server is asked other texts where the time to read them counts, as the server keeps what it has read)
+        let other = if plain && self.to != For::Chat { 500 } else { 0 };
+        t.again(if second { 5_000 } else { 2_000 } + other);
         // (a reply alone; an agent's turns with their long start, and a text written again with a change, each with the time its prompt takes; people at once, all their tokens)
         let of: Vec<Option<f64>> = match self.to {
-            For::Chat => (0..3).map(|_| t.speed("short", 1, 256, false)).collect(),
-            For::Code => vec![t.speed("agent*3", 1, 192, true), t.speed("edit", 1, 256, true)],
-            For::Many(n) => vec![t.speed("short", n, 128, true), t.speed("1k", n, 128, true)],
+            For::Chat => (0..3).map(|_| t.speed("short", 1, 256, false, plain)).collect(),
+            For::Code => vec![t.speed("agent*3", 1, 192, true, plain), t.speed("edit", 1, 256, true, plain)],
+            For::Many(n) => vec![t.speed("short", n, 128, true, plain), t.speed("1k", n, 128, true, plain)],
         };
         let of: Vec<f64> = of.into_iter().collect::<Option<_>>().ok_or("a request to it failed")?;
         // (as many tokens at each speed: the time of all of them)
@@ -744,7 +782,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let card = crate::dev::Dev::probe(0).map_or("this computer".to_string(), |g| g.name);
     // (by what the model's last start here took; a visit is about ten seconds. Where it never started here, what it may take)
     let start = crate::plan::last_start(&fit.pos[1], &first.level, &card);
-    let reckoned = start.map_or(minutes, |s| ((starts(all.len()) as f64 * (s + 2.0) + all.len() as f64 * 20.0) / 60.0).min(minutes));
+    let reckoned = start.map_or(minutes, |s| ((starts(servers(&all)) as f64 * (s + 2.0) + all.len() as f64 * 20.0) / 60.0).min(minutes));
     eprintln!("{}", before(all.len(), &short_card(&card), reckoned));
     let mut servers = Servers { model, base: base.flags.clone(), to, up: None, began: std::time::Instant::now() };
     let (came, busy) = run(&all, minutes * 60.0, &mut servers, &mut |l| eprintln!("  {l}"));
@@ -849,10 +887,11 @@ mod tests {
         let all = setups(&Setup::default(), For::Chat, &plan).unwrap();
         let of: Vec<(usize, bool)> = all.iter().map(|c| (c.held.context, c.held.drafts)).collect();
         assert_eq!(of, [(17_280, true), (17_280, false), (31_040, false), (12_288, true), (12_288, false), (9_216, true), (9_216, false)]);
+        assert_eq!((servers(&all), starts(servers(&all))), (4, 7));
         assert_eq!(all[0].setup, Setup::default());
         // (drafting off in use: drafting on is what is tried against it)
         let off = setups(&Setup { no_draft: true, ..Setup::default() }, For::Chat, &plan).unwrap();
-        assert!(!off[0].held.drafts && off[1].held.drafts && off[1].held.context == 31_040);
+        assert!(!off[0].held.drafts && off[0].held.context == 31_040 && off[1].held.drafts && off[1].held.context == 31_040, "{off:?}");
         // (a model with nothing to draft by, at one length: one setup, and nothing to try)
         let plain = |s: &Setup| Ok(held(s.context.unwrap_or(8192), false));
         assert_eq!(setups(&Setup::default(), For::Chat, &plain).unwrap().len(), 1);
@@ -960,6 +999,7 @@ mod tests {
         log: Vec<String>,
         busy_at: Option<usize>,
         fails: Option<usize>,
+        guesses: bool,
     }
 
     impl Bench for Fake {
@@ -976,9 +1016,13 @@ mod tests {
             }
             Ok(())
         }
-        fn visit(&mut self, second: bool) -> Result<f64, String> {
+        fn drafts(&self) -> bool {
+            self.guesses
+        }
+        fn visit(&mut self, c: &Candidate, second: bool) -> Result<f64, String> {
             self.at += 5.0;
-            self.log.push(format!("visit {}{}", self.up.unwrap(), if second { " again" } else { "" }));
+            let plain = if c.held.drafts || !self.guesses { "" } else { " plain" };
+            self.log.push(format!("visit {}{plain}{}", self.up.unwrap(), if second { " again" } else { "" }));
             Ok(100.0 + self.up.unwrap() as f64)
         }
         fn clock(&self) -> f64 {
@@ -987,7 +1031,7 @@ mod tests {
     }
 
     fn fake() -> Fake {
-        Fake { at: 0.0, up: None, log: vec![], busy_at: None, fails: None }
+        Fake { at: 0.0, up: None, log: vec![], busy_at: None, fails: None, guesses: false }
     }
 
     #[test]
@@ -998,6 +1042,20 @@ mod tests {
         assert_eq!(b.log.join(", "), "serve 0, visit 0, serve 1, visit 1, serve 2, visit 2, visit 2 again, serve 1, visit 1 again, serve 0, visit 0 again");
         assert_eq!((came, busy), (vec![Came::Speeds(vec![100.0; 2]), Came::Speeds(vec![101.0; 2]), Came::Speeds(vec![102.0; 2])], false));
         assert!(said.len() == 6 && said[5].starts_with("6 of 6: chat length 0: 100 tokens"), "{said:?}");
+        // (with guesses and without: one server for the two)
+        let both: Vec<Candidate> = [1000, 1000, 2000, 2000].iter().zip([false, true, true, false]).map(|(c, d)| cand(held(*c, d))).collect();
+        let mut b = Fake { guesses: true, ..fake() };
+        run(&both, 600.0, &mut b, &mut |_| {});
+        assert_eq!(
+            b.log.join(", "),
+            "serve 1, visit 1 plain, visit 1, serve 2, visit 2, visit 2 plain, visit 2 plain again, visit 2 again, serve 1, visit 1 again, visit 1 plain again"
+        );
+        // (a model that has nothing to guess by: the setups without guesses are the ones with them, and are left out)
+        let mut b = fake();
+        let (came, _) = run(&both[2..], 600.0, &mut b, &mut |_| {});
+        assert_eq!((b.log.join(", ").as_str(), &came[1]), ("serve 2, visit 2, visit 2 again", &Came::Speeds(vec![])));
+        let c = choose(&both[2..], &came, None, false);
+        assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There is nothing to try against what you have now"));
         // (one that fails is not started again, and does not end the rest; the one after it starts its own server)
         let mut b = Fake { fails: Some(1), ..fake() };
         let (came, _) = run(&all, 600.0, &mut b, &mut |_| {});
@@ -1025,8 +1083,11 @@ mod tests {
                 self.0.push(if c.held.drafts { 200 } else { 96 });
                 Ok(())
             }
-            fn visit(&mut self, _: bool) -> Result<f64, String> {
-                Ok(self.0[self.0.len() - 1] as f64)
+            fn drafts(&self) -> bool {
+                true
+            }
+            fn visit(&mut self, c: &Candidate, _: bool) -> Result<f64, String> {
+                Ok(if c.held.drafts { 200.0 } else { 96.0 })
             }
             fn clock(&self) -> f64 {
                 0.0
@@ -1034,7 +1095,7 @@ mod tests {
         }
         let mut b = Two(vec![]);
         let (came, _) = run(&all[..2], 600.0, &mut b, &mut |_| {});
-        assert_eq!((b.0, came), (vec![96, 200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]));
+        assert_eq!((b.0, came), (vec![200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]), "one server for the two");
     }
 
     /// In a coding agent's shell nothing is tried, written or taken back, whatever is asked: the reason comes before the model is looked for (there is none of this name).
@@ -1098,8 +1159,8 @@ mod tests {
     #[test]
     fn what_there_is_no_time_for_is_left_out_and_said() {
         // (three setups take 5 starts and 6 visits, 80 s; two take 3 and 4, 50 s)
-        assert_eq!([in_time(3, 80.0, 10.0, 5.0), in_time(3, 79.0, 10.0, 5.0), in_time(3, 1.0, 10.0, 5.0), in_time(1, 9e9, 1.0, 1.0)], [3, 2, 2, 1]);
         let all: Vec<Candidate> = (0..4).map(|i| cand(held(i * 1000, false))).collect();
+        assert_eq!([(3, 80.0), (3, 79.0), (3, 1.0), (1, 9e9)].map(|(n, s)| in_time(&all[..n], s, 10.0, 5.0)), [3, 2, 2, 1]);
         let mut said = vec![];
         let (came, _) = run(&all, 60.0, &mut fake(), &mut |l| said.push(l));
         assert_eq!(came.len(), 2);

@@ -88,15 +88,21 @@ pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Kind<'a> {
     prompt: &'a str,
+    /// Each request says that its reply is not guessed ahead (`plain/short`: `glyd tune`'s, which times a server both ways).
+    plain: bool,
     gap: Duration,
     turns: usize,
     arrivals: Option<Arrivals>,
 }
 
+/// What stands before a kind whose requests are not to be guessed ahead (`Kind::plain`).
+const PLAIN: &str = "plain/";
+
 fn kind_parts(kind: &str) -> Result<Kind<'_>> {
     let bad = || {
         Error(format!("prompt {kind}: KIND, KIND+GAPms (as 4k+250ms), KIND+RATErps (as 4k+2rps, or 4k+2rps~0.5 for bursts), KIND*TURNS (as 1k*4), or KIND*TURNS with either"))
     };
+    let (plain, kind) = kind.strip_prefix(PLAIN).map_or((false, kind), |k| (true, k));
     let (rest, gap, arrivals) = match kind.split_once('+') {
         None => (kind, Duration::ZERO, None),
         Some((k, at)) => match at.strip_suffix("ms") {
@@ -108,7 +114,7 @@ fn kind_parts(kind: &str) -> Result<Kind<'_>> {
         None => (rest, 1),
         Some((k, t)) => (k, t.parse::<usize>().ok().filter(|&t| (2..=64).contains(&t)).ok_or_else(bad)?),
     };
-    Ok(Kind { prompt, gap, turns, arrivals })
+    Ok(Kind { prompt, plain, gap, turns, arrivals })
 }
 
 /// A prompt of the kind, different from every other seed's from the first token on. The long ones are random words (about 1.09 tokens a word) and a question that ignores them.
@@ -243,7 +249,7 @@ pub(crate) fn agent() -> crate::net::Client {
 /// One streamed chat completion of a prompt of the kind (`send`).
 fn one(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, max_tokens: usize) -> Req {
     match prompt(kind, seed) {
-        Ok(content) => converse(agent, url, model, &Talk { kind, seed, turns: 1, max_tokens, content, from: None }).pop().unwrap_or_default(),
+        Ok(content) => converse(agent, url, model, &Talk { kind, seed, turns: 1, max_tokens, content, from: None, plain: false }).pop().unwrap_or_default(),
         Err(e) => Req { error: Some(e.msg), ..Req::default() },
     }
 }
@@ -259,6 +265,8 @@ struct Talk<'a> {
     content: String,
     /// The first turn's moment in the schedule, which its times are taken from (None: from when it is sent).
     from: Option<Instant>,
+    /// `Kind::plain`.
+    plain: bool,
 }
 
 /// A conversation of `turns` turns that begins with a prompt of the kind: each turn sends the messages so far and gets a reply, and the next adds that reply and a text of its
@@ -273,6 +281,9 @@ fn converse(agent: &crate::net::Client, url: &str, model: &str, talk: &Talk) -> 
             // (the reply is as long as was drawn, where the server knows the field, as this one, vLLM and SGLang do)
             body["max_tokens"] = json!(n.min(talk.max_tokens));
             body["ignore_eos"] = json!(true);
+        }
+        if talk.plain {
+            body["draft"] = json!(false);
         }
         let (mut r, reply) = send(agent, url, &body, talk.from.filter(|_| turn == 0));
         r.turn = turn;
@@ -404,7 +415,7 @@ struct Round {
 /// is begun at its moment whatever the ones before it wait for. One of a schedule is timed from that moment, not from when this program got to send it; the others from when they are sent.
 fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> (Vec<Req>, Instant) {
     let failed = |e: String| vec![Req { error: Some(e), ..Req::default() }];
-    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, gap: Duration::ZERO, turns: 1, arrivals: None });
+    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, plain: false, gap: Duration::ZERO, turns: 1, arrivals: None });
     // (the texts are made before the clock starts: a long one takes longer to make than a short gap)
     let texts: Vec<(u64, Result<String>)> = (0..n)
         .map(|_| {
@@ -426,7 +437,7 @@ fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: u
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 let from = k.arrivals.map(|_| at);
                 std::thread::Builder::new().spawn_scoped(s, move || match text {
-                    Ok(content) => converse(agent, url, model, &Talk { kind: k.prompt, seed, turns: k.turns, max_tokens, content, from }),
+                    Ok(content) => converse(agent, url, model, &Talk { kind: k.prompt, seed, turns: k.turns, max_tokens, content, from, plain: k.plain }),
                     Err(e) => failed(e.msg),
                 })
             })
@@ -861,18 +872,26 @@ impl Tried {
         let model = named.ok_or_else(|| Error("the server lists no model".into()))?;
         let mut t = Tried { server, agent, model, seed: 1000 };
         // (kernels, graphs and the server's own caches, before anything is timed)
-        t.speed("short", 1, 32, false);
+        t.speed("short", 1, 32, false, false);
         Ok(t)
     }
 
     /// What a round of `n` requests of the kind `kind` came to in tokens a second: of one reply from its first token on, or, `whole`, all the tokens over all the time, the prompts'
     /// reading in it. None: a request failed, or wrote too little to say.
-    pub(crate) fn speed(&mut self, kind: &str, n: usize, max_tokens: usize, whole: bool) -> Option<f64> {
-        let r = round(&self.agent, &self.server.url, &self.model, kind, n, &mut self.seed, max_tokens);
+    /// `plain`: the replies are not guessed ahead, whatever the server does by itself.
+    pub(crate) fn speed(&mut self, kind: &str, n: usize, max_tokens: usize, whole: bool, plain: bool) -> Option<f64> {
+        let kind = if plain { format!("{PLAIN}{kind}") } else { kind.to_string() };
+        let r = round(&self.agent, &self.server.url, &self.model, &kind, n, &mut self.seed, max_tokens);
         if r.errors > 0 {
             return None;
         }
         if whole { Some(r.tokens as f64 / r.tally.seconds) } else { r.decode }.filter(|x| x.is_finite() && *x > 0.0)
+    }
+
+    /// Whether its replies are guessed ahead at all, by what it said as it loaded: a model may have nothing to guess by.
+    pub(crate) fn drafts(&self) -> bool {
+        let said = std::fs::read_to_string(self.server.dir.join("server.log")).unwrap_or_default();
+        !said.lines().any(|l| l.starts_with("Not drafted:"))
     }
 
     /// The prompts of the round after this one are those of the first round again, so that every setup is asked the same.
@@ -2285,7 +2304,7 @@ mod tests {
         let stats = || {
             get_json_by(&agent(), &format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap()
         };
-        let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None };
+        let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None, plain: false };
         let turns = converse(&agent(), &url, "fake", &talk);
         let errors = || turns.iter().map(|r| r.error.clone()).collect::<Vec<_>>();
         assert_eq!(turns.iter().map(|r| r.turn).collect::<Vec<_>>(), vec![0, 1, 2], "{:?}", errors());
@@ -2403,11 +2422,12 @@ mod tests {
         assert!(parse_loads("short").is_err() && parse_loads("short:0").is_err());
         // requests one after another: the kind carries the time between them, and is the load's name in the result
         assert_eq!(parse_loads("4k+250ms:8").unwrap(), vec![("4k+250ms".to_string(), 8)]);
-        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", gap: Duration::from_millis(250), turns: 1, arrivals: None });
-        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", gap: Duration::ZERO, turns: 1, arrivals: None });
+        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", plain: false, gap: Duration::from_millis(250), turns: 1, arrivals: None });
+        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", plain: false, gap: Duration::ZERO, turns: 1, arrivals: None });
         // a conversation: the turns, with or without a time between the conversations' starts
-        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", gap: Duration::ZERO, turns: 4, arrivals: None });
-        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", gap: Duration::from_millis(250), turns: 4, arrivals: None });
+        assert!(kind_parts("plain/1k*4").is_ok_and(|k| k.plain && k.prompt == "1k" && k.turns == 4));
+        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", plain: false, gap: Duration::ZERO, turns: 4, arrivals: None });
+        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", plain: false, gap: Duration::from_millis(250), turns: 4, arrivals: None });
         assert_eq!(parse_loads("1k*4:8").unwrap(), vec![("1k*4".to_string(), 8)]);
         assert!(parse_loads("1k*1:8").is_err() && parse_loads("1k*x:8").is_err() && parse_loads("5k*4:8").is_err());
         assert!(suite("chat").unwrap().iter().all(|(k, _)| k == "talk" || kind_parts(k).unwrap().turns == 4));
