@@ -1058,8 +1058,12 @@ fn a_lossless_servers_plan_on_hopper_has_room_for_several_prompts_in_a_pass() {
         let words = [&["serve", &m, "--machine", machine, "--users", users, "--context", "8192"], flags].concat();
         planned(&args(&words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
     };
-    let (p, exact) = (served("h100", "16", &[]), served("h100", "16", &["--exact-replies"]));
+    let (p, exact) = (served("h100", "16", &["--no-draft"]), served("h100", "16", &["--exact-replies"]));
     assert_eq!((p.kind, p.pass, p.chunk), (Kind::Dynamic, PASS_ROWS, sizing::DYN_CHUNK), "{p:?}");
+    // (with the model's draft head beside it, whose passes are as long)
+    let headed = served("h100", "16", &[]);
+    assert_eq!((headed.pass, headed.users, headed.context, headed.weights), (p.pass, p.users, p.context, p.weights));
+    assert!(headed.head.held().is_some() && headed.gpu_total() <= headed.free && headed.work > p.work && headed.kv > p.kv, "{headed:?} against {p:?}");
     assert!(p.gpu_total() <= p.free && p.work > exact.work, "{p:?} against {exact:?}");
     assert_eq!((p.users, p.context, p.weights), (exact.users, exact.context, exact.weights));
     assert!(exact.kv - p.kv <= exact.kv / crate::dynamic::GUESS_SHARE as u64, "{} and {} bytes for the conversations", p.kv, exact.kv);

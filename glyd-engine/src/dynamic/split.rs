@@ -872,6 +872,13 @@ impl crate::conv::Gen for Run {
             Run::Split(_) | Run::Tp(_) => None,
         }
     }
+    /// What guesses ahead of the replies, on one GPU; the models of the others say theirs as they load.
+    fn drafting(&self) -> Option<String> {
+        match self {
+            Run::One(e) => crate::conv::Gen::drafting(e),
+            Run::Split(_) | Run::Tp(_) => None,
+        }
+    }
     /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages and layers across GPUs hold the plan's sequences at most (`as_step`), each its
     /// rings and states made when the scheduler asks for them.
     fn take_plan(&mut self, users: usize, kv: u64) {
@@ -1377,7 +1384,18 @@ pub fn open_plan(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, offl
     let o = plan_opts(plan)?;
     let ram = plan.experts.filter(|c| c.ram < c.host_bytes()).map(|c| crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() });
     let (cuts, devices) = (&sp.cuts, &sp.devices);
-    let mut run = if sp.host_bytes == 0 && sp.dense > 0 {
+    let mut run = if let Some(h) = plan.head.held() {
+        // (the model's own draft head beside the whole model on one GPU: the loader that the other levels take it by)
+        let one = one_gpu(&crate::runtime::describe::describe_dir_of(dir, m)?.0)?;
+        if !one.heads || devices.len() != 1 || !cuts.is_empty() || sp.host_bytes > 0 || sp.dense > 0 {
+            return err("a plan with the model's draft head holds the whole model on one GPU, by a loader that takes one");
+        }
+        let load = OneGpuLoad { o, level: plan.layout, draft: None, head: Some(h.guesses), experts: None, saved: None, embed: false, rest: plan.rest };
+        let mut e = (one.load)(dir, m, &load)?;
+        e.take_guesses(h.places, plan.notes > 0);
+        e.say_drafter("with the model's own draft head".to_string(), h.guesses);
+        Run::One(e)
+    } else if sp.host_bytes == 0 && sp.dense > 0 {
         // (a dense model larger than its GPU's memory: no experts, its last layers' matrices in the computer's memory, src/dense_ram.rs)
         let dense = crate::hbg_store::HbCaching { places: 0, ram: None, offload, dense: sp.dense };
         open_cached_of(dir, m, &o, cuts, devices, vec![dense])?

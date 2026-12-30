@@ -7743,10 +7743,10 @@ pub mod sizing {
         packed: Option<&Path>,
         asked: Option<usize>,
     ) -> Done<LevelOf> {
-        level_at(a, model, name, layout, c, gen, packed, asked, 0, None)
+        level_at(a, model, name, layout, c, gen, packed, asked, 0, None, false)
     }
 
-    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and by the table `rest` in the place of the family's where that is given (`parts::steps`).
+    /// `level_of` with prompts read in chunks of `part` tokens where the family's are shorter, and by the table `rest` in the place of the family's where that is given (`parts::steps`); `as_released`: at the lossless level the experts of any family are held as the dynamic route's loader holds them.
     #[allow(clippy::too_many_arguments)]
     fn level_at(
         a: &Args,
@@ -7759,6 +7759,7 @@ pub mod sizing {
         asked: Option<usize>,
         part: usize,
         rest: Option<crate::parts::Parts>,
+        as_released: bool,
     ) -> Done<LevelOf> {
         let tag = level_name(layout);
         let row = crate::support::row(crate::support::family_in(c, name)?);
@@ -7790,7 +7791,7 @@ pub mod sizing {
         let mut moe = MoeShape::of(&d, c);
         // (the dense engine holds a described family's experts lossless: penguin is a level of theirs, every expert on the GPU or in the expert cache)
         if let Some(x) = moe.as_mut() {
-            x.lossless = lossy.lossless_experts;
+            x.lossless = lossy.lossless_experts || as_released;
         }
         // (the hummingbird level of this path (`Support::hummingbird_dense`): a dense model's products coded, the rest at kestrel (src/hb_dense.rs); a model
         // with experts' routed experts coded (src/hb_pack.rs), every other matrix lossless as penguin holds it, its experts the directory's (`hb_experts_of`))
@@ -8211,7 +8212,7 @@ pub mod sizing {
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
         // (`rest`: a table in the place of the family's, `step_of`)
         let level = |part: usize, rest: Option<crate::parts::Parts>| -> Done<LevelOf> {
-            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, rest)?;
+            let mut lv = level_at(a, model, &name, layout, c, gen, packed, asked, part, rest, false)?;
             lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
             lv.steps.0 = lv.steps.0.on_gpus(devs.iter().map(|t| t.cc), a.has("exact-replies"));
             Ok(lv)
@@ -10265,7 +10266,7 @@ pub mod sizing {
         for ctx in tries {
             let plan = |wider: u64| size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider);
             match plan(0) {
-                Ok(p) => return Ok(head_not_here(a, c, several_dynamic(a, name, c, devs, p, plan)?)),
+                Ok(p) => return Ok(own_head(a, name, dir, c, devs, several_dynamic(a, name, c, devs, p, plan)?)),
                 Err(r) => {
                     first.get_or_insert(r);
                 }
@@ -10291,17 +10292,57 @@ pub mod sizing {
         Ok(p)
     }
 
-    /// The dynamic route's plan `p` of the model `c`, which says that the model's own draft head is left out where a server would have one follow its sequences: this route's loaders load the release's
-    /// own weights without it. A run, a server told not to draft and one with a draft model say nothing.
-    fn head_not_here(a: &Args, c: &ModelConfig, p: LoadPlan) -> LoadPlan {
+    /// The dynamic route's plan `p` of the model `c` with the model's own draft head beside it, for a server's sequences, where the whole model is on one GPU: at the lossless level as at the others, by the
+    /// same rule (`with_head`: no user and no token of context is given up for it). Where it is left out the plan says why. A run, a server told not to draft and one with a draft model say nothing.
+    fn own_head(a: &Args, name: &str, dir: Option<&Path>, c: &ModelConfig, devs: &[Target], p: LoadPlan) -> LoadPlan {
         if !served(a) || a.has("no-draft") || p.draft > 0 || p.head != Head::None {
             return p;
         }
-        let head = crate::runtime::describe::describe_config(c).and_then(|d| crate::dynamic::split::lowered_head(&d, p.context));
-        match head {
-            Ok(Some(_)) => LoadPlan { head: Head::Left(format!("a server does not load it at the {} level yet", p.level)), ..p },
-            _ => p,
+        let left = |why: String, p: LoadPlan| LoadPlan { head: Head::Left(why), ..p };
+        let Ok(d) = crate::runtime::describe::describe_config(c) else { return p };
+        // (a copy that was saved without it, or a checkpoint whose maker left it out)
+        let there = dir.is_none_or(|x| !glyd_gpu::safetensors::holds_checkpoint(x) || crate::runtime::describe::holds_head_in(x, &d));
+        if !there || !matches!(crate::dynamic::split::lowered_head(&d, p.context), Ok(Some(_))) {
+            return p;
         }
+        if p.level == "hummingbird" {
+            return left(format!("a server does not load it at the {} level yet", p.level), p);
+        }
+        if p.kv12 {
+            return left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into(), p);
+        }
+        let whole = |s: &crate::plan::Spread| s.devices.len() == 1 && s.cuts.is_empty() && !s.across && !s.coded && s.host_bytes == 0 && s.dense == 0;
+        let Some(gpu) = p.spread.as_ref().filter(|s| whole(s)).and_then(|s| devs.iter().find(|t| s.devices.first() == Some(&t.ordinal))) else {
+            return left("the whole model is not on one GPU".into(), p);
+        };
+        let model = a.pos.get(1).map_or(name, String::as_str);
+        let lv = match level_at(a, model, name, p.layout, c, None, None, Some(p.context), p.chunk, None, true) {
+            Ok(lv) => lv,
+            Err(r) => return left(r.what, p),
+        };
+        let h = match &lv.head {
+            Some(Ok(h)) if crate::dynamic::takes_every_guess(crate::fold::gpu_code(gpu.cc, &gpu.name), i32::MAX) => h.every_guess(),
+            Some(Ok(h)) => h.clone(),
+            Some(Err(why)) => return left(why.clone(), p),
+            None => return p,
+        };
+        // (the rule counts what the GPU holds, and the rows held beside the states itself)
+        // (and the head reads a pass of several prompts as the model does)
+        let longer = h.room.as_ref().filter(|_| p.pass > lv.chunk).map_or(0, |r| r.longer(lv.chunk, p.pass));
+        let (n, kv) = (lv.needs(p.layout, p.users, false, true, 0), p.kv.saturating_sub(p.notes));
+        // (this route's room for the users' whole contexts is by the block (`SeqRoom`), some bytes more than the rule reckons a context: kept free beside the head, and theirs)
+        let (users, ctx) = (n.users.max(1) as u64, p.context as u64);
+        let reckoned = n.kv_shared(users, p.context) + (users - 1) * (n.per_seq.saturating_sub(n.per_user) + ctx * n.per_token.max(1));
+        let blocks = kv.saturating_sub(reckoned);
+        let bare = LoadPlan { weights: p.weights_on_gpu(), kv, notes: 0, work: p.work + longer + blocks, ..p.clone() };
+        let mut with = with_head(bare, &n, &h, lv.state);
+        (with.work, with.kv) = (with.work - blocks, with.kv + blocks);
+        let Some(held) = with.head.held() else { return LoadPlan { head: with.head, ..p } };
+        let more = (with.kv + held.bytes).saturating_sub(p.kv);
+        let mut p = LoadPlan { kv: with.kv, notes: with.notes, work: with.work, head: with.head, ..p };
+        // (the bytes of its one GPU, where the plan says them a GPU)
+        p.spread.iter_mut().flat_map(|s| s.stage_bytes.first_mut()).for_each(|b| *b += more);
+        p
     }
 
     /// `size_dynamic_row` at `ctx` tokens of context for `users` sequences (`c`: the config parsed once). The sequences' keys, values and states are its description's,

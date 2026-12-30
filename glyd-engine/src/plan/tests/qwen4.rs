@@ -207,6 +207,122 @@ fn the_releases_draft_head_is_planned_beside_a_server() {
     }
 }
 
+/// At the lossless level the release's draft head is beside a server's plan of the whole model on one GPU by the same rule: the users, their context and the weights are the plan's without it, the pools
+/// that the engine makes of its bytes hold every user's whole context, and a GPU with less left says why it is left out. A run has none to say, two GPUs and `--no-draft` load none.
+#[test]
+fn the_lossless_level_has_the_releases_draft_head() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let c = mc(&config);
+    let d = crate::runtime::describe::describe_config(&c).unwrap();
+    let plan = |words: &[&str], gib: &[u64]| {
+        let one = |(i, g): (usize, &u64)| Target {
+            ordinal: i as i32,
+            name: "NVIDIA H100 PCIe".into(),
+            cc: (9, 0),
+            total: 80 << 30,
+            free: g << 27,
+            host: None,
+            cublas: None,
+            rate: 0.0,
+            own_host: None,
+        };
+        let devs: Vec<Target> = gib.iter().enumerate().map(one).collect();
+        let words: Vec<&str> = [&words[..1], &["Qwen/Qwen4-35B-A3B", "--context", "8192"], &words[1..]].concat();
+        sizing::size_dynamic(&args(&words), "Qwen4-35B-A3B", &table, None, &c, "Qwen4", &devs, Some(200 << 30), &|_| false)
+    };
+    for users in ["1", "4"] {
+        let (mut left, mut held) = (0, 0);
+        // (in eighths of a GiB)
+        for free in 440..640u64 {
+            let Ok(p) = plan(&["serve", "--users", users, "--no-draft"], &[free]) else { continue };
+            assert_eq!(p.head, Head::None);
+            let w = plan(&["serve", "--users", users], &[free]).unwrap_or_else(|r| panic!("{}", r.what));
+            assert_eq!((w.context, w.users, w.weights, w.level), (p.context, p.users, p.weights, "penguin"), "{free}");
+            assert!(w.gpu_total() <= w.free, "{free}: {} of {}", w.gpu_total(), w.free);
+            match &w.head {
+                Head::Held(x) => {
+                    assert!(x.bytes > 1 << 30 && x.places > 0 && w.notes > 0, "{x:?}");
+                    let most = w.context + w.chunk + 16;
+                    let low = crate::dynamic::split::lowered_of(&c, most).unwrap();
+                    let head = crate::dynamic::split::lowered_head(&d, most).unwrap().expect("its head, lowered");
+                    let sr = crate::dynamic::SeqRoom::beside(&low, &head.rings, w.context, w.chunk);
+                    let (keep, all) = (vec![None; sr.per.len()], sr.least.iter().map(|l| l * w.users).collect::<Vec<_>>());
+                    let blocks =
+                        crate::dynamic::pool_blocks(sr.pool_budget(w.users, w.kv, 0).saturating_sub(w.notes), &sr.per, &sr.covers, &keep, &all, &sr.least);
+                    assert!(
+                        blocks.iter().zip(&sr.covers).all(|(&b, &t)| b >= w.users * w.context.div_ceil(t)),
+                        "{free}: {blocks:?} blocks of {:?} tokens",
+                        sr.covers
+                    );
+                    assert!(w.text().contains("draft head"), "{}", w.text());
+                    held += 1;
+                }
+                Head::Left(why) => {
+                    assert!(held == 0 && w.kv == p.kv && why.starts_with("it takes "), "{why}");
+                    left += 1;
+                }
+                Head::None => panic!("the plan says nothing of the head"),
+            }
+        }
+        assert!(left > 0 && held > 0, "{users} users: left out {left} times, held {held} times");
+    }
+    assert_eq!(plan(&["run"], &[632]).unwrap().head, Head::None);
+    let two = plan(&["serve"], &[360, 360]).unwrap();
+    assert!(matches!(&two.head, Head::Left(why) if why == "the whole model is not on one GPU"), "{:?}", two.head);
+}
+
+/// Where a server's users share pools of fewer whole contexts than there are users, the release's draft head at the lossless level takes none of those contexts: the pools that the engine makes of the
+/// plan's bytes hold as many with the head as without it, on every size of GPU.
+#[test]
+fn the_lossless_levels_draft_head_takes_no_shared_context() {
+    let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    let dir = model_dir("head-shares", "Qwen3.8-27B", &json::to_compact(q35.get("Qwen/Qwen3.8-27B").unwrap()));
+    header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.8-27B").unwrap());
+    let table = crate::sizes::Table::from_dir(&dir).unwrap();
+    let c = mc(&std::fs::read_to_string(dir.join("config.json")).unwrap());
+    let d = crate::runtime::describe::describe_config(&c).unwrap();
+    let plan = |words: &[&str], free: u64| {
+        let gpu =
+            Target { ordinal: 0, name: "NVIDIA RTX A6000".into(), cc: (8, 6), total: 96 << 30, free, host: None, cublas: None, rate: 0.0, own_host: None };
+        let words: Vec<&str> = [&["serve", "Qwen/Qwen3.8-27B", "--context", "32768", "--users", "4"], words].concat();
+        sizing::size_dynamic(&args(&words), "Qwen3.8-27B", &table, None, &c, "Qwen3.5", &[gpu], Some(200 << 30), &|_| false)
+    };
+    // (the whole contexts the pools of `p` hold, by the engine's own blocks: src/dynamic/rows.rs)
+    let whole = |p: &LoadPlan, head: bool| {
+        let most = p.context + p.chunk + 16;
+        let low = crate::dynamic::split::lowered_of(&c, most).unwrap();
+        let sr = match head {
+            true => crate::dynamic::SeqRoom::beside(&low, &crate::dynamic::split::lowered_head(&d, most).unwrap().unwrap().rings, p.context, p.chunk),
+            false => crate::dynamic::SeqRoom::of(&low, p.context, p.chunk),
+        };
+        let (keep, all) = (vec![None; sr.per.len()], sr.least.iter().map(|l| l * p.users).collect::<Vec<_>>());
+        let blocks = crate::dynamic::pool_blocks(sr.pool_budget(p.users, p.kv, 0).saturating_sub(p.notes), &sr.per, &sr.covers, &keep, &all, &sr.least);
+        blocks.iter().zip(&sr.covers).map(|(&b, &t)| b / p.context.div_ceil(t)).min().unwrap().min(p.users)
+    };
+    let (mut shared, mut beside, mut wrong) = (0, 0, Vec::new());
+    for free in (330..640u64).map(|x| x << 27) {
+        let Ok(p) = plan(&["--no-draft"], free) else { continue };
+        let w = plan(&[], free).unwrap_or_else(|r| panic!("{}", r.what));
+        if (p.users, p.context) != (4, 32768) {
+            continue;
+        }
+        let (was, now) = (whole(&p, false), whole(&w, w.head.held().is_some()));
+        shared += (was < 4) as usize;
+        beside += (was < 4 && w.head.held().is_some()) as usize;
+        if now < was || (w.users, w.context) != (p.users, p.context) {
+            wrong.push(format!(
+                "{:.3} GiB: {was} whole contexts without the head, {now} with it (cache {} and {})",
+                free as f64 / (1u64 << 30) as f64,
+                p.kv,
+                w.kv
+            ));
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(wrong.is_empty(), "{} sizes:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(shared > 0 && beside > 0, "{shared} sizes where the users share, {beside} of them with the head");
+}
+
 /// The pools the engine makes of such a plan's bytes (src/dynamic/rows.rs `page`: less the users' states and each group's block 0, the head's rings among them) hold a whole context in every group,
 /// the group of pooled keys too, whose block is as many tokens as its 16 entries stand for. A plan that is short of one block is refused only after the model is loaded. The head's block 0 counted as
 /// 16 tokens, as it is where every row is a token's, is such a plan.
@@ -478,11 +594,16 @@ fn the_notes_of_the_states_are_a_servers_of_several_users() {
         let rows = if users == 1 { 24 } else { 16 };
         assert!((users * 11_241_472 * rows).abs_diff(guessed.notes * 9) <= users * rows * 256, "{users} users: {}", guessed.text());
     }
-    // (the release's own weights, whose plan says its GPU's bytes: the notes among them. Nothing is guessed ahead there, so one user has none)
-    let lossless = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "16"]);
+    // (the release's own weights, whose plan says its GPU's bytes: the notes among them, and with its draft head the rows of its guesses, the head's own bytes and its keys and values)
+    let penguin = model.replace(":wren", ":penguin");
+    let at = |users: &str, more: &[&str]| plan(&[&["serve", &penguin, "--machine", "h100", "--context", "2048", "--users", users][..], more].concat());
     let on_gpu = |p: &LoadPlan| p.spread.as_ref().map(|s| s.stage_bytes[0]).expect("its GPU's bytes");
-    let one = plan(&["serve", &model.replace(":wren", ":penguin"), "--machine", "h100", "--context", "2048", "--users", "1"]);
+    let (lossless, one) = (at("16", &["--no-draft"]), at("1", &["--no-draft"]));
     assert!(lossless.notes == 179_863_552 && one.notes == 0 && on_gpu(&lossless) >= on_gpu(&one) + lossless.notes, "{}", lossless.text());
+    let guessed = at("16", &[]);
+    let head = guessed.head.held().expect("its draft head").bytes;
+    assert!((16 * 11_241_472 * 16u64).abs_diff(guessed.notes * 9) <= 16 * 16 * 256, "{}", guessed.text());
+    assert_eq!(on_gpu(&guessed) - on_gpu(&lossless), head + guessed.kv - lossless.kv, "{}", guessed.text());
     assert_eq!(plan(&["run", &model, "--machine", "a6000", "--context", "2048"]).notes, 0);
     // (of two models on one GPU the first has none for its states alone; the rows of a head's guesses are counted with the head, as its weights are)
     let first = ["serve", &model, "--machine", "a6000", "--context", "2048", "--users", "16", "--with", "m"];
