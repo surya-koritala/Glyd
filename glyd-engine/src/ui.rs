@@ -480,10 +480,19 @@ impl Bar {
             let title: String =
                 if self.title.chars().count() > room { self.title.chars().take(room.saturating_sub(1)).collect::<String>() + "~" } else { self.title.clone() };
             ui.status(&format!("{title}{rest}"));
-        } else if tenth > self.tenth {
-            self.tenth = tenth;
-            ui.line(&format!("{}: {}% ({} of {})", self.title, self.tenth * 10, gb(self.done), gb(self.total)));
+        } else {
+            let to_go = self.to_go.at(self.begun.elapsed().as_secs_f64(), self.done.saturating_sub(self.here), self.total - self.done);
+            if tenth > self.tenth {
+                self.tenth = tenth;
+                ui.line(&self.tenths(to_go));
+            }
         }
+    }
+
+    /// The line at each tenth where there is no terminal: how far it is, and the time to go where it is known.
+    fn tenths(&self, to_go: Option<f64>) -> String {
+        let left = to_go.map(|s| format!(", {} left", fmt_time(s))).unwrap_or_default();
+        format!("{}: {}% ({} of {}{left})", self.title, self.tenth * 10, gb(self.done), gb(self.total))
     }
 
     /// What stands behind the title `now` seconds after the start: how far it is, and the rate and the time to go where they are known.
@@ -509,6 +518,13 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tenth_says_how_far_it_is_and_the_time_to_go() {
+        let b = Bar { done: 6_000_000_000, tenth: 3, ..Bar::new("Packing M's experts", 20_000_000_000) };
+        assert_eq!(b.tenths(None), format!("Packing M's experts: 30% ({} of {})", gb(6_000_000_000), gb(20_000_000_000)));
+        assert!(b.tenths(Some(130.0)).ends_with(&format!("of {}, 2m10s left)", gb(20_000_000_000))));
+    }
 
     /// A wait that nothing else tells of is seen to go on: the mark turns and the seconds are counted beside what is done now, a line printed meanwhile stands above
     /// it, and nothing of it is left at the end. A short wait shows nothing.

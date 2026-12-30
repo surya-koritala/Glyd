@@ -66,9 +66,9 @@ struct Placed {
 }
 
 impl Placed {
-    /// Whether its rows are made from whole stored tensors, and not each from its own bytes.
+    /// Whether its rows are made from whole stored tensors, and not each from its own bytes or its own matrix of a stack.
     fn whole(&self) -> bool {
-        !self.o.join.is_empty() || self.o.turn.is_some()
+        self.o.join.iter().any(|p| p.turned) || self.o.turn.is_some() && self.o.batch <= 1
     }
 }
 
@@ -165,12 +165,15 @@ fn cores() -> usize {
 /// The threads that make rows now, of every read together: a loader's own threads read many tensors at once.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 
+/// A tensor's bytes, once they are made.
+type Kept = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
+
 /// A GGUF whose weights this process reads where they lie.
 struct Served {
     f: File,
     l: Layout,
-    /// Tensors made whole for a part of them (`Placed::whole`), the newest last.
-    kept: Mutex<Vec<(usize, Arc<Vec<u8>>)>>,
+    /// Tensors made whole for a part of them (`Placed::whole`), the newest last: each made once, however many ask for a part of it at a time.
+    kept: Mutex<Vec<(usize, Kept)>>,
 }
 
 impl Served {
@@ -218,21 +221,28 @@ impl Served {
             if out.len() as u64 == p.bytes {
                 return self.rows(p, 0..p.o.rows, out);
             }
-            let had = lock(&self.kept).iter().find(|k| k.0 == i).map(|k| k.1.clone());
-            let all = match had {
-                Some(b) => b,
+            let place = {
+                let mut kept = lock(&self.kept);
+                if !kept.iter().any(|k| k.0 == i) {
+                    kept.push((i, Kept::default()));
+                    // (the bytes each takes, made yet or not)
+                    let size = |k: &(usize, Kept)| self.l.all[k.0].bytes as usize;
+                    while kept.len() > 1 && kept.iter().map(size).sum::<usize>() > KEPT {
+                        kept.remove(0);
+                    }
+                }
+                kept.iter().find(|k| k.0 == i).map(|k| k.1.clone()).unwrap_or_default()
+            };
+            let mut made = lock(&place);
+            let all = match &*made {
+                Some(b) => b.clone(),
                 None => {
                     let mut b = vec![0u8; p.bytes as usize];
                     self.rows(p, 0..p.o.rows, &mut b)?;
-                    let b = Arc::new(b);
-                    let mut kept = lock(&self.kept);
-                    kept.push((i, b.clone()));
-                    while kept.len() > 1 && kept.iter().map(|k| k.1.len()).sum::<usize>() > KEPT {
-                        kept.remove(0);
-                    }
-                    b
+                    made.insert(Arc::new(b)).clone()
                 }
             };
+            drop(made);
             out.copy_from_slice(&all[from..from + out.len()]);
             return Ok(());
         }
@@ -542,6 +552,20 @@ pub(crate) mod tests {
                 assert!(some == all[a.min(b)..b], "{name}: bytes {a}..{b} of {n}");
             }
         }
+        // (and a row costs its own values: one of a tensor's many, or its own matrix of a stack, where it is not one that is turned)
+        for p in s.l.all.iter().filter(|p| p.o.ints.is_none() && p.o.floats.is_none() && p.o.rows > 1 && !p.whole()) {
+            let row = (p.o.cols * p.kind.width()) as usize;
+            let before = gguf::tests::DECODED.get();
+            s.read(p.at + row as u64, &mut vec![0; row]).unwrap();
+            let own = if p.o.turn.is_some() { p.o.rows / p.o.batch * p.o.cols } else { p.o.cols };
+            assert!(
+                gguf::tests::DECODED.get() - before <= own,
+                "{}: {} values decoded for a row of {}",
+                p.o.name,
+                gguf::tests::DECODED.get() - before,
+                p.o.cols
+            );
+        }
         // (a read across every tensor at once, the header's bytes before them)
         let mut whole = vec![0u8; s.l.size as usize];
         s.read(0, &mut whole).unwrap();
@@ -580,7 +604,9 @@ pub(crate) mod tests {
         let name = out.file_name().unwrap();
         let copied = |to: &Path| {
             std::fs::create_dir_all(to).unwrap();
-            std::fs::read_dir(&out).unwrap().flatten().for_each(|e| drop(std::fs::copy(e.path(), to.join(e.file_name())).unwrap()));
+            for e in std::fs::read_dir(&out).unwrap().flatten() {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
         };
         // (the whole folder copied to another place, one deeper in the cache, and one that the cache holds a link to)
         let (away, deeper) = (dir.join("models").join(name), dir.join("cache/inner").join(name));

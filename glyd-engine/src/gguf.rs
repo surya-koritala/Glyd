@@ -986,6 +986,8 @@ pub(crate) fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
 
 /// A stored tensor's values whole, as f32: a 16-bit or f32 tensor's, a quantized one's decoded from its blocks.
 fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
+    #[cfg(test)]
+    tests::DECODED.with(|d| d.set(d.get() + t.elements()));
     let data = f.data(t)?;
     let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
     if gguf_quant::block(t.ty).is_some() {
@@ -998,30 +1000,32 @@ fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
     floats(t.ty, data).ok_or_else(|| bad("is of a type not read"))
 }
 
-/// `rows_of` for a release's tensor the file stores as parts of its heads (`Out::join`): each part's values whole (decoded where quantized), then each
-/// row of the release's from its part, a part stored turned read down its columns, in the part's own columns of the row (`Op::Block`: zeros in the
-/// others).
+/// `rows_in` for a release's tensor the file stores as parts of its heads (`Out::join`): each row of the release's from its part's own row, in the part's own columns of it (`Op::Block`: zeros in the
+/// others); a part stored turned is read whole (decoded where quantized) and down its columns.
 fn joined_rows(f: &File, o: &Out, rows: Range<u64>, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let per: u64 = o.join.iter().map(|p| p.rows).sum();
     let heads = if per == 0 { 0 } else { o.rows / per };
     let mut parts = Vec::with_capacity(o.join.len());
     for p in &o.join {
         let t = &f.gguf.tensors[p.src];
-        let v = values_of(f, t)?;
-        if Some(v.len() as u64) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(p.cols)) || p.col.checked_add(p.cols).is_none_or(|e| e > o.cols) {
-            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, v.len(), p.rows, p.cols), ""));
+        if Some(t.elements()) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(p.cols)) || p.col.checked_add(p.cols).is_none_or(|e| e > o.cols) {
+            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, t.elements(), p.rows, p.cols), ""));
         }
-        parts.push(v);
+        parts.push(if p.turned { values_of(f, t)? } else { Vec::new() });
     }
-    let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
+    let (mut row, mut own): (Vec<f32>, Vec<f32>) = (Vec::with_capacity(o.cols as usize), Vec::with_capacity(o.cols as usize));
     for i in rows {
         let (k, first, step) = o.joined(i).ok_or_else(|| Refusal::new(format!("{}: row {i} is in none of its parts", o.name), ""))?;
         let p = &o.join[k];
+        if p.turned {
+            own.clear();
+            own.extend((0..p.cols).map(|j| parts[k][(first + j * step) as usize]));
+        } else if !stored_row(f, &f.gguf.tensors[p.src], first / p.cols, p.cols, &mut own)? {
+            return Err(Refusal::new(format!("{}: {} has no row {} of {}", o.name, f.gguf.tensors[p.src].name, first / p.cols, p.cols), ""));
+        }
         row.clear();
         row.resize(o.cols as usize, 0.0);
-        for j in 0..p.cols {
-            row[(p.col + j) as usize] = parts[k][(first + j * step) as usize];
-        }
+        row[p.col as usize..(p.col + p.cols) as usize].copy_from_slice(&own);
         each(&row, None)?;
     }
     Ok(())
@@ -1103,6 +1107,8 @@ fn stored_row(f: &File, t: &Tensor, r: u64, cols: u64, out: &mut Vec<f32>) -> Do
     if cols % values != 0 || r.checked_add(1).and_then(|n| n.checked_mul(cols)).is_none_or(|n| n > t.elements()) {
         return Ok(false);
     }
+    #[cfg(test)]
+    tests::DECODED.with(|d| d.set(d.get() + cols));
     let n = (cols / values * size) as usize;
     let Some(b) = f.data(t)?.get(r as usize * n..(r as usize + 1) * n) else { return Ok(false) };
     if !gguf_quant::dequantize(t.ty, b, out) {
@@ -1949,6 +1955,11 @@ pub(crate) mod tests {
     }
 
     /// `tiny_qwen3` as the `parts` files of a split: the metadata in the first (which holds no tensors where there are more files), the tensors dealt out to the others.
+    thread_local! {
+        // (the values of stored rows and of whole stored tensors that this thread decoded)
+        pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     /// A Qwen3 whose embedding is stored at Q8_0.
     pub(crate) fn tiny_q8() -> Vec<u8> {
         tiny_model(1, 256, &|name, x| match name == "token_embd.weight" {
