@@ -46,12 +46,22 @@ pub(crate) fn rows_of(code: i64, sms: i64) -> usize {
     }
 }
 
+/// A class's rows (`rows_of`), or those of a GPU that takes its choices by its chip (`fold::by_chip`): there a whole model's texts, read a token a step with the mix by parts and without it, lay no further from the
+/// release's own next words.
+pub(crate) fn rows_with(class: usize, by_chip: bool) -> usize {
+    if by_chip {
+        ROWS_MOST
+    } else {
+        class
+    }
+}
+
 /// `rows_of` this GPU. A development build's GLYD_ENGINE_MIX_PARTS=1 has them run so on any, 0 on none: for checks of a class, and for the time and the replies before and after.
 pub(crate) fn most_rows(dev: &Dev) -> usize {
     match crate::tune!("GLYD_ENGINE_MIX_PARTS").as_deref() {
         Some("0") => 0,
         Some(_) => ROWS_MOST,
-        None => rows_of(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms.into()),
+        None => rows_with(rows_of(crate::fold::gpu_code(dev.cc_pair(), &dev.name), dev.sms.into()), crate::fold::by_chip().unwrap_or(false)),
     }
 }
 
