@@ -22,6 +22,8 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
   are not read by a model from Ollama's folder; the model's own release on the Hub reads them where its family does.
 - The folders looked in are `$OLLAMA_MODELS`, `~/.ollama/models`, and on Linux that of the service Ollama's installer sets up
   (`/usr/share/ollama/.ollama/models`), where your account may read it.
+- GGUF files that you keep in a folder of your own are found too, once it is named: `glyd config set model_folders /data/models`. `glyd ls` lists them, and
+  `glyd run FILE.gguf` runs one by its name.
 - The background service takes a model by its name in Glyd's catalog or on the Hub, not `ollama:MODEL`; `glyd serve ollama:MODEL` serves one of Ollama's.
 
 ## Commands
