@@ -658,9 +658,18 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     let ctx = own.json["context"].as_u64().unwrap();
     assert!(ctx >= 16384 && !six(&own.json["parts"]) && !four(&own.json["parts"]), "{}", own.text);
     let others = own.json["parts_else"].as_array().cloned().unwrap_or_else(|| panic!("{}", own.text));
-    // (the closest one has no room for the draft head beside 16,384 tokens, which this plan has: it is not one of them)
+    // (the closest one has no room for the draft head beside 16,384 tokens, which this plan has: it is said by itself, with what brings it and what it costs)
     assert!(own.json["draft_head"]["bytes"].is_u64() && others.len() == 1 && four(&others[0]["parts"]), "{}", own.text);
     assert!(others[0]["context"].as_u64().unwrap() > ctx, "{}", own.text);
+    let closest = &own.json["parts_without_draft_head"];
+    let words = format!("--no-draft --context {}", closest["context"]);
+    assert!(
+        six(&closest["parts"]) && own.text.contains("note: without the draft head this GPU has the routed experts") && own.text.contains(&words),
+        "{}",
+        own.text
+    );
+    let said = desk(&["--no-draft", "--context", &closest["context"].to_string()]);
+    assert_eq!((&said.json["context"], &said.json["parts"]), (&closest["context"], &closest["parts"]), "{}", said.text);
     for o in &others {
         let said = desk(&["--context", &o["context"].to_string()]);
         assert_eq!((&said.json["context"], &said.json["parts"]), (&o["context"], &o["parts"]), "{}", said.text);

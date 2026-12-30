@@ -410,6 +410,7 @@ mod tests {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
             copies: 0,
         }
     }

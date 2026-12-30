@@ -2921,6 +2921,8 @@ pub struct LoadPlan {
     pub rest: Option<crate::parts::Parts>,
     /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
     pub rest_else: Vec<(crate::parts::Parts, usize)>,
+    /// The table closer to the release by which the GPU holds the whole model for as many users where the plan's draft head is left out, with its longest context (`--no-draft --context`).
+    pub rest_plain: Option<(crate::parts::Parts, usize)>,
     /// The bytes of the copies in bf16 that the products of a few rows by the smaller matrices read in the place of their codes (src/skinny/whole.rs), where they are asked for and the plan has room left for
     /// them once everything else has its own (`sizing::with_copies`). They are on the GPU besides `weights`, made there from the packs. 0: there are none.
     pub copies: u64,
@@ -5327,6 +5329,11 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         for (t, ctx) in others {
             s += &format!("note: with --context {ctx} this GPU has {}\n", t.words(true).unwrap_or_default());
         }
+        if let Some((t, ctx)) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| lp.rest_plain) {
+            v["parts_without_draft_head"] = serde_json::json!({"parts": t.words(true), "context": ctx});
+            s += &format!("note: without the draft head this GPU has {},\n", t.words(true).unwrap_or_default());
+            s += &format!("      which is closer to the release: --no-draft --context {ctx}; replies are then written with no guesses ahead\n");
+        }
     }
     // (a release on this computer, planned at a level `glyd pack` saves: what the save takes on the disk, said before one is asked for)
     let release = std::path::Path::new(model);
@@ -6722,17 +6729,22 @@ pub mod sizing {
         let least = all.last().and_then(|(_, r)| r.as_ref().ok()).map(|(_, p)| p.clone());
         let taken = all.iter().position(|(_, r)| r.as_ref().is_ok_and(|(_, p)| least.as_ref().is_none_or(|l| p == l || !rest_is_short(p, l))));
         let at = taken.unwrap_or(all.len() - 1);
-        let mut others: Vec<(crate::parts::Parts, usize)> = Vec::new();
+        let (mut others, mut plain): (Vec<(crate::parts::Parts, usize)>, _) = (Vec::new(), None);
         if let Some(Ok((_, p))) = all.get(at).map(|x| &x.1) {
             for (i, (t, r)) in all.iter().enumerate().filter(|x| x.0 != at) {
                 let Ok((_, o)) = r else { continue };
                 if same_but_context(p, o) && o.context >= crate::plan::PREFERRED_CTX && if i < at { o.context < p.context } else { o.context > p.context } {
                     others.push((*t, o.context));
                 }
+                // (one closer to the release that has no room for the head this plan has)
+                let same = whole_on_one(p) && whole_on_one(o) && o.users == p.users;
+                if i < at && plain.is_none() && same && p.head.held().is_some() && o.head.held().is_none() && o.context >= crate::plan::PREFERRED_CTX {
+                    plain = Some((*t, o.context));
+                }
             }
         }
         let (table, plan) = all.into_iter().nth(at).expect("a table");
-        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, ..p }))
+        plan.map(|(x, p)| (x, LoadPlan { rest: (at > 0).then_some(table), rest_else: others, rest_plain: plain, ..p }))
     }
 
     /// The plan `p` with `copies` bytes of its smaller matrices once more in bf16 (`LevelOf::copies`), where the room it leaves free besides what it keeps holds them: after the embedding, so that nothing else
@@ -6858,6 +6870,7 @@ pub mod sizing {
                 embed: 0,
                 rest: None,
                 rest_else: Vec::new(),
+                rest_plain: None,
                 copies: 0,
             }
         }
@@ -8896,6 +8909,7 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
             copies: 0,
         }
     }
@@ -10009,6 +10023,7 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
             copies: 0,
         })
     }
@@ -11267,6 +11282,7 @@ pub mod sizing {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
             copies: 0,
         })
     }
@@ -11790,6 +11806,7 @@ mod tests {
             embed: 0,
             rest: None,
             rest_else: Vec::new(),
+            rest_plain: None,
             copies: 0,
         }
     }
