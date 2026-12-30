@@ -4274,7 +4274,77 @@ fn gguf_check(dev: &crate::dev::Dev, _: &crate::ffi::Lib) -> Result<(usize, Vec<
     }
     let (more, worse) = gguf_moe_check(dev)?;
     bad.extend(worse);
-    Ok((n + more, bad))
+    let (few, worse) = gguf_few_check(dev)?;
+    bad.extend(worse);
+    Ok((n + more + few, bad))
+}
+
+/// `gguf_check`'s products of a few rows (src/skinny.rs `gemv`), by matrices of the types they take: every sum is the file's own values' (not rounded to bf16), made on the host in f64, within a few of fp32's
+/// roundings; its bf16 is that sum's; and a row has the bits among others that it has alone. A matrix with a block of another type is not taken. (compared, differences)
+#[cfg(feature = "dev")]
+fn gguf_few_check(dev: &crate::dev::Dev) -> Result<(usize, Vec<String>)> {
+    use crate::dev::Buf;
+    use crate::skinny::{SkinnyKern, MOST_ROWS};
+    let of = |w: u16| f32::from_bits((w as u32) << 16) as f64;
+    let (skinny, mut n, mut bad, mut seed) = (SkinnyKern::load(dev)?, 0, Vec::new(), 0xFE3Du64);
+    let all = crate::gguf_held::kinds();
+    let taken: Vec<u32> = all.iter().copied().filter(|k| crate::gguf_held::FEW_ROWS >> (k & 15) & 1 != 0).collect();
+    let mut mixes: Vec<Vec<u32>> = taken.iter().map(|&k| vec![k]).collect();
+    mixes.push(taken);
+    let (other, _) = crate::gguf_held::random_of(128, 256, &[mixes[0][0], 0], &mut seed);
+    if SkinnyKern::takes(&crate::weights::upload_packed(other)?.pack) {
+        bad.push("a matrix with a block of a type they do not read is taken".into());
+    }
+    for kinds in &mixes {
+        // (columns of one unit, of a few, and of more than the block's warps have a pair of steps each)
+        for (rows, cols) in [(64usize, 256usize), (320, 1024), (256, 2560)] {
+            let (p, w) = crate::gguf_held::random_of(rows, cols, kinds, &mut seed);
+            let pb = crate::weights::upload_packed(p)?;
+            if !SkinnyKern::takes(&pb.pack) {
+                bad.push(format!("{rows} x {cols} of kinds {kinds:?}: not taken"));
+                continue;
+            }
+            let x: Vec<u16> = (0..MOST_ROWS * cols).map(|i| (((i * 7919 % 10007) as f32 / 10007.0 - 0.5).to_bits() >> 16) as u16).collect();
+            let (xb, yb, rb) = (Buf::new(x.len() * 2)?, Buf::new(MOST_ROWS * rows * 4)?, Buf::new(MOST_ROWS * rows * 2)?);
+            xb.write(0, &x)?;
+            let mut alone = vec![0f32; MOST_ROWS * rows];
+            for m in 0..MOST_ROWS {
+                // SAFETY: the pack, a row of X [MOST_ROWS, cols] and its place in Y [MOST_ROWS, rows].
+                unsafe { skinny.gemv_wide(dev.stream, &pb.pack, xb.ptr + (m * cols * 2) as u64, yb.ptr + (m * rows * 4) as u64, 1)? };
+            }
+            synced(dev, || format!("a GGUF pack of kinds {kinds:?}, {rows} x {cols}, by single rows"))?;
+            yb.read(0, &mut alone)?;
+            n += 1;
+            let far = (0..MOST_ROWS * rows).filter(|i| {
+                let (x, w) = (&x[i / rows * cols..][..cols], &w[i % rows * cols..][..cols]);
+                let (sum, size) = x.iter().zip(w).fold((0f64, 0f64), |(s, a), (x, w)| (s + of(*x) * *w as f64, a + (of(*x) * *w as f64).abs()));
+                // (a value that is no number is a difference too)
+                !((alone[*i] as f64 - sum).abs() <= size * 4e-6)
+            });
+            let far = far.count();
+            if far > 0 {
+                bad.push(format!("{rows} x {cols} of kinds {kinds:?}: {far} of {} sums are not the file's values' product", alone.len()));
+            }
+            for m in [2usize, 7, 8, 9, 16, 17, 33, MOST_ROWS] {
+                n += 1;
+                // SAFETY: as above, m rows of each.
+                unsafe {
+                    skinny.gemv_wide(dev.stream, &pb.pack, xb.ptr, yb.ptr, m)?;
+                    skinny.gemv(dev.stream, &pb.pack, xb.ptr, rb.ptr, m)?;
+                }
+                synced(dev, || format!("a GGUF pack of kinds {kinds:?}, {rows} x {cols}, {m} rows"))?;
+                let (mut wide, mut words) = (vec![0f32; m * rows], vec![0u16; m * rows]);
+                yb.read(0, &mut wide)?;
+                rb.read(0, &mut words)?;
+                let differ = wide.iter().zip(&alone).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let rounded = wide.iter().zip(&words).filter(|(a, b)| (crate::runtime::reference::bf16(**a).to_bits() >> 16) as u16 != **b).count();
+                if differ + rounded > 0 && bad.len() < 12 {
+                    bad.push(format!("{rows} x {cols} of kinds {kinds:?}, {m} rows: {differ} sums are not a row's own alone, {rounded} are not rounded once"));
+                }
+            }
+        }
+    }
+    Ok((n, bad))
 }
 
 /// `gguf_check`'s experts: the grouped products of a stack of experts of a file's blocks, every kind among them, against the engine's own of the same values

@@ -1055,10 +1055,19 @@ pub(crate) fn kinds() -> Vec<u32> {
 /// halves has its columns in another order than its blocks', by 128s.
 #[cfg(any(test, feature = "dev"))]
 pub(crate) fn random(rows: usize, cols: usize, first: usize, seed: &mut u64) -> (Packed, Vec<u16>) {
+    let mut kinds = kinds();
+    let from = first % kinds.len();
+    kinds.rotate_left(from);
+    let (p, w) = random_of(rows, cols, &kinds, seed);
+    (p, w.into_iter().map(bf16_nearest).map(plain).collect())
+}
+
+/// `random` with row blocks of `kinds` in turn, and the file's own values, not rounded.
+#[cfg(any(test, feature = "dev"))]
+pub(crate) fn random_of(rows: usize, cols: usize, kinds: &[u32], seed: &mut u64) -> (Packed, Vec<f32>) {
     let (mut data, mut table, mut want) = (Vec::new(), Vec::new(), Vec::with_capacity(rows * cols));
-    let kinds = kinds();
     for rb in 0..rows / ROWS {
-        let k = kinds[(first + rb) % kinds.len()];
+        let k = kinds[rb % kinds.len()];
         table.extend(table_word(data.len(), k).unwrap_or(0).to_le_bytes());
         let mut out = vec![0u8; block_bytes(k, cols)];
         // (the 128s of columns from the last to the first)
@@ -1067,7 +1076,8 @@ pub(crate) fn random(rows: usize, cols: usize, first: usize, seed: &mut u64) -> 
             let ty = TYPES[(k & 15) as usize].0;
             let b = blocks(ty, cols, seed);
             put_row(k, r, &b, cols, &col, &mut out);
-            let own = decoded(ty, &b);
+            let mut own = Vec::new();
+            quant::dequantize(ty, &b, &mut own);
             want.extend((0..cols).map(|c| own[col(c)]));
         }
         data.extend(out);
