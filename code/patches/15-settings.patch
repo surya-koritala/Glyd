@@ -1,0 +1,756 @@
+Settings: Glyd's own, under /settings and /glyd (files/): the screen takes the one key that glyd code gives out as this program starts. What of Glyd's own the agent's
+tools would change is asked about each time, and the page's password is in no shell of the agent's.
+
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index f950a8f9..03434acb 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env bun
+ 
+ import { ensurePluginRuntime } from "@opencode/plugin/runtime"
++import { GlydScreen } from "@opencode/util/glyd-screen"
+ import { NodeRuntime, NodeServices } from "@effect/platform-node"
+ import { Cause, Effect } from "effect"
+ import { CliOutput } from "effect/cli"
+@@ -37,6 +38,8 @@ process.env.no_proxy = noProxy
+ 
+ // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
+ delete process.env.OSC7577_TOKEN
++// Nor the key of the person's own screen, which is taken here, before anything of others runs.
++await GlydScreen.open()
+ 
+ ensurePluginRuntime()
+ 
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 8a66044d..4ea1819c 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -85,10 +85,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+       const { start } = yield* Effect.promise(() => import("@opencode/server/process"))
+       const environmentPassword = yield* Env.password
+       // Keep the lease credential out of the environment inherited by tools.
+-      if (options.mode === "stdio") {
+-        delete process.env.OPENCODE_PASSWORD
+-        delete process.env.OPENCODE_SERVER_PASSWORD
+-      }
++      delete process.env.OPENCODE_PASSWORD
++      delete process.env.OPENCODE_SERVER_PASSWORD
+       const password =
+         options.mode === "service"
+           ? config.password || randomBytes(32).toString("base64url")
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index 27ca8c24..2d144a11 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -1,4 +1,5 @@
+ import { FSUtil } from "@opencode/util/fs-util"
++import { GlydPage } from "@opencode/util/glyd-page"
+ import { Effect, FileSystem } from "effect"
+ import { HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http"
+ import { createHash } from "node:crypto"
+@@ -62,6 +63,15 @@ function serveUI(
+   if (request.method !== "GET" && request.method !== "HEAD")
+     return Effect.succeed(HttpServerResponse.empty({ status: 405 }))
+   const html = name === "index.html"
++  // (a page that is opened as one has this start's word for Glyd's settings in it: it is kept by no browser and is no other start's)
++  const own = html ? GlydPage.given(typeof file === "string" ? file : Buffer.from(file).toString(), request.headers) : undefined
++  if (own !== undefined && request.method === "GET")
++    return Effect.succeed(
++      HttpServerResponse.raw(own, {
++        headers: { "cache-control": "no-store", "content-security-policy": cspForHtml(own), "x-content-type-options": "nosniff" },
++        contentType: contentType(name),
++      }),
++    )
+   const etag = etagFor(etags, name, file, encoded !== undefined)
+   const headers = {
+     "content-type": contentType(name),
+diff --git a/packages/core/src/managed-policy.ts b/packages/core/src/managed-policy.ts
+index 9a9571d4..78a84521 100644
+--- a/packages/core/src/managed-policy.ts
++++ b/packages/core/src/managed-policy.ts
+@@ -2,6 +2,7 @@ export * as ManagedPolicy from "./managed-policy.js"
+ 
+ import { Document, type Entry } from "@opencode/schema/config"
+ import { ConfigIntegration } from "./config/integration.js"
++import { GlydApart } from "./glyd-apart.js"
+ import { Wildcard } from "./util/wildcard.js"
+ import { ConfigPolicy } from "@opencode/schema/config/policy"
+ import type { Credential } from "./credential.js"
+@@ -63,6 +64,8 @@ export function toolPolicy<Policy extends ConfigPolicy.Info>(
+     )
+     .find((policy) => policy?.effect === "deny")
+   if (denied) return denied
++  // Glyd's own settings are the person's: each change of them is asked about, whatever the settings here say.
++  if (GlydApart.asks(request)) return { effect: "ask" as const, message: undefined }
+   const autoDenied = request.resources.some(
+     (resource) =>
+       match(policies, "experimental.tool.auto", `${request.action}:${resource}`, {
+diff --git a/packages/core/src/shell/permissions.ts b/packages/core/src/shell/permissions.ts
+index fe1826f8..955c1483 100644
+--- a/packages/core/src/shell/permissions.ts
++++ b/packages/core/src/shell/permissions.ts
+@@ -3,6 +3,7 @@ export * as ShellPermissions from "./permissions.js"
+ import { Global } from "@opencode/util/global"
+ import { Effect, Result, Schema } from "effect"
+ import { FileAccess } from "../file-access.js"
++import { GlydApart } from "../glyd-apart.js"
+ import { PermissionPolicy } from "../permission/policy.js"
+ import { ShellParse } from "./parse.js"
+ 
+@@ -25,6 +26,8 @@ export const requests = Effect.fnUntraced(function* <E>(
+     readonly policy: Effect.Effect<PermissionPolicy.Policy, E>
+   },
+ ) {
++  // Glyd's own settings: the command is judged whole, a part that makes no request of its own (`unset NAME`) with it.
++  const own = GlydApart.command(input.command, input.program)
+   const scanned = yield* Effect.result(
+     ShellParse.scan(input.command, input.program, input.target.absolute, {
+       // The server's home is where a local `~` points, which a bare `os.homedir()` can miss.
+@@ -40,7 +43,7 @@ export const requests = Effect.fnUntraced(function* <E>(
+     // is never saved as a pattern.
+     return [
+       { action: "external_directory", resources: ["*"], save: undefined },
+-      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason } },
++      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason, ...(own && { glyd: true }) } },
+     ]
+   }
+   const parsed = scanned.success
+@@ -50,11 +53,12 @@ export const requests = Effect.fnUntraced(function* <E>(
+   )
+   const external = FileAccess.externalDirectoryRequest([input.target, ...directories])
+   const command =
+-    parsed.commands.length > 0 || input.once
++    parsed.commands.length > 0 || input.once || own
+       ? {
+           action: "shell",
+           resources: parsed.commands.length > 0 ? parsed.commands.map((command) => command.resource) : [input.command],
+           save: parsed.commands.map((command) => command.save),
++          ...(own && { metadata: { glyd: true } }),
+         }
+       : undefined
+   return [external, command].flatMap((request) =>
+diff --git a/packages/server/src/handlers/rpc.ts b/packages/server/src/handlers/rpc.ts
+index bc7013ce..f8d6d71b 100644
+--- a/packages/server/src/handlers/rpc.ts
++++ b/packages/server/src/handlers/rpc.ts
+@@ -1,12 +1,18 @@
+ import { Rpc } from "@opencode/core/rpc"
+ import { RpcError, RpcInternalError } from "@opencode/protocol/errors"
+ import { Effect } from "effect"
++import { HttpServerRequest } from "effect/http"
+ import { HttpApiBuilder } from "effect/http-api"
+ import { Api } from "../api"
++import { GlydSettings } from "../glyd-settings"
+ 
+ export const RpcHandler = HttpApiBuilder.group(Api, "server.rpc", (handlers) =>
+   handlers.handle("rpc.call", ({ params, payload }) =>
+     Effect.gen(function* () {
++      if (params.rpcID === GlydSettings.id) {
++        const { headers } = yield* HttpServerRequest.HttpServerRequest
++        return { output: yield* Effect.promise(() => GlydSettings.call(headers, params.method, payload.input)) }
++      }
+       const rpc = yield* Rpc.Service
+       const output = yield* rpc.call(params.rpcID, params.method, payload.input)
+       return output === undefined ? {} : { output }
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 0ef6cbd9..dbbeb4f7 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -71,6 +71,7 @@ import { useConnected } from "./component/use-connected"
+ import { DialogMcp } from "./component/dialog-mcp"
+ import { DialogStatus } from "./component/dialog-status"
+ import { DialogConfig } from "./component/dialog-config"
++import { DialogGlydSettings } from "./component/dialog-glyd-settings"
+ import { DialogDebug } from "./component/dialog-debug"
+ import { DialogPair } from "./component/dialog-pair"
+ import { DialogHighlights } from "./component/dialog-highlights"
+@@ -1093,6 +1094,15 @@ function App() {
+         },
+         category: "System",
+       },
++      {
++        name: "glyd.settings",
++        title: "Glyd's settings: chat length, level, memory",
++        slash: { name: "glyd" },
++        run: () => {
++          dialog.replace(() => <DialogGlydSettings />)
++        },
++        category: "System",
++      },
+       {
+         name: "opencode.status",
+         title: "View status",
+diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
+index 3324c50e..c0222e65 100644
+--- a/packages/tui/src/component/dialog-config.tsx
++++ b/packages/tui/src/component/dialog-config.tsx
+@@ -5,6 +5,7 @@ import { useThemes } from "../context/theme"
+ import { useDialog, type DialogContext } from "../ui/dialog"
+ import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
+ import { useToast } from "../ui/toast"
++import { DialogGlydSettings } from "./dialog-glyd-settings"
+ import { DialogThemeList } from "./dialog-theme-list"
+ 
+ type Setting = {
+@@ -396,6 +397,9 @@ export const settings: Setting[] = [
+   },
+ ]
+ 
++/** The row that opens Glyd's own settings, in place of a setting's number. */
++const GLYD = -1
++
+ export function settingID(setting: Setting) {
+   return setting.path.join(".")
+ }
+@@ -433,8 +437,17 @@ export function DialogConfig(props: { current?: string }) {
+     const index = setting.values?.indexOf(current)
+     return index === undefined || index < 0 ? String(current) : (setting.labels?.[index] ?? String(current))
+   }
+-  const options = createMemo(() =>
+-    settings.map((setting, index) => ({
++  const options = createMemo(() => [
++    {
++      title: "Models and memory",
++      category: "Glyd",
++      searchText: "glyd chat length context level users requests drafting keep alive pin thinking temperature model settings",
++      footer: "open",
++      footerOverhang: undefined,
++      detail: "How Glyd runs the model: its chat length, its level, how long it stays in memory",
++      value: GLYD,
++    },
++    ...settings.map((setting, index) => ({
+       title: setting.title,
+       category: setting.category,
+       searchText: setting.keywords?.join(" "),
+@@ -447,10 +460,10 @@ export function DialogConfig(props: { current?: string }) {
+       detail: newDesigns() ? setting.description : undefined,
+       value: index,
+     })),
+-  )
++  ])
+ 
+   async function change(direction: number, index = selected()) {
+-    if (saving()) return
++    if (saving() || index === GLYD) return
+     const setting = settings[index]
+     const current = value(setting)
+     const choices = values(setting)
+@@ -485,6 +498,7 @@ export function DialogConfig(props: { current?: string }) {
+       filterThreshold={0.7}
+       onMove={(option) => setSelected(option.value)}
+       onSelect={(option) => {
++        if (option.value === GLYD) return dialog.replace(() => <DialogGlydSettings />)
+         const open = settings[option.value].open
+         if (newDesigns() && open) return open(dialog)
+         void change(1, option.value)
+diff --git a/packages/tui/src/parsers-config.ts b/packages/tui/src/parsers-config.ts
+index 3c1012ca..392eb5a1 100644
+--- a/packages/tui/src/parsers-config.ts
++++ b/packages/tui/src/parsers-config.ts
+@@ -1,386 +1,123 @@
++// Written by Glyd Code's build (code/colours.ts): the colouring files are in the program, none is fetched.
++// @ts-nocheck
++import file0 from "./parsers/python/grammar.wasm" with { type: "file" }
++import file1 from "./parsers/python/highlights-0.scm" with { type: "file" }
++import file2 from "./parsers/python/locals-0.scm" with { type: "file" }
++import file3 from "./parsers/rust/grammar.wasm" with { type: "file" }
++import file4 from "./parsers/rust/highlights-0.scm" with { type: "file" }
++import file5 from "./parsers/rust/locals-0.scm" with { type: "file" }
++import file6 from "./parsers/go/grammar.wasm" with { type: "file" }
++import file7 from "./parsers/go/highlights-0.scm" with { type: "file" }
++import file8 from "./parsers/go/locals-0.scm" with { type: "file" }
++import file9 from "./parsers/cpp/grammar.wasm" with { type: "file" }
++import file10 from "./parsers/cpp/highlights-0.scm" with { type: "file" }
++import file11 from "./parsers/cpp/locals-0.scm" with { type: "file" }
++import file12 from "./parsers/csharp/grammar.wasm" with { type: "file" }
++import file13 from "./parsers/csharp/highlights-0.scm" with { type: "file" }
++import file14 from "./parsers/csharp/locals-0.scm" with { type: "file" }
++import file15 from "./parsers/bash/grammar.wasm" with { type: "file" }
++import file16 from "./parsers/bash/highlights-0.scm" with { type: "file" }
++import file17 from "./parsers/c/grammar.wasm" with { type: "file" }
++import file18 from "./parsers/c/highlights-0.scm" with { type: "file" }
++import file19 from "./parsers/c/locals-0.scm" with { type: "file" }
++import file20 from "./parsers/java/grammar.wasm" with { type: "file" }
++import file21 from "./parsers/java/highlights-0.scm" with { type: "file" }
++import file22 from "./parsers/java/locals-0.scm" with { type: "file" }
++import file23 from "./parsers/kotlin/grammar.wasm" with { type: "file" }
++import file24 from "./parsers/kotlin/highlights-0.scm" with { type: "file" }
++import file25 from "./parsers/kotlin/locals-0.scm" with { type: "file" }
++import file26 from "./parsers/ruby/grammar.wasm" with { type: "file" }
++import file27 from "./parsers/ruby/highlights-0.scm" with { type: "file" }
++import file28 from "./parsers/ruby/locals-0.scm" with { type: "file" }
++import file29 from "./parsers/php/grammar.wasm" with { type: "file" }
++import file30 from "./parsers/php/highlights-0.scm" with { type: "file" }
++import file31 from "./parsers/scala/grammar.wasm" with { type: "file" }
++import file32 from "./parsers/scala/highlights-0.scm" with { type: "file" }
++import file33 from "./parsers/html/grammar.wasm" with { type: "file" }
++import file34 from "./parsers/html/highlights-0.scm" with { type: "file" }
++import file35 from "./parsers/vue/grammar.wasm" with { type: "file" }
++import file36 from "./parsers/vue/highlights-0.scm" with { type: "file" }
++import file37 from "./parsers/vue/highlights-1.scm" with { type: "file" }
++import file38 from "./parsers/hcl/grammar.wasm" with { type: "file" }
++import file39 from "./parsers/hcl/highlights-0.scm" with { type: "file" }
++import file40 from "./parsers/json/grammar.wasm" with { type: "file" }
++import file41 from "./parsers/json/highlights-0.scm" with { type: "file" }
++import file42 from "./parsers/yaml/grammar.wasm" with { type: "file" }
++import file43 from "./parsers/yaml/highlights-0.scm" with { type: "file" }
++import file44 from "./parsers/haskell/grammar.wasm" with { type: "file" }
++import file45 from "./parsers/haskell/highlights-0.scm" with { type: "file" }
++import file46 from "./parsers/css/grammar.wasm" with { type: "file" }
++import file47 from "./parsers/css/highlights-0.scm" with { type: "file" }
++import file48 from "./parsers/julia/grammar.wasm" with { type: "file" }
++import file49 from "./parsers/julia/highlights-0.scm" with { type: "file" }
++import file50 from "./parsers/lua/grammar.wasm" with { type: "file" }
++import file51 from "./parsers/lua/highlights-0.scm" with { type: "file" }
++import file52 from "./parsers/lua/locals-0.scm" with { type: "file" }
++import file53 from "./parsers/ocaml/grammar.wasm" with { type: "file" }
++import file54 from "./parsers/ocaml/highlights-0.scm" with { type: "file" }
++import file55 from "./parsers/swift/grammar.wasm" with { type: "file" }
++import file56 from "./parsers/swift/highlights-0.scm" with { type: "file" }
++import file57 from "./parsers/swift/locals-0.scm" with { type: "file" }
++import file58 from "./parsers/toml/grammar.wasm" with { type: "file" }
++import file59 from "./parsers/toml/highlights-0.scm" with { type: "file" }
++import file60 from "./parsers/nix/grammar.wasm" with { type: "file" }
++import file61 from "./parsers/nix/highlights-0.scm" with { type: "file" }
++import file62 from "./parsers/nix/locals-0.scm" with { type: "file" }
++import file63 from "./parsers/diff/grammar.wasm" with { type: "file" }
++import file64 from "./parsers/diff/highlights-0.scm" with { type: "file" }
++import file65 from "./parsers/elixir/grammar.wasm" with { type: "file" }
++import file66 from "./parsers/elixir/highlights-0.scm" with { type: "file" }
++import file67 from "./parsers/elixir/locals-0.scm" with { type: "file" }
++import file68 from "./parsers/fsharp/grammar.wasm" with { type: "file" }
++import file69 from "./parsers/fsharp/highlights-0.scm" with { type: "file" }
++import file70 from "./parsers/r/grammar.wasm" with { type: "file" }
++import file71 from "./parsers/r/highlights-0.scm" with { type: "file" }
++import file72 from "./parsers/r/locals-0.scm" with { type: "file" }
++import file73 from "./parsers/make/grammar.wasm" with { type: "file" }
++import file74 from "./parsers/make/highlights-0.scm" with { type: "file" }
++import file75 from "./parsers/vim/grammar.wasm" with { type: "file" }
++import file76 from "./parsers/vim/highlights-0.scm" with { type: "file" }
++import file77 from "./parsers/vim/locals-0.scm" with { type: "file" }
++import file78 from "./parsers/xml/grammar.wasm" with { type: "file" }
++import file79 from "./parsers/xml/highlights-0.scm" with { type: "file" }
++import file80 from "./parsers/xml/locals-0.scm" with { type: "file" }
++import file81 from "./parsers/agda/grammar.wasm" with { type: "file" }
++import file82 from "./parsers/agda/highlights-0.scm" with { type: "file" }
++
+ export default {
+-  // NOTE: FOR markdown, javascript and typescript, we use the opentui built-in parsers
+-  // Warn: when taking queries from the nvim-treesitter repo, make sure to include the query dependencies as well
+-  //       marked with for example `; inherits: ecma` at the top of the file. Just put the dependencies before the actual query.
+-  //       ALSO: Some queries use breaking changes in the nvim-treesitter repo, that are not compatible with the (web-)tree-sitter parser.
+   parsers: [
+-    {
+-      filetype: "python",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-python/releases/download/v0.23.6/tree-sitter-python.wasm",
+-      queries: {
+-        highlights: [
+-          // NOTE: This nvim-treesitter query is currently broken, because the parser is not compatible with the query apparently.
+-          //       it is using "except" nodes that the parser is complaining about, but it has been in the query for 3+ years.
+-          //       Unclear.
+-          // "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/python/highlights.scm",
+-          "https://github.com/tree-sitter/tree-sitter-python/raw/refs/heads/master/queries/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/python/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "rust",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-rust/releases/download/v0.24.0/tree-sitter-rust.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/rust/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/rust/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "go",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-go/releases/download/v0.25.0/tree-sitter-go.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/go/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/go/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "cpp",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-cpp/releases/download/v0.23.4/tree-sitter-cpp.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/cpp/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/cpp/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "csharp",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-c-sharp/releases/download/v0.23.1/tree-sitter-c_sharp.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/c_sharp/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/c_sharp/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "bash",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-bash/releases/download/v0.25.0/tree-sitter-bash.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/bash/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "c",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-c/releases/download/v0.24.1/tree-sitter-c.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/c/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/c/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "java",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-java/releases/download/v0.23.5/tree-sitter-java.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/java/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/java/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "kotlin",
+-      wasm: "https://github.com/fwcd/tree-sitter-kotlin/releases/download/0.3.8/tree-sitter-kotlin.wasm",
+-      queries: {
+-        highlights: ["https://raw.githubusercontent.com/fwcd/tree-sitter-kotlin/0.3.8/queries/highlights.scm"],
+-        locals: ["https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/master/queries/kotlin/locals.scm"],
+-      },
+-    },
+-    {
+-      filetype: "ruby",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-ruby/releases/download/v0.23.1/tree-sitter-ruby.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/ruby/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/ruby/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "php",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-php/releases/download/v0.24.2/tree-sitter-php_only.wasm",
+-      queries: {
+-        highlights: [
+-          // NOTE: This nvim-treesitter query is currently broken, because the parser is not compatible with the query apparently.
+-          // "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/php/highlights.scm",
+-          "https://github.com/tree-sitter/tree-sitter-php/raw/refs/heads/master/queries/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "scala",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-scala/releases/download/v0.24.0/tree-sitter-scala.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/scala/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "html",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-html/releases/download/v0.23.2/tree-sitter-html.wasm",
+-      queries: {
+-        highlights: [
+-          // NOTE: This nvim-treesitter query is currently broken, because the parser is not compatible with the query apparently.
+-          // "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/html/highlights.scm",
+-          "https://github.com/tree-sitter/tree-sitter-html/raw/refs/heads/master/queries/highlights.scm",
+-        ],
+-        // TODO: Injections not working for some reason
+-        // injections: [
+-        //   "https://github.com/tree-sitter/tree-sitter-html/raw/refs/heads/master/queries/injections.scm",
+-        // ],
+-      },
+-      // injectionMapping: {
+-      //   nodeTypes: {
+-      //     script_element: "javascript",
+-      //     style_element: "css",
+-      //   },
+-      //   infoStringMap: {
+-      //     javascript: "javascript",
+-      //     css: "css",
+-      //   },
+-      // },
+-    },
+-    {
+-      filetype: "vue",
+-      wasm: "https://github.com/anomalyco/tree-sitter-vue/releases/download/v0.1.2/tree-sitter-vue.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/anomalyco/tree-sitter-vue/v0.1.2/queries/html_tags/highlights.scm",
+-          "https://raw.githubusercontent.com/anomalyco/tree-sitter-vue/v0.1.2/queries/vue/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "hcl",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-hcl/releases/download/v1.2.0/tree-sitter-hcl.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/master/queries/hcl/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "json",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-json/releases/download/v0.24.8/tree-sitter-json.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/json/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "yaml",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-yaml/releases/download/v0.7.2/tree-sitter-yaml.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/yaml/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "haskell",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-haskell/releases/download/v0.23.1/tree-sitter-haskell.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/haskell/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "css",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-css/releases/download/v0.25.0/tree-sitter-css.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/css/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "julia",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-julia/releases/download/v0.23.1/tree-sitter-julia.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/julia/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "lua",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-lua/releases/download/v0.5.0/tree-sitter-lua.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-lua/v0.5.0/queries/highlights.scm",
+-        ],
+-        locals: ["https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-lua/v0.5.0/queries/locals.scm"],
+-      },
+-    },
+-    {
+-      filetype: "ocaml",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-ocaml/releases/download/v0.24.2/tree-sitter-ocaml.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/ocaml/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "clojure",
+-      // temporarily using fork to fix issues
+-      wasm: "https://github.com/anomalyco/tree-sitter-clojure/releases/download/v0.0.1/tree-sitter-clojure.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/clojure/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "swift",
+-      wasm: "https://github.com/alex-pinkus/tree-sitter-swift/releases/download/0.7.1/tree-sitter-swift.wasm",
+-      queries: {
+-        highlights: [
+-          // NOTE: Using parser repo queries instead of nvim-treesitter due to incompatible #lua-match? predicates
+-          // "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/highlights.scm
+-          "https://raw.githubusercontent.com/alex-pinkus/tree-sitter-swift/main/queries/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/swift/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "toml",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-toml/releases/download/v0.7.0/tree-sitter-toml.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/master/queries/toml/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "nix",
+-      // TODO: Replace with official tree-sitter-nix WASM when published
+-      // See: https://github.com/nix-community/tree-sitter-nix/issues/66
+-      wasm: "https://github.com/ast-grep/ast-grep.github.io/raw/40b84530640aa83a0d34a20a2b0623d7b8e5ea97/website/public/parsers/tree-sitter-nix.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/nix/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/nix/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "diff",
+-      aliases: ["udiff", "patch"],
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-diff/releases/download/v0.1.0/tree-sitter-diff.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-diff/2520c3f934b3179bb540d23e0ef45f75304b5fed/queries/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "elixir",
+-      wasm: "https://github.com/elixir-lang/tree-sitter-elixir/releases/download/v0.3.5/tree-sitter-elixir.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/elixir/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/elixir/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "fsharp",
+-      wasm: "https://github.com/ionide/tree-sitter-fsharp/releases/download/0.3.0/tree-sitter-fsharp.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/fsharp/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "r",
+-      wasm: "https://github.com/r-lib/tree-sitter-r/releases/download/v1.2.0/tree-sitter-r.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/r/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/r/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "make",
+-      aliases: ["makefile"],
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-make/releases/download/v1.1.1/tree-sitter-make.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/make/highlights.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "vim",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-vim/releases/download/v0.8.1/tree-sitter-vim.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/vim/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/vim/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "xml",
+-      wasm: "https://github.com/tree-sitter-grammars/tree-sitter-xml/releases/download/v0.7.0/tree-sitter-xml.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/xml/highlights.scm",
+-        ],
+-        locals: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/xml/locals.scm",
+-        ],
+-      },
+-    },
+-    {
+-      filetype: "agda",
+-      wasm: "https://github.com/tree-sitter/tree-sitter-agda/releases/download/v1.3.3/tree-sitter-agda.wasm",
+-      queries: {
+-        highlights: [
+-          "https://raw.githubusercontent.com/nvim-treesitter/nvim-treesitter/refs/heads/master/queries/agda/highlights.scm",
+-        ],
+-      },
+-    },
++    { ...{"filetype":"python"}, wasm: file0, queries: { highlights: [file1], locals: [file2] } },
++    { ...{"filetype":"rust"}, wasm: file3, queries: { highlights: [file4], locals: [file5] } },
++    { ...{"filetype":"go"}, wasm: file6, queries: { highlights: [file7], locals: [file8] } },
++    { ...{"filetype":"cpp"}, wasm: file9, queries: { highlights: [file10], locals: [file11] } },
++    { ...{"filetype":"csharp"}, wasm: file12, queries: { highlights: [file13], locals: [file14] } },
++    { ...{"filetype":"bash"}, wasm: file15, queries: { highlights: [file16] } },
++    { ...{"filetype":"c"}, wasm: file17, queries: { highlights: [file18], locals: [file19] } },
++    { ...{"filetype":"java"}, wasm: file20, queries: { highlights: [file21], locals: [file22] } },
++    { ...{"filetype":"kotlin"}, wasm: file23, queries: { highlights: [file24], locals: [file25] } },
++    { ...{"filetype":"ruby"}, wasm: file26, queries: { highlights: [file27], locals: [file28] } },
++    { ...{"filetype":"php"}, wasm: file29, queries: { highlights: [file30] } },
++    { ...{"filetype":"scala"}, wasm: file31, queries: { highlights: [file32] } },
++    { ...{"filetype":"html"}, wasm: file33, queries: { highlights: [file34] } },
++    { ...{"filetype":"vue"}, wasm: file35, queries: { highlights: [file36, file37] } },
++    { ...{"filetype":"hcl"}, wasm: file38, queries: { highlights: [file39] } },
++    { ...{"filetype":"json"}, wasm: file40, queries: { highlights: [file41] } },
++    { ...{"filetype":"yaml"}, wasm: file42, queries: { highlights: [file43] } },
++    { ...{"filetype":"haskell"}, wasm: file44, queries: { highlights: [file45] } },
++    { ...{"filetype":"css"}, wasm: file46, queries: { highlights: [file47] } },
++    { ...{"filetype":"julia"}, wasm: file48, queries: { highlights: [file49] } },
++    { ...{"filetype":"lua"}, wasm: file50, queries: { highlights: [file51], locals: [file52] } },
++    { ...{"filetype":"ocaml"}, wasm: file53, queries: { highlights: [file54] } },
++    { ...{"filetype":"swift"}, wasm: file55, queries: { highlights: [file56], locals: [file57] } },
++    { ...{"filetype":"toml"}, wasm: file58, queries: { highlights: [file59] } },
++    { ...{"filetype":"nix"}, wasm: file60, queries: { highlights: [file61], locals: [file62] } },
++    { ...{"filetype":"diff","aliases":["udiff","patch"]}, wasm: file63, queries: { highlights: [file64] } },
++    { ...{"filetype":"elixir"}, wasm: file65, queries: { highlights: [file66], locals: [file67] } },
++    { ...{"filetype":"fsharp"}, wasm: file68, queries: { highlights: [file69] } },
++    { ...{"filetype":"r"}, wasm: file70, queries: { highlights: [file71], locals: [file72] } },
++    { ...{"filetype":"make","aliases":["makefile"]}, wasm: file73, queries: { highlights: [file74] } },
++    { ...{"filetype":"vim"}, wasm: file75, queries: { highlights: [file76], locals: [file77] } },
++    { ...{"filetype":"xml"}, wasm: file78, queries: { highlights: [file79], locals: [file80] } },
++    { ...{"filetype":"agda"}, wasm: file81, queries: { highlights: [file82] } },
+   ],
+ }

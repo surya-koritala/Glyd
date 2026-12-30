@@ -910,6 +910,14 @@ pub fn replica_of(spec: &Spec, i: usize, n: usize) -> Spec {
 #[derive(Default, Clone)]
 pub struct Models {
     pub file: crate::config::File,
+    /// Where that file is, or would be made. None: the service was started with none.
+    pub place: Option<PathBuf>,
+    /// What a flag or the environment set at the start, by the flag's name: nothing the file says goes over it.
+    pub started: Vec<(String, crate::config::Val, crate::config::Source)>,
+    /// The service is one that `glyd code` started, whose models are loaded for an agent.
+    pub agent: bool,
+    /// How many models are held where nothing says it.
+    pub usual_max: usize,
     /// The flags of every model's server that a flag or an environment variable of the service set.
     pub fixed: Vec<(String, Option<String>)>,
     /// Whether a flag or the environment set the service's keep-alive (it then holds for every model, over a section's).
@@ -923,9 +931,16 @@ impl Models {
     pub fn of(merged: Option<&crate::config::Resolved>, a: &Args) -> Models {
         let variants = Some(crate::variant::dir());
         match merged {
-            None => Models { file: crate::config::File::default(), fixed: worker_flags(a), keep_alive_fixed: a.has("keep-alive"), variants },
+            None => Models { fixed: worker_flags(a), keep_alive_fixed: a.has("keep-alive"), variants, ..Models::default() },
             Some(r) => Models {
                 file: r.file.clone(),
+                place: r.file.path.clone().or_else(|| crate::config::path_of(a.flag("config"))),
+                started: r
+                    .settings
+                    .iter()
+                    .filter(|s| matches!(s.source, crate::config::Source::Flag | crate::config::Source::Env(_)))
+                    .map(|s| (s.flag.name.to_string(), s.value.clone(), s.source.clone()))
+                    .collect(),
                 fixed: worker_table()
                     .filter_map(|f| {
                         r.fixed(f.name).filter(|s| s.value.is_some()).map(|s| (f.name.to_string(), if f.value.is_empty() { None } else { s.value.clone() }))
@@ -933,8 +948,39 @@ impl Models {
                     .collect(),
                 keep_alive_fixed: r.fixed("keep-alive").is_some(),
                 variants,
+                ..Models::default()
             },
         }
+    }
+
+    /// These with another state of the config file.
+    fn with_file(&self, file: crate::config::File) -> Models {
+        let mut new = Models { file, ..self.clone() };
+        crate::own_folder::of_the_file(&mut new.file);
+        new
+    }
+
+    /// The service that `glyd code` starts is there for one model at first: it loads none of those that a service of every day begins with.
+    fn for_an_agent(&mut self) {
+        self.agent = true;
+        self.file.models.iter_mut().for_each(|m| m.load_on_startup = None);
+    }
+
+    /// What the service's own flag `name` holds: what it was started with, else `[global]`'s.
+    fn of_the_service(&self, name: &str) -> Option<&str> {
+        let started = self.started.iter().find(|(n, ..)| n == name).map(|(_, v, _)| v);
+        started.or_else(|| self.file.global.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| v))?.as_deref()
+    }
+
+    /// How long an idle model stays where it has no time of its own. (In `glyd code`'s service, until its room is needed.)
+    fn keep_alive(&self) -> Option<Duration> {
+        let usual = if self.agent { None } else { Some(DEFAULT_KEEP_ALIVE) };
+        self.of_the_service("keep-alive").and_then(|v| parse_duration(v).ok()).unwrap_or(usual)
+    }
+
+    /// How many models are held at once.
+    fn max_loaded(&self) -> usize {
+        self.of_the_service("max-loaded").and_then(|v| v.parse().ok()).unwrap_or(self.usual_max)
     }
 
     /// The variant `name` names, where there is one.
@@ -1077,6 +1123,10 @@ pub trait Launcher: Send + Sync {
     /// made by `glyd fit` in a short-lived program that allocates nothing (llama.cpp's router measures a model the same way before its first load). None:
     /// no plan (a family the planner only estimates, a computer with no GPU, a stand-in that has none).
     fn plan(&self, _spec: &Spec, _room: u64) -> Option<Need> {
+        None
+    }
+    /// What `glyd fit --json` says of `spec` as `start` would load it, with `room` bytes of the GPU's memory free (none: what is). None: no plan.
+    fn says(&self, _spec: &Spec, _room: Option<u64>) -> Option<serde_json::Value> {
         None
     }
     /// The weight files `spec`'s server reads when it loads, with their sizes: what the service holds in the computer's memory while the model sleeps
@@ -1255,6 +1305,11 @@ impl Processes {
     }
 }
 
+/// The plan in what `glyd fit --json` printed: its last line that is one.
+pub(crate) fn said_plan(out: &str) -> Option<serde_json::Value> {
+    out.lines().rev().find(|l| l.trim_start().starts_with('{')).and_then(|l| serde_json::from_str(l).ok())
+}
+
 /// How long a plan made before a load may take (`Processes::plan`): past it the load goes ahead as if there were none.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1367,6 +1422,10 @@ fn why_in_a_line(why: &str) -> String {
 }
 
 impl Launcher for Processes {
+    fn says(&self, spec: &Spec, room: Option<u64>) -> Option<serde_json::Value> {
+        said_plan(&Processes::run_fit(spec, room)?)
+    }
+
     fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
         weight_files(&crate::hub::hub_cache(), &store::packed_root(), spec)
     }
@@ -1590,6 +1649,12 @@ struct State {
     wakes: u64,
     wake_secs: f64,
     wake_last: Option<f64>,
+    /// The models that are unloaded once their replies have ended, by their keys, to be loaded again with other settings (`Pool::take_settings`).
+    stale: HashSet<String>,
+    /// What a model has of its own by the settings as they are now, by its key: a request that came before a change of them loads it with these.
+    fresh: std::collections::HashMap<String, Own>,
+    /// How long each model took to load the last time, in seconds.
+    load_secs: std::collections::HashMap<String, f64>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
     seen: std::collections::HashMap<String, (Instant, Seen)>,
 }
@@ -1673,6 +1738,8 @@ pub struct Pool {
     state: Mutex<State>,
     changed: Condvar,
     cfg: Config,
+    /// `Config::keep_alive` and `Config::max_loaded` as they are now (`Pool::set_limits`).
+    limits: Mutex<(Option<Duration>, usize)>,
     started: Instant,
     /// Each change of a model's state is said here (`GET /v1/glyd/events`).
     pub events: Arc<Events>,
@@ -1716,6 +1783,7 @@ impl Pool {
             probe,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            limits: Mutex::new((cfg.keep_alive, cfg.max_loaded)),
             cfg,
             started: Instant::now(),
             events: Arc::default(),
@@ -1856,6 +1924,7 @@ impl Pool {
 
     fn acquire_as(&self, spec: &Spec, load: bool) -> Result<Lease, (u16, String)> {
         let key = spec.arg.clone();
+        let mut own = spec.clone();
         let mut st = self.lock();
         // (whether this request is counted among those that wait for their model: `Config::max_queue`)
         let mut queued = false;
@@ -1863,6 +1932,14 @@ impl Pool {
             if st.held_out.contains(repo_of_key(&key)) {
                 st.pending -= queued as usize;
                 return Err((409, format!("{} is being deleted", spec.name)));
+            }
+            if st.stale.contains(&key) {
+                // (it goes with its last reply: this request is for the model as it is loaded then)
+                if st.entries.iter_mut().any(|e| e.spec.arg == key && e.handle.alive()) {
+                    st = self.changed.wait_timeout(st, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+                    continue;
+                }
+                st.stale.remove(&key);
             }
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) {
                 if st.entries[i].handle.alive() {
@@ -1899,11 +1976,15 @@ impl Pool {
             st.loading.insert(key.clone());
             break;
         }
+        if let Some(now) = st.fresh.get(&key) {
+            own.own = now.clone();
+        }
+        let spec = &own;
         // room: the least recently used idle models out while the pool is full
         let mut stopped = Vec::new();
         let wait_until = Instant::now() + self.cfg.wait_for_room;
         // (models being loaded count too: two different models that arrive together must not both pass for the last place)
-        while st.entries.len() + st.loading.len() > self.cfg.max_loaded.max(1) {
+        while st.entries.len() + st.loading.len() > self.limits().1.max(1) {
             let view = view(&st);
             match victim(&view) {
                 Some(i) => stopped.push(st.entries.remove(i)),
@@ -2040,6 +2121,7 @@ impl Pool {
                         st.footprints.insert(key.clone(), b - a);
                     }
                 }
+                st.load_secs.insert(key.clone(), t0.elapsed().as_secs_f64());
                 st.leases += 1;
                 let id = st.leases;
                 let warm = free_before.map(|b| (b, moves));
@@ -2149,7 +2231,8 @@ impl Pool {
             let mut st = self.lock();
             let mut gone = None;
             let (moves, loading) = (self.moves.load(std::sync::atomic::Ordering::SeqCst), !st.loading.is_empty());
-            if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key) {
+            // (a model that was loaded again since is another entry, which has not this request)
+            if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key && e.open.iter().any(|x| x.0 == lease.id)) {
                 let e = &mut st.entries[i];
                 e.in_flight = e.in_flight.saturating_sub(1);
                 e.open.retain(|x| x.0 != lease.id);
@@ -2168,8 +2251,14 @@ impl Pool {
                 }
                 // (a request that says 0 has its model unloaded as it ends; a keep-alive of 0 from elsewhere is the reaper's, at its next look)
                 let now_out = keep == Keep::For(Some(Duration::ZERO)) && st.entries[i].in_flight == 0 && !st.pinned(&st.entries[i]);
-                if now_out {
+                let stale = st.entries[i].in_flight == 0 && st.stale.remove(&lease.key);
+                if now_out || stale {
                     gone = Some(st.entries.remove(i));
+                }
+                if stale {
+                    drop(st);
+                    self.go_for_good(gone.take());
+                    return;
                 }
             }
             self.changed.notify_all();
@@ -2191,10 +2280,98 @@ impl Pool {
         }
     }
 
+    fn limits(&self) -> (Option<Duration>, usize) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The keep-alive of a model with none of its own, and how many are held at once, from now on.
+    fn set_limits(&self, keep_alive: Option<Duration>, max_loaded: usize) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = (keep_alive, max_loaded);
+        self.changed.notify_all();
+    }
+
+    /// A model that left the pool to be loaded again with other settings, stopped: what it took of the memory says nothing of the next load.
+    fn go_for_good(&self, gone: Option<Entry>) {
+        let Some(e) = gone else { return self.changed.notify_all() };
+        let key = e.spec.arg.clone();
+        {
+            let mut st = self.lock();
+            // (a request for it waits until it has ended)
+            st.loading.insert(key.clone());
+            st.footprints.remove(&key);
+            st.planned.remove(&key);
+        }
+        self.stop_all(vec![e], "unloaded", serde_json::json!({"reason": "settings"}));
+        self.lock().loading.remove(&key);
+        self.changed.notify_all();
+    }
+
+    /// The settings have changed: `own_of` says what a model has of its own now, by its key. What needs no load holds for the loaded ones at once; the one named in
+    /// `again` is unloaded, when its replies have ended or now, and the next request for it loads it with the new ones.
+    fn take_settings(&self, own_of: &dyn Fn(&str) -> Own, again: Option<(&str, settings::Moment)>) {
+        let gone = {
+            let mut st = self.lock();
+            // (a variant's own server and a replica have more in their flags than a section says: they keep them until they are loaded again)
+            let keys: Vec<String> = st.entries.iter().map(|e| e.spec.arg.clone()).chain(st.fresh.keys().cloned()).filter(|k| !k.contains('@')).collect();
+            for key in keys {
+                let own = own_of(&key);
+                for e in st.entries.iter_mut().filter(|e| e.spec.arg == key) {
+                    (e.spec.own.keep_alive, e.spec.own.pin) = (own.keep_alive, own.pin);
+                }
+                st.fresh.insert(key, own);
+            }
+            let at = again.and_then(|(key, when)| Some((st.entries.iter().position(|e| e.spec.arg == key)?, when)));
+            // (a sleeping model holds files alone, which stay as they are)
+            match at {
+                Some((i, when)) if st.entries[i].in_flight == 0 || when == settings::Moment::Now => Some(st.entries.remove(i)),
+                Some((i, _)) => {
+                    let key = st.entries[i].spec.arg.clone();
+                    st.stale.insert(key);
+                    None
+                }
+                None => None,
+            }
+        };
+        self.go_for_good(gone);
+    }
+
+    /// The port of the loaded model with this key.
+    fn port_of(&self, key: &str) -> Option<u16> {
+        self.lock().entries.iter().find(|e| e.spec.arg == key).map(|e| e.handle.port())
+    }
+
+    fn in_flight(&self, key: &str) -> usize {
+        self.lock().entries.iter().filter(|e| e.spec.arg == key).map(|e| e.in_flight).sum()
+    }
+
+    /// The seconds that the model with this key took to load the last time, where it was loaded here since the service began.
+    fn last_load(&self, key: &str) -> Option<f64> {
+        self.lock().load_secs.get(key).copied()
+    }
+
+    /// `glyd service pin`'s word on the model with this key, where there is one.
+    fn pin_set(&self, key: &str) -> Option<bool> {
+        self.lock().pins.get(key).copied()
+    }
+
+    fn pin_unset(&self, key: &str) {
+        self.lock().pins.remove(key);
+        self.changed.notify_all();
+    }
+
+    /// The bytes of the GPU's memory that a load of the model with this key finds: what is free, what it holds itself, and what the idle models give back. None: a
+    /// computer whose GPU is not read.
+    fn room_without_idle(&self, key: &str) -> Option<u64> {
+        let free = self.probe.free_bytes()?;
+        let st = self.lock();
+        let gives = view(&st).into_iter().zip(&st.entries).filter(|((_, busy), e)| *busy == 0 || e.spec.arg == key);
+        Some(free + gives.map(|(_, e)| st.footprints.get(&e.spec.arg).copied().unwrap_or(0)).sum::<u64>())
+    }
+
     /// How long a loaded model stays when idle (None: no end): what its last request set (`keep_alive`), else its section of the config file's, else the service's.
     /// A pinned model has no end (`State::pinned`), whatever this says.
     fn keep_alive_of(&self, e: &Entry) -> Option<Duration> {
-        e.keep.unwrap_or_else(|| e.spec.own.keep_alive.unwrap_or(self.cfg.keep_alive))
+        e.keep.unwrap_or_else(|| e.spec.own.keep_alive.unwrap_or(self.limits().0))
     }
 
     /// Pins a model (`on`) or unpins it, by its key (`Spec::arg`), for as long as the service runs: a pinned model is not unloaded when idle, nor to make room
@@ -2318,7 +2495,7 @@ impl Pool {
             .collect();
         serde_json::json!({
             "service": "glyd", "version": env!("CARGO_PKG_VERSION"), "port": port, "up_secs": self.started.elapsed().as_secs(),
-            "keep_alive_secs": self.cfg.keep_alive.map(|k| k.as_secs()), "max_loaded": self.cfg.max_loaded, "gpu_free_bytes": self.probe.free_bytes(), "models": models,
+            "keep_alive_secs": self.limits().0.map(|k| k.as_secs()), "max_loaded": self.limits().1, "gpu_free_bytes": self.probe.free_bytes(), "models": models,
             "sleep_memory_bytes": self.sleep_budget,
             "wakes": st.wakes, "wake_secs_total": st.wake_secs, "last_wake_secs": st.wake_last,
             "sleeping": st.sleeping.iter().map(|s| serde_json::json!({
@@ -2957,8 +3134,10 @@ struct Server {
     /// The models downloaded (the Hub's cache; a test's are given).
     local: Box<dyn Fn() -> Vec<models::Local> + Send + Sync>,
     key: Option<String>,
-    /// What the service was started with for its models: the config file's sections, under its own flags.
-    models: Models,
+    /// What the service has for its models: the config file's sections, under its own flags. Another once a setting was changed (`settings`).
+    models: std::sync::RwLock<Arc<Models>>,
+    /// Held while a setting is changed.
+    saving: Mutex<()>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -2981,6 +3160,9 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod settings;
+pub(crate) use settings::PATH as SETTINGS;
+
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
 /// comes from this computer's own address unless the operator allowed others.
 fn manage_route(method: &str, path: &str) -> bool {
@@ -2997,6 +3179,7 @@ fn manage_route(method: &str, path: &str) -> bool {
                 | "/v1/glyd/pull"
                 | "/v1/glyd/delete"
                 | WINDOW
+                | SETTINGS
                 | "/api/pull"
                 | "/api/create"
                 | "/api/copy"
@@ -3262,6 +3445,11 @@ impl Server {
         o
     }
 
+    /// The settings of the models as they are now.
+    fn models(&self) -> Arc<Models> {
+        self.models.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Whether a control request carries the MAC of this account's secret, for this port, this request and a time within a minute.
     fn control_ok(&self, req: &Request, path: &str) -> bool {
         mac_ok(&self.secret, self.port, &req.method, path, &req.body, req.header("x-glyd-auth"))
@@ -3271,12 +3459,12 @@ impl Server {
         let local = (self.local)();
         let loaded = self.pool.loaded();
         // (each model's state: loaded, loading or unloaded, by the key the service loads it under; a variant's is its own server's, its base's where it has none)
-        let status = |id: &str| match self.models.spec(id, &self.manifest, &local, &crate::config::ident) {
+        let status = |id: &str| match self.models().spec(id, &self.manifest, &local, &crate::config::ident) {
             Ok(sp) => self.pool.status(&sp.arg),
             Err(_) if loaded.iter().any(|n| n == id) => "loaded",
             Err(_) => "unloaded",
         };
-        let key_of = |id: &str| self.models.spec(id, &self.manifest, &local, &crate::config::ident).ok().map(|s| s.arg);
+        let key_of = |id: &str| self.models().spec(id, &self.manifest, &local, &crate::config::ident).ok().map(|s| s.arg);
         let ids = listed(&local, &self.pool.loaded_as(), &key_of);
         // (each downloaded model with the license its card states, #243: null where no card of it is here, or for a model that is not one of the store's)
         let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
@@ -3289,8 +3477,8 @@ impl Server {
             data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true, "status": status(&v.name)}));
         }
         // (the config file's `default_model`, which a request that names none gets: said on its line, under whichever of its names the line has)
-        if let Some(name) = &self.models.file.default_model {
-            let arg = |n: &str| self.models.spec(n, &self.manifest, &local, &crate::config::ident).ok().map(|s| (s.arg, s.variant.map(|v| v.name)));
+        if let Some(name) = &self.models().file.default_model {
+            let arg = |n: &str| self.models().spec(n, &self.manifest, &local, &crate::config::ident).ok().map(|s| (s.arg, s.variant.map(|v| v.name)));
             let want = arg(name);
             if let Some(d) = data.iter_mut().find(|d| want.is_some() && d["id"].as_str().and_then(arg) == want) {
                 d["default"] = true.into();
@@ -3301,7 +3489,7 @@ impl Server {
 
     /// The variants the service has (none where it keeps none).
     fn variants(&self) -> Vec<crate::variant::Variant> {
-        self.models.variants.as_deref().map_or(Vec::new(), |d| crate::variant::list_in(d, &self.manifest))
+        self.models().variants.as_deref().map_or(Vec::new(), |d| crate::variant::list_in(d, &self.manifest))
     }
 
     /// `GET /api/tags` as Ollama's API has it: the downloaded models by the names a request takes, and the variants, each with its base as `parent_model` and
@@ -3322,14 +3510,14 @@ impl Server {
     /// `POST /api/create` (`{"model": NAME, "from": BASE, "system", "template", "parameters", "messages", "license"}`, or an older client's `modelfile`): the
     /// variant NAME kept, over a model that is downloaded. A field Glyd does not take is named in the refusal.
     fn create(&self, s: &mut Stream, req: &Request) {
-        let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
+        let Some(dir) = self.models().variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let name = asked_name(&req.body);
         let made = crate::variant::from_create(&v).map_err(|e| (400, e)).and_then(|mut x| {
             x.name = name.clone();
             // (over a model that is here, as Ollama's create is: a request for the variant then loads it)
             let local = (self.local)();
-            Models { variants: None, ..self.models.clone() }.spec(&x.from, &self.manifest, &local, &crate::config::ident)?;
+            Models { variants: None, ..(*self.models()).clone() }.spec(&x.from, &self.manifest, &local, &crate::config::ident)?;
             crate::variant::save_in(&dir, &x, &self.manifest).map_err(|e| (400, e))?;
             Ok(x)
         });
@@ -3349,7 +3537,7 @@ impl Server {
 
     /// `POST /api/copy` (`{"source": A, "destination": B}`): `variant::copy_in`, a copy of a variant or a variant over a model with nothing of its own.
     fn copy(&self, s: &mut Stream, req: &Request) {
-        let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
+        let Some(dir) = self.models().variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let (Some(src), Some(dst)) = (v["source"].as_str(), v["destination"].as_str()) else {
             return ollama_error(s, 400, "source and destination are required");
@@ -3368,7 +3556,7 @@ impl Server {
 
     /// The variant or the downloaded model a name stands for (None: neither).
     fn variant_or_local(&self, name: &str) -> Option<Spec> {
-        self.models.spec(name, &self.manifest, &(self.local)(), &crate::config::ident).ok()
+        self.models().spec(name, &self.manifest, &(self.local)(), &crate::config::ident).ok()
     }
 
     /// `POST /api/show` of a variant: its base's answer (loaded for it, as any `/api/show` through the service is), with the variant's Modelfile, its
@@ -3613,7 +3801,7 @@ impl Server {
         let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let name = asked_name(&req.body);
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
-        if let Some(dir) = &self.models.variants {
+        if let Some(dir) = &self.models().variants {
             if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
                 self.pool.unload(Some(&x.name));
                 crate::variant::remove_in(dir, &name, &self.manifest);
@@ -3840,7 +4028,8 @@ impl Server {
         if manage_route(&req.method, &path) || abort_all {
             let ollama = path.starts_with("/api/");
             let say = |s: &mut Stream, why: &str| if ollama { ollama_error(s, 403, why) } else { error(s, 403, why) };
-            if let Some(why) = manage_refusal(peer, self.admin.remote) {
+            // (the settings are changed from this computer, whatever else the operator allowed others)
+            if let Some(why) = manage_refusal(peer, self.admin.remote && path != SETTINGS) {
                 return say(&mut s, &why);
             }
             if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull {
@@ -3929,7 +4118,7 @@ impl Server {
             ("POST", "/v1/glyd/sleep") => {
                 // (a loaded model put to sleep now: `glyd service sleep MODEL`)
                 let local = (self.local)();
-                let spec = match self.models.spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
+                let spec = match self.models().spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
@@ -3948,7 +4137,7 @@ impl Server {
                     Err(why) => return error(&mut s, 400, &why),
                 };
                 let local = (self.local)();
-                let spec = match self.models.spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
+                let spec = match self.models().spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
@@ -3997,6 +4186,7 @@ impl Server {
                     w.left();
                 }
             },
+            ("POST", SETTINGS) => self.settings(&mut s, &req.body),
             ("POST", "/v1/glyd/pin") => {
                 // (a model pinned, or unpinned, while the service runs: `glyd service pin MODEL`, `glyd service unpin MODEL`)
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
@@ -4004,7 +4194,7 @@ impl Server {
                     return error(&mut s, 400, "\"model\": a downloaded model's name, and \"pin\": true or false");
                 };
                 let local = (self.local)();
-                match self.models.spec(name, &self.manifest, &local, &crate::config::ident) {
+                match self.models().spec(name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => {
                         self.pool.pin(&sp.arg, on);
                         let body = serde_json::json!({"model": sp.name, "pinned": on, "loaded": self.pool.is_loaded(&sp.arg)});
@@ -4046,9 +4236,9 @@ impl Server {
                     crate::server::speech::PATHS.contains(&p).then(of).flatten().filter(|m| !m.is_empty())
                 });
                 // (a request that names none is the default model's, where the config file has one)
-                let name = name.or_else(|| self.models.file.default_model.clone()).unwrap_or_default();
+                let name = name.or_else(|| self.models().file.default_model.clone()).unwrap_or_default();
                 let local = (self.local)();
-                let spec = match self.models.spec(&name, &self.manifest, &local, &crate::config::ident) {
+                let spec = match self.models().spec(&name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
                     Err((code, why)) => return error_for(&mut s, p, code, &why),
                 };
@@ -4098,7 +4288,7 @@ impl Server {
                 if let Some(name) = named {
                     let local = (self.local)();
                     return match self
-                        .models
+                        .models()
                         .spec(&name, &self.manifest, &local, &crate::config::ident)
                         .and_then(|sp| self.pool.acquire_asked(&sp, autoload_of(query)))
                     {
@@ -4210,6 +4400,20 @@ pub(crate) trait More: Send + Sync {
 /// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s).
 pub(crate) const MORE: &str = "/v1/glyd/more";
 
+/// Where the program at a `Way` asks for the key of its screen, once.
+pub(crate) const SCREEN: &str = "/v1/glyd/screen";
+
+/// The header that has that key.
+const SCREEN_KEY: &str = "x-glyd-screen";
+
+/// What a `Way` gives the program that shows Glyd's settings to the person: a key for `SETTINGS`. It is given out once, to the first request on the way if that asks
+/// for it, which is before the program has started anything of its own, so that what it starts later (a shell, a tool server) never has it: it is in no environment,
+/// on no command line and in no file.
+struct Screen {
+    key: String,
+    offered: std::sync::atomic::AtomicBool,
+}
+
 /// Every request on `l` answered with the error `code` in the words `why`, for as long as this process runs.
 pub(crate) fn answer_all(l: &TcpListener, code: u16, why: &str) {
     loop {
@@ -4235,14 +4439,16 @@ struct Towards {
     key: Option<String>,
     own: Option<String>,
     more: Option<Arc<dyn More>>,
+    screen: Option<Screen>,
 }
 
 impl Way {
-    /// (`more`: a service's alone, which has a model once it is downloaded)
-    pub(crate) fn open(port: u16, role: Role, secret: &str, key: Option<&str>, more: Option<Arc<dyn More>>) -> std::io::Result<Way> {
+    /// (`more`: a service's alone, which has a model once it is downloaded; `screen`: its program has one, for a person)
+    pub(crate) fn open(port: u16, role: Role, secret: &str, key: Option<&str>, more: Option<Arc<dyn More>>, screen: bool) -> std::io::Result<Way> {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
-        let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more });
+        let screen = screen.then(|| Screen { key: random_hex(32), offered: true.into() });
+        let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
             match l.accept() {
@@ -4270,6 +4476,31 @@ impl Towards {
             return error(&mut client, 401, "this address is for the program that glyd code opened, and the request has not its key");
         }
         let mut lines = self.key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+        let path = req.path.split('?').next().unwrap_or("").to_string();
+        let offered = self.screen.as_ref().is_some_and(|s| s.offered.swap(false, std::sync::atomic::Ordering::SeqCst));
+        if path == SCREEN {
+            return match self.screen.as_ref().filter(|_| offered && req.method == "POST") {
+                Some(s) => respond(&mut client, 200, "application/json", &serde_json::json!({"key": s.key}).to_string()),
+                None => error(&mut client, 403, "the key of the screen was given out already, or there is no screen"),
+            };
+        }
+        if path == SETTINGS {
+            if !self.screen.as_ref().is_some_and(|s| key_ok(&Some(s.key.clone()), req.header(SCREEN_KEY).map(|k| format!("Bearer {k}")).as_deref())) {
+                return error(
+                    &mut client,
+                    403,
+                    "Glyd's settings are the person's to change, on the screen of Glyd Code or with glyd config set in a terminal of their own",
+                );
+            }
+            if !matches!(self.role, Role::Service) {
+                let why = "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.";
+                return error(&mut client, 409, why);
+            }
+            // (signed here, as below: the program has not the account's secret)
+            req.path = path;
+            let auth = control_auth(&self.secret, self.port, "POST", &req.path, &String::from_utf8_lossy(&req.body), now_secs());
+            lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
+        }
         if let Some(more) = self.more.as_ref().filter(|_| req.path == MORE) {
             if req.method != "POST" {
                 return respond(&mut client, 200, "application/json", &more.clone().list().to_string());
@@ -4289,7 +4520,7 @@ impl Towards {
             Ok(up) => up,
             Err(e) => return error(&mut client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", self.port))),
         };
-        if write_on(&mut up, &req, self.port, &lines, &["authorization", "x-glyd-auth"]).is_err() {
+        if write_on(&mut up, &req, self.port, &lines, &["authorization", "x-glyd-auth", SCREEN_KEY]).is_err() {
             return error(&mut client, 502, &format!("the model does not answer: Glyd's server on port {} closed the connection", self.port));
         }
         let gone = client.tcp().try_clone().and_then(|c| Ok((c, up.try_clone()?)));
@@ -4722,7 +4953,8 @@ fn serve_with(
         manifest,
         local,
         key,
-        models,
+        models: std::sync::RwLock::new(Arc::new(models)),
+        saving: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),
@@ -4738,9 +4970,9 @@ fn serve_with(
     // like any other, unloaded when idle unless pinned)
     let first = sv.clone();
     std::thread::spawn(move || {
-        for name in first.models.file.on_startup() {
+        for name in first.models().file.on_startup() {
             let local = (first.local)();
-            match first.models.spec(&name, &first.manifest, &local, &crate::config::ident).and_then(|sp| first.pool.acquire(&sp)) {
+            match first.models().spec(&name, &first.manifest, &local, &crate::config::ident).and_then(|sp| first.pool.acquire(&sp)) {
                 Ok(lease) => first.pool.release(lease),
                 Err((_, why)) => eprintln!("glyd service: load_on_startup {name}: {why}"),
             }
@@ -4853,10 +5085,10 @@ pub fn run(a: &Args) -> i32 {
             FreeConsole();
         }
     }
-    let (keep_alive, max_loaded) = match (
-        a.flag("keep-alive").map_or(Ok(Some(DEFAULT_KEEP_ALIVE)), parse_duration),
-        a.num("max-loaded", if NvidiaSmi.free_bytes().is_some() { MAX_LOADED_BY_MEMORY } else { DEFAULT_MAX_LOADED }),
-    ) {
+    let usual_max = if NvidiaSmi.free_bytes().is_some() { MAX_LOADED_BY_MEMORY } else { DEFAULT_MAX_LOADED };
+    // (a model that an agent works on stays until its room is needed)
+    let usual_keep = if for_agent { None } else { Some(DEFAULT_KEEP_ALIVE) };
+    let (keep_alive, max_loaded) = match (a.flag("keep-alive").map_or(Ok(usual_keep), parse_duration), a.num("max-loaded", usual_max)) {
         (Ok(k), Ok(m)) => (k, m),
         (Err(e), _) => {
             eprintln!("glyd service: --keep-alive {e}");
@@ -4913,9 +5145,9 @@ pub fn run(a: &Args) -> i32 {
     // (and each model's section of the config file, for the same)
     let mut models = Models::of(crate::config::current(), a);
     crate::own_folder::of_the_file(&mut models.file);
+    models.usual_max = usual_max;
     if for_agent {
-        // (it is started for one model, not for those a service of every day begins with)
-        models.file.models.iter_mut().for_each(|m| m.load_on_startup = None);
+        models.for_an_agent();
     }
     if let Err(why) = models.check(&crate::config::ident) {
         eprintln!("glyd service: {why}");
@@ -6861,8 +7093,10 @@ pub(crate) mod tests {
         }
     }
 
-    struct Fakes {
-        log: Arc<Mutex<Vec<String>>>,
+    pub(super) struct Fakes {
+        /// The tokens that all of a model's requests at once have room for (`Launcher::says`); none: no plan.
+        pub(super) room: AtomicUsize,
+        pub(super) log: Arc<Mutex<Vec<String>>>,
         starts: AtomicUsize,
         fail_when_more_than: Option<usize>,
         live: Arc<AtomicUsize>,
@@ -6870,12 +7104,27 @@ pub(crate) mod tests {
     }
 
     impl Fakes {
-        fn new() -> Arc<Fakes> {
-            Arc::new(Fakes { log: Arc::default(), starts: AtomicUsize::new(0), fail_when_more_than: None, live: Arc::default(), delay: Duration::ZERO })
+        pub(super) fn new() -> Arc<Fakes> {
+            Arc::new(Fakes {
+                room: AtomicUsize::new(0),
+                log: Arc::default(),
+                starts: AtomicUsize::new(0),
+                fail_when_more_than: None,
+                live: Arc::default(),
+                delay: Duration::ZERO,
+            })
         }
     }
 
     impl Launcher for Arc<Fakes> {
+        /// A model that reads 65,536 tokens, and as many of them as there is room for.
+        fn says(&self, spec: &Spec, _room: Option<u64>) -> Option<serde_json::Value> {
+            let users = spec.own.flags.iter().find(|(f, _)| f == "users").and_then(|(_, v)| v.as_deref()?.parse().ok()).unwrap_or(1);
+            let wanted = context_of(spec).unwrap_or(8192);
+            let room = Some(self.room.load(Ordering::SeqCst)).filter(|r| *r > 0 && wanted <= 65_536)?;
+            let context = wanted.min(room / users);
+            Some(serde_json::json!({"model_context": 65_536, "degrade": {"loads": context >= 512, "context": context, "steps": []}}))
+        }
         fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
             std::thread::sleep(self.delay);
             // (a load that would not fit: it fails while more than this many are loaded)
@@ -7054,7 +7303,7 @@ pub(crate) mod tests {
         );
         assert_eq!(models.own("a/z", &id), Own { flags: y.flags, ..Own::default() });
         // the service's own flag, or its variable, goes over the file for every model
-        let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true, variants: None };
+        let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true, ..Models::default() };
         let x = fixed.own("a/x:wren", &id);
         let context = x.flags.iter().find(|f| f.0 == "context").cloned();
         assert_eq!((context, x.keep_alive, x.pin), (Some(("context".to_string(), Some("4096".to_string()))), None, true));
@@ -7945,7 +8194,7 @@ pub(crate) mod tests {
     }
 
     /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
-    fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
+    pub(super) fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
         live_tls(f, keep, key, local_only, models, None, crate::server::Times::default())
     }
 
@@ -8476,7 +8725,7 @@ pub(crate) mod tests {
         assert_eq!(ask("long").0, 200);
         assert_eq!(f.starts.load(Ordering::SeqCst), 2);
         assert!(f.log.lock().unwrap().contains(&"start a/x@long".to_string()));
-        let spec = sv.models.spec("long", &m, &(sv.local)(), &crate::config::ident).unwrap();
+        let spec = sv.models().spec("long", &m, &(sv.local)(), &crate::config::ident).unwrap();
         assert_eq!(Processes::words(&spec)[1..], ["a/x", "--port", "0", "--config", "none", "--context", "2048"]);
         for (body, says) in [
             (r#"{"model":"b","from":"a/x","files":{"m.gguf":"sha256:00"}}"#, "files:"),
@@ -10216,7 +10465,7 @@ mod way_tests {
     #[test]
     fn a_way_takes_its_own_key_alone_and_gives_the_server_the_servers() {
         let (port, asked) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body].concat()).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", Some("sk-server"), None).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", Some("sk-server"), None, false).unwrap();
         assert!(way.port != port && way.key.len() == 64);
         assert!(text_of(ask(&way, &way.key, b"words")).ends_with("\r\n\r\nwords"));
         // the server is given its own key and not the way's, and the program's other headers as they are
@@ -10230,7 +10479,7 @@ mod way_tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
         // a server that asks for no key is given none
         let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", None, None).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
         text_of(ask(&way, &way.key, b""));
         assert!(!asked.lock().unwrap()[0].contains("Authorization"), "{:?}", asked.lock().unwrap());
     }
@@ -10278,7 +10527,7 @@ mod way_tests {
             s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
             text_of(s)
         };
-        let way = Way::open(port, Role::Service, "mine", None, Some(Arc::new(Two))).unwrap();
+        let way = Way::open(port, Role::Service, "mine", None, Some(Arc::new(Two)), false).unwrap();
         assert!(to(&way, &way.key, "GET", "").ends_with(r#"{"data":[{"id":"one:8b:linnet"}]}"#));
         let refused = to(&way, &way.key, "POST", r#"{"model":"two:70b"}"#);
         assert!(refused.starts_with("HTTP/1.1 404 ") && refused.contains("none of the list"), "{refused}");
@@ -10288,9 +10537,43 @@ mod way_tests {
         assert!(to(&way, &way.key, "POST", r#"{"model":"one:8b:linnet","from":"elsewhere"}"#).ends_with("{\"status\":\"success\"}\n"));
         assert_eq!(*asked.lock().unwrap(), [r#"POST /v1/glyd/pull true {"model":"one:8b:linnet","stream":true}"#]);
         // with no list of its own the request is the server's to answer
-        let way = Way::open(port, Role::Service, "mine", None, None).unwrap();
+        let way = Way::open(port, Role::Service, "mine", None, None, false).unwrap();
         to(&way, &way.key, "GET", "");
         assert_eq!(asked.lock().unwrap()[1], format!("GET {MORE} false "));
+    }
+
+    /// The key of the screen: given out once, to the first request on a way whose program has a screen, if that asks for it; and Glyd's settings to who has it.
+    #[test]
+    fn a_way_gives_its_screens_key_once_and_to_the_first() {
+        let to = |way: &Way, path: &str, screen: &str, body: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {}\r\nX-Glyd-Screen: {screen}\r\n", way.key);
+            s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            text_of(s)
+        };
+        let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
+        let way = Way::open(port, Role::Serve, "mine", None, None, true).unwrap();
+        let said = to(&way, SCREEN, "", "{}");
+        let v: serde_json::Value = serde_json::from_str(said.rsplit("\r\n\r\n").next().unwrap()).unwrap();
+        let key = v["key"].as_str().unwrap().to_string();
+        assert!(key.len() == 64 && key != way.key);
+        for _ in 0..2 {
+            let again = to(&way, SCREEN, "", "{}");
+            assert!(again.starts_with("HTTP/1.1 403 ") && !again.contains(&key), "{again}");
+        }
+        for wrong in ["", &way.key, &key[1..]] {
+            assert!(to(&way, SETTINGS, wrong, "{}").starts_with("HTTP/1.1 403 "), "{wrong}");
+        }
+        // (a server of one model has read its settings as it started)
+        assert!(to(&way, SETTINGS, &key, "{}").starts_with("HTTP/1.1 409 "));
+        assert!(asked.lock().unwrap().is_empty());
+        // a program that asked for something else first, and one that has no screen, are given none
+        let late = Way::open(port, Role::Serve, "mine", None, None, true).unwrap();
+        to(&late, "/v1/chat/completions", "", "{}");
+        assert!(to(&late, SCREEN, "", "{}").starts_with("HTTP/1.1 403 "));
+        let none = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
+        assert!(to(&none, SCREEN, "", "{}").starts_with("HTTP/1.1 403 ") && to(&none, SETTINGS, "", "{}").starts_with("HTTP/1.1 403 "));
     }
 
     /// Where `glyd code` has ended, whatever is sent to its address has the one answer.
@@ -10332,7 +10615,7 @@ mod way_tests {
             }
         });
         for (port, role, secret) in [(theirs, Role::Serve, "mine"), (theirs, Role::Service, "another account's"), (any, Role::Serve, "mine")] {
-            let way = Way::open(port, role, secret, Some("sk-server"), None).unwrap();
+            let way = Way::open(port, role, secret, Some("sk-server"), None, false).unwrap();
             let said = text_of(ask(&way, &way.key, b"my words"));
             assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("does not prove this account's secret"), "{said}");
         }
@@ -10341,7 +10624,7 @@ mod way_tests {
         assert!(got.starts_with("GET /health?challenge=") && !got.contains("my words") && !got.contains("sk-server"), "{got}");
         // nothing there at all
         let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let way = Way::open(none, Role::Serve, "mine", None, None).unwrap();
+        let way = Way::open(none, Role::Serve, "mine", None, None, false).unwrap();
         let said = text_of(ask(&way, &way.key, b"my words"));
         assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("the model does not answer"), "{said}");
     }
@@ -10357,7 +10640,7 @@ mod way_tests {
             read.recv_timeout(Duration::from_secs(20)).expect("the first part did not come while the second was not written");
             s.write_all(b"data: two\n\n").unwrap();
         });
-        let way = Way::open(port, Role::Serve, "mine", None, None).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
         let mut s = ask(&way, &way.key, b"words");
         let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
         while !said.ends_with(b"one\n\n") {
@@ -10379,7 +10662,7 @@ mod way_tests {
             come.send(()).unwrap();
             told.send(matches!(s.read(&mut [0u8; 1]), Ok(0))).unwrap();
         });
-        let way = Way::open(port, Role::Serve, "mine", None, None).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
         let s = ask(&way, &way.key, b"words");
         there.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(left.recv_timeout(Duration::from_millis(200)).is_err(), "the server was left while the program waited");
@@ -10392,7 +10675,7 @@ mod way_tests {
         let picture: Vec<u8> = (0..20u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         // (the answer: what came, twice)
         let (port, _) = proving("mine", |mut s, req| s.write_all(&[OK, &req.body, &req.body].concat()).unwrap());
-        let way = Way::open(port, Role::Serve, "mine", None, None).unwrap();
+        let way = Way::open(port, Role::Serve, "mine", None, None, false).unwrap();
         let said = all_of(ask(&way, &way.key, &picture));
         assert!(said[OK.len()..] == [&picture[..], &picture[..]].concat(), "{} bytes of {}", said.len() - OK.len(), 2 * picture.len());
         // and several at once, each its own

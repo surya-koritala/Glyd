@@ -263,6 +263,8 @@ The releases up to v0.43.0 do not have it.
   word is a model's name, whatever folders are here.
 - **More than one window.** A second `glyd code`, in another folder or terminal, works on the model that the first one loaded. It stays until the last of them is
   closed. A window opened with `--context N` has a server of its own.
+- **How long, and for how many.** A model that `glyd code` loads answers two requests at once and stays until its room is needed, unless your settings say otherwise
+  (`users`, `keep_alive`).
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
 - **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
@@ -283,6 +285,19 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, show how Glyd runs the model: its chat length (the context), its
+  level, how many requests it answers at once, drafting, how long it stays loaded, whether it is always loaded, thinking and temperature; below them what holds for
+  all models, and under *More* what matters where several people use one model. Each says what it does, which value holds, where that comes from and what the
+  default is. Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the
+  model has to load again, you are asked first, and it is loaded once the reply that is being written has ended, unless you say now. What you change is kept in
+  Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
+  default* takes it out again. A value that a flag or a variable gave when Glyd was started is shown as such, and cannot be changed there. `glyd config set KEY
+  VALUE`, with `--model NAME` for one model, does the same in a terminal, and has all the other settings too.
+- **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
+  `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command that names that folder or that file, that is `glyd config set` or
+  `unset`, that names one of Glyd Code's own variables, or whose words cannot be read before it runs. In the agent's shells `glyd config set` refuses. A command is
+  judged by its words: what a script or a program does that it starts is not seen, and is asked about only as any other command is. The agent and the plugins you add
+  run as your own account.
 - **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
   *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it

@@ -44,6 +44,13 @@ pub(crate) const LIFELINE: &str = "GLYD_ENDS_WITH_STDIN";
 /// The variable with the key of this session's own address, which OpenCode sends (`service::Way`).
 const WAY_KEY: &str = "GLYD_CODE_KEY";
 
+/// The variable with the address where Glyd Code gets the key of its screen, once (`service::SCREEN`); set where it has a screen. Glyd Code takes it out of its own
+/// environment as it starts.
+const SCREEN_AT: &str = "GLYD_CODE_SCREEN";
+
+/// The variable with what of Glyd's own the agent's tools ask about each time (`kept_apart`).
+const APART: &str = "GLYD_CODE_ASKS";
+
 /// The variable that makes a `glyd code` the process that ends OpenCode when the one that started both is gone (`Guard`): the listener it was given, by its number.
 const GUARD: &str = "GLYD_CODE_GUARD";
 
@@ -183,6 +190,42 @@ fn environment(settings: String, key: &str, ours: Option<String>) -> Vec<(&'stat
         None => env.extend([("OPENCODE_DISABLE_FREE_MODELS", "1".into()), ("OPENCODE_DISABLE_MODELS_FETCH", "1".into())]),
     }
     env
+}
+
+/// What the agent's tools ask the person about every time, whatever was allowed before and with `--auto` too, each as `TOOL:WHAT` with `*` for any text: a change of
+/// one of Glyd's settings files `files`, or of what is in its folder, by the tools that edit files, and a shell command that names either. For an agent that works in
+/// `folder`. (`glyd config set` is told by the program itself, from the words of the command: code/files/packages/core/src/glyd-apart.ts. A command is judged by its
+/// words: a script that it starts, and that reaches the file, is not told from another, as docs/guide/src/tools.md says.)
+fn kept_apart(files: &[PathBuf], folder: &Path) -> Vec<String> {
+    let text = |p: &Path| p.display().to_string().replace('\\', "/");
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let inside = format!("{}/", text(folder));
+    let mut of = Vec::new();
+    // (a link to the file, and the file)
+    for f in files.iter().flat_map(|f| std::iter::once(f.clone()).chain(std::fs::canonicalize(f).ok().filter(|c| c != f))) {
+        let dir = f.parent().unwrap_or(Path::new("/"));
+        // (a folder of Glyd's own is kept whole; a file that the person put elsewhere, alone)
+        let own = name(dir) == "glyd";
+        for p in std::iter::once(text(&f)).chain(own.then(|| format!("{}/*", text(dir)))) {
+            // (inside the folder that the agent works in, a file is named from there)
+            of.extend(p.strip_prefix(&inside).map(|r| format!("edit:{r}")));
+            of.push(format!("edit:{p}"));
+        }
+        if own {
+            of.extend([format!("external_directory:{}", text(dir)), format!("external_directory:{}/*", text(dir))]);
+            of.extend([format!("shell:*glyd/{}*", name(&f)), format!("shell:*{}/glyd*", dir.parent().map(name).unwrap_or_default())]);
+        } else {
+            of.push(format!("shell:*{}*", name(&f)));
+        }
+    }
+    of
+}
+
+/// Glyd's settings files that the agent is kept apart from: the usual one, whether it is there or read or not, and the one that GLYD_CONFIG names (`named`).
+fn settings_files(usual: PathBuf, named: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let named = named.filter(|n| !n.is_empty() && n != "none").map(PathBuf::from);
+    let named = named.map(|n| std::path::absolute(&n).unwrap_or(n)).filter(|n| *n != usual);
+    std::iter::once(usual).chain(named).collect()
 }
 
 // ---- Glyd Code, or the OpenCode that is here -------------------------------------------------------------------------------------------------------------
@@ -1035,6 +1078,11 @@ impl Windows {
     pub(crate) fn json(&self) -> Value {
         self.change(|o| json!({"starter": o.0, "joined": o.1}))
     }
+
+    /// The windows besides one.
+    pub(crate) fn others(&self) -> usize {
+        self.change(|o| (usize::from(o.0) + o.1).saturating_sub(1))
+    }
 }
 
 /// Where the port of the service that the windows of this account share is kept. (It is believed of no program that does not prove the account's secret there.)
@@ -1088,7 +1136,8 @@ fn serve_words(model: &str, context: Option<usize>, users: &str) -> Vec<String> 
     w
 }
 
-const USERS: &str = "2";
+/// The requests that a model of `glyd code` answers at once, where the person has not said how many.
+pub(crate) const USERS: &str = "2";
 /// The users of a server that answers one request at a time (`Start::alone`).
 const ALONE: &str = "1";
 
@@ -1106,6 +1155,14 @@ fn told(start: Start, word: Option<&str>) -> Option<&'static str> {
 /// Whether the step `step` of the plan `v` (`glyd fit`) is taken with no question asked (`plan::taken_for_an_agent`): then it is said instead (`says_where`).
 fn takes(v: &Value, step: &Value) -> bool {
     takes_by(own_word().as_deref(), v, step)
+}
+
+/// Whether the step `step` of the plan `v` is taken with no question by a service, `agent`: the one that `glyd code` starts.
+pub(crate) fn takes_step(agent: bool, v: &Value, step: &Value) -> bool {
+    if agent {
+        return takes(v, step);
+    }
+    step["confirm"] != true || crate::cli::degrade_decision(false, own_word().as_deref(), false) == crate::cli::Degrade::Take
 }
 
 /// `takes`, where the person's own word is `word`: with a `no` of theirs none that is asked about is.
@@ -1306,9 +1363,10 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
     Ok((own, up))
 }
 
-/// The words after `glyd` for a service of this command's own: as `serve_words`, with each model kept until another needs its room.
+/// The words after `glyd` for a service of this command's own. (How long a model stays and how many requests it answers at once are the person's to set: what holds
+/// where they set nothing is `service::Models::for_an_agent`'s and `ForAgent::with`'s.)
 fn service_words(context: Option<usize>) -> Vec<String> {
-    let mut w: Vec<String> = ["service", "--host", "127.0.0.1", "--port", "0", "--keep-alive", "never", "--users", USERS].map(String::from).to_vec();
+    let mut w: Vec<String> = ["service", "--host", "127.0.0.1", "--port", "0"].map(String::from).to_vec();
     w.extend(["--drain-delay", "0", "--drain-timeout", "1"].map(String::from));
     w.extend(["--tls-cert=", "--tls-key=", "--tls-client-ca=", "--tls-client-auth="].map(String::from));
     if let Some(n) = context {
@@ -1327,9 +1385,12 @@ pub(crate) fn not_for_the_agent() -> Option<String> {
 /// else names one (`given_by`), and ending with the service in whatever way that ends.
 pub(crate) struct ForAgent {
     inner: service::Processes,
-    /// What each model was given at its first plan, by its key and the context that was named for it: what it is started with then and again.
-    chosen: std::sync::Mutex<std::collections::HashMap<(String, Option<usize>), Start>>,
+    /// What each model was given at its first plan, by its key and what was set for it: what it is started with then and again.
+    chosen: std::sync::Mutex<std::collections::HashMap<Chosen, Start>>,
 }
+
+/// A model by its key and all that is set for it.
+type Chosen = (String, Vec<(String, Option<String>)>);
 
 impl ForAgent {
     pub(crate) fn new(stop: Duration) -> ForAgent {
@@ -1350,7 +1411,9 @@ impl ForAgent {
             None => given_here(&mut plan),
             Some(n) => plan(None, false).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
         };
-        let given = given.unwrap_or_default();
+        let mut given = given.unwrap_or_default();
+        // (how many at once is what the person said, where they did)
+        given.alone &= !users_named(spec);
         // (a longer context than was asked for may have been taken: the plan of the one that gave it)
         let need = |n: &Option<usize>| service::need_of_fit(said.get(n)?.as_deref()?);
         let took = CONTEXTS.into_iter().map(Some).find(|n| given.context.is_some() && need(n).map(|x| x.context) == given.context).unwrap_or(None);
@@ -1360,9 +1423,8 @@ impl ForAgent {
     /// `spec` with what it is started with.
     fn with(&self, spec: &service::Spec, given: Start) -> service::Spec {
         let mut spec = given.context.map_or_else(|| spec.clone(), |n| service::with_context(spec, n));
-        if given.alone {
-            spec.own.flags.retain(|(f, _)| f != "users");
-            spec.own.flags.push(("users".to_string(), Some(ALONE.to_string())));
+        if !users_named(&spec) {
+            spec.own.flags.push(("users".to_string(), Some(if given.alone { ALONE } else { USERS }.to_string())));
         }
         spec
     }
@@ -1372,9 +1434,14 @@ impl ForAgent {
         service::Processes { degrade: told(given, word), ..self.inner }
     }
 
-    fn chosen(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<(String, Option<usize>), Start>> {
+    fn chosen(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Chosen, Start>> {
         self.chosen.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Whether the person has said how many requests `spec`'s model answers at once.
+fn users_named(spec: &service::Spec) -> bool {
+    spec.own.flags.iter().any(|(f, _)| f == "users")
 }
 
 /// How a line of a service's log begins that its starter shows (`shown_of`).
@@ -1389,18 +1456,23 @@ impl service::Launcher for ForAgent {
     fn plan(&self, spec: &service::Spec, room: u64) -> Option<service::Need> {
         let (given, need) = self.planned(spec, Some(room));
         if need.is_some() {
-            self.chosen().insert((spec.arg.clone(), service::context_of(spec)), given);
+            self.chosen().insert((spec.arg.clone(), spec.own.flags.clone()), given);
         }
         need
     }
 
     fn start(&self, spec: &service::Spec) -> Result<Box<dyn service::Handle>, String> {
-        let known = self.chosen().get(&(spec.arg.clone(), service::context_of(spec))).copied();
+        let known = self.chosen().get(&(spec.arg.clone(), spec.own.flags.clone())).copied();
         let given = known.unwrap_or_else(|| self.planned(spec, None).0);
         if let Some(pace) = given.experts {
             eprintln!("{SHOWN}{}", says_where(&spec.arg, pace));
         }
         self.by(given, own_word().as_deref()).start(&self.with(spec, given))
+    }
+
+    fn says(&self, spec: &service::Spec, room: Option<u64>) -> Option<Value> {
+        let given = self.planned(spec, room).0;
+        service::Processes::run_fit(&self.with(spec, given), room).as_deref().and_then(service::said_plan)
     }
 
     fn files(&self, spec: &service::Spec) -> Vec<(PathBuf, u64)> {
@@ -2089,7 +2161,13 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         let base = format!("http://127.0.0.1:{port}");
         let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, thinks: up.thinks, key: Some(WAY_KEY) };
         let settings = with_others(settings_here(&given), others);
-        Ok(environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[]))))
+        let mut env = environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[])));
+        if agent.ours {
+            // (always: Glyd Code asks about every change where it is not told)
+            let files = settings_files(crate::config::default_path(), std::env::var_os("GLYD_CONFIG"));
+            env.push((APART, json!(kept_apart(&files, &folder)).to_string()));
+        }
+        Ok(env)
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0 };
@@ -2138,7 +2216,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     // (a service has a model once it is downloaded, a server of one model never has another)
     let more = (role == Role::Service && agent.ours)
         .then(|| std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache())) as std::sync::Arc<dyn service::More>);
-    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more)
+    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more, agent.ours && (screen || web))
         .map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
     // (a model that was chosen here is named in the way back to the conversation, as one that the person named; a path is a whole one there)
     let mut named = a.clone();
@@ -2148,6 +2226,9 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let env = env_for(a, &up, &others, way.port, &way.key)?;
     let since = now_ms();
     let mut c = agent.opened(&folder, env.clone());
+    if agent.ours && (screen || web) {
+        c.env(SCREEN_AT, format!("http://127.0.0.1:{}{}", way.port, service::SCREEN));
+    }
     let code = match web {
         true => on_a_page(agent.name(), c, &words, &way.held)?,
         false => {
@@ -2557,17 +2638,17 @@ mod tests {
         assert_eq!(given(8192, 8192, 200_000), start(None, false));
         assert_eq!(given(0, 0, 0), start(None, false));
         // and the service's model is started so
-        let spec = service::Spec {
-            arg: "org/m".into(),
-            own: service::Own { flags: vec![("users".into(), Some("2".into()))], ..Default::default() },
-            ..Default::default()
-        };
+        let spec = service::Spec { arg: "org/m".into(), ..Default::default() };
         let agent = ForAgent::new(Duration::from_secs(1));
         assert_eq!(
             agent.with(&spec, start(Some(TIGHT), true)).own.flags,
             [("context".to_string(), Some("32768".to_string())), ("users".to_string(), Some("1".to_string()))]
         );
-        assert_eq!(agent.with(&spec, start(None, false)).own.flags, spec.own.flags);
+        assert_eq!(agent.with(&spec, start(None, false)).own.flags, [("users".to_string(), Some("2".to_string()))]);
+        // (as many as the person said, where they did)
+        let own = service::Own { flags: vec![("users".into(), Some("4".into()))], ..Default::default() };
+        let said = service::Spec { own, ..spec };
+        assert_eq!(agent.with(&said, start(None, false)).own.flags, said.own.flags);
     }
 
     #[test]
@@ -2625,6 +2706,46 @@ mod tests {
         assert_eq!(by(None), [true, true]);
         assert_eq!(by(Some("yes")), [true, true]);
         assert_eq!((by(Some("no")), by(Some("ask"))), (vec![false, true], vec![false, true]));
+    }
+
+    #[test]
+    fn glyds_settings_are_named_to_the_agent_as_the_persons() {
+        let of = |file: &str, folder: &str| kept_apart(&[file.into()], Path::new(folder));
+        let usual = of("/no/home/.config/glyd/config.toml", "/no/home/work");
+        for one in [
+            "edit:/no/home/.config/glyd/config.toml",
+            "edit:/no/home/.config/glyd/*",
+            "external_directory:/no/home/.config/glyd/*",
+            "shell:*glyd/config.toml*",
+            "shell:*.config/glyd*",
+        ] {
+            assert!(usual.iter().any(|u| u == one), "{one}: {usual:?}");
+        }
+        // a folder that has the file in it names it from there
+        assert!(of("/no/home/.config/glyd/config.toml", "/no/home/.config").contains(&"edit:glyd/config.toml".to_string()));
+        // a file that the person put among others is kept alone
+        let own = of("/no/home/mine.toml", "/no/home/work");
+        assert!(
+            own.contains(&"edit:/no/home/mine.toml".to_string()) && !own.iter().any(|u| u.starts_with("external_directory") || u.contains("/no/home/*")),
+            "{own:?}"
+        );
+    }
+
+    /// The usual place is always among them: where the person named another, named none, or named one that cannot be read.
+    #[test]
+    fn the_usual_settings_file_is_always_kept_apart() {
+        let usual = || PathBuf::from("/no/home/.config/glyd/config.toml");
+        for none in [None, Some(""), Some("none"), Some("/no/home/.config/glyd/config.toml")] {
+            assert_eq!(settings_files(usual(), none.map(Into::into)), [usual()], "{none:?}");
+        }
+        assert_eq!(settings_files(usual(), Some("/no/such/mine.toml".into())), [usual(), "/no/such/mine.toml".into()]);
+        #[cfg(unix)]
+        {
+            let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"/no/\xff.toml".to_vec());
+            assert_eq!(settings_files(usual(), Some(odd.clone())), [usual(), odd.into()]);
+        }
+        let all = kept_apart(&settings_files(usual(), Some("/no/such/mine.toml".into())), Path::new("/no/home/work"));
+        assert!(all.contains(&"shell:*glyd/config.toml*".to_string()) && all.contains(&"shell:*mine.toml*".to_string()), "{all:?}");
     }
 
     #[test]
