@@ -29,6 +29,8 @@ pub struct Section {
     pub update_check: Option<bool>,
     /// `[global]`'s `default_model`: the model of a request to the service that names none.
     pub default_model: Option<String>,
+    /// `[global]`'s `model_folders`: folders of the person's own that models are looked for in (src/others.rs).
+    pub model_folders: Vec<PathBuf>,
 }
 
 /// The file, read: where it was, `[global]`'s flags and the models' sections in the order they are written.
@@ -36,9 +38,10 @@ pub struct Section {
 pub struct File {
     pub path: Option<PathBuf>,
     pub global: Vec<(&'static str, Val)>,
-    /// `[global]`'s `update_check` and `default_model` (keys that are no flag's).
+    /// `[global]`'s `update_check`, `default_model` and `model_folders` (keys that are no flag's).
     pub update_check: Option<bool>,
     pub default_model: Option<String>,
+    pub model_folders: Vec<PathBuf>,
     pub models: Vec<Section>,
     /// `[mcp]`: the tool servers whose tools the server runs for the model (src/mcp.rs). None: the file has no such section.
     pub mcp: Option<crate::mcp::Cfg>,
@@ -120,6 +123,21 @@ fn value_of(kind: Kind, v: &toml::Value, dir: &Path) -> Result<Val, &'static str
     })
 }
 
+/// The folders `v` names: a string with commas between them, or a list; `~` is the home folder, and a path that is not absolute is from the file's own directory.
+fn folders_of(v: &toml::Value, dir: &Path) -> Option<Vec<PathBuf>> {
+    let of: Vec<&str> = match v {
+        toml::Value::String(s) => s.split(',').collect(),
+        toml::Value::Array(a) => a.iter().map(|x| x.as_str()).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let path = |s: &str| match s.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(['/', '\\'])) {
+        Some(rest) => Path::new(&crate::os::home()).join(rest.trim_start_matches(['/', '\\'])),
+        None => dir.join(s),
+    };
+    let of: Vec<PathBuf> = of.into_iter().map(str::trim).filter(|s| !s.is_empty()).map(path).collect();
+    (!of.is_empty()).then_some(of)
+}
+
 impl File {
     /// The file's text read: Err names the file and what is wrong in it (TOML that does not parse, with its line; a section or a key the file does not have, by its
     /// name; a value of the wrong kind).
@@ -149,6 +167,7 @@ impl File {
                     (false, "update_check", _) => return Err(wrong("true or false")),
                     (false, "default_model", toml::Value::String(m)) if !m.is_empty() => out.default_model = Some(m.clone()),
                     (false, "default_model", _) => return Err(wrong("a model's name (glyd ls shows them)")),
+                    (false, "model_folders", _) => out.model_folders = folders_of(v, dir).ok_or_else(|| wrong("a folder's path, or a list of them"))?,
                     _ => {
                         // (said in the words that help: the same key with a hyphen, or a key that is the server's own and not a model's)
                         let hint = if cmdtable::file_flags(false).any(|x| x.name == *k && x.key() != *k) {
@@ -172,6 +191,7 @@ impl File {
                     f.global = g.set;
                     f.update_check = g.update_check;
                     f.default_model = g.default_model;
+                    f.model_folders = g.model_folders;
                 }
                 ("model", toml::Value::Table(models)) => {
                     for (name, section) in models {
@@ -415,6 +435,10 @@ pub fn show_text(r: &Resolved) -> String {
         };
         s.push_str(&format!("  {:<22}{:<24}{}{source}\n", x.flag.name, value, if value.len() >= 24 { " " } else { "" }));
     }
+    if !r.file.model_folders.is_empty() {
+        let of: Vec<String> = r.file.model_folders.iter().map(|p| p.display().to_string()).collect();
+        s.push_str(&format!("  {:<22}{} file [global]\n", "model-folders", of.join(", ")));
+    }
     for t in r.file.mcp.iter().flat_map(|m| &m.servers) {
         let tools = if t.tools.is_empty() { "no tool allowed".to_string() } else { t.tools.join(", ") };
         s.push_str(&format!("  tool server {:<10}{tools:<24} file [mcp.servers.{}]\n", t.name, t.name));
@@ -452,6 +476,7 @@ pub fn show_json(r: &Resolved) -> String {
         "settings": settings,
         "update_check": r.file.update_check.unwrap_or(true),
         "default_model": r.file.default_model,
+        "model_folders": r.file.model_folders,
     })
     .to_string()
 }
@@ -942,9 +967,23 @@ context = 4096
         let e = File::parse("[model.m]\nupdate_check = false\n", p).unwrap_err();
         assert!(e.contains("[model.\"m\"] update_check: not a key of the config file (it is a key of [global] alone)"), "{e}");
         for k in cmdtable::GLOBAL_KEYS {
-            let v = if k.name == "default_model" { "\"a/x\"" } else { "true" };
+            let v = if k.kind == Kind::Switch { "true" } else { "\"a/x\"" };
             assert!(File::parse(&format!("[global]\n{} = {v}\n", k.name), p).is_ok(), "{}", k.name);
         }
+    }
+
+    /// `model_folders` is a key of `[global]` alone: one folder, several with commas between, or a list.
+    #[test]
+    fn model_folders_are_paths() {
+        let p = Path::new("/c/config.toml");
+        let of = |v: &str| File::parse(&format!("[global]\nmodel_folders = {v}\n"), p).map(|f| f.model_folders);
+        assert_eq!(of("\"/data/models\"").unwrap(), [PathBuf::from("/data/models")]);
+        assert_eq!(of("\"/a, b\"").unwrap(), [PathBuf::from("/a"), "/c/b".into()]);
+        assert_eq!(of("[\"/a,b\", \"~/m\"]").unwrap(), [PathBuf::from("/a,b"), Path::new(&crate::os::home()).join("m")]);
+        for v in ["3", "\"\"", "[]", "[1]", "true"] {
+            assert!(of(v).unwrap_err().contains("model_folders: it holds a folder's path"), "{v}");
+        }
+        assert!(File::parse("[model.m]\nmodel_folders = \"/a\"\n", p).unwrap_err().contains("a key of [global] alone"));
     }
 
     /// #566: an unknown key stops the start and is named, with its section and the file; so is a section the file does not have, a value of the wrong kind, a level
