@@ -1,0 +1,1 @@
+- A new setting that Glyd writes into the config file no longer lands between the comment above the next section and that section.
