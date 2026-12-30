@@ -11,6 +11,7 @@
 - [What runs on a 16 GB card](16gb.md)
 - [What fits on a machine](fit-calculator.md)
 - [Choosing a level](levels.md)
+- [The fastest settings for your computer](tune.md)
 - [Serving and the APIs](serve.md)
 - [A file of requests: glyd batch](batch.md)
 - [Sharing the GPU with another program](sharing-a-gpu.md)

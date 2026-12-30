@@ -5346,6 +5346,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     if let Some(l) = &launch {
         s += &l.text();
+        // (the plan reckons; the settings that are fastest are found by trying them, on the computer itself)
+        if l.serve.is_some() && a.flag("machine").is_none() {
+            s += &format!("  to find the fastest settings by trying them here: glyd tune {}\n", shell_word(&given));
+        }
     }
     s += &host_text(p, &f.machine, f.margin);
     if let Some((need, programs)) = f.programs(a) {
