@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.46.1"
+  version "0.46.2"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.1/glyd-v0.46.1-macos-arm64.tar.gz"
-      sha256 "f764be0d1eddba51302f0dd41b8d7cb0794b4d8fc8336a4093207063fd571f35"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.2/glyd-v0.46.2-macos-arm64.tar.gz"
+      sha256 "e66b50f8a4c26ea1b482d20941a7f06afa6ad692217a4de4f36381072ec4b5d4"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.46.1.tar.gz"
-      sha256 "e6c688d6c8cb1e1dc33e89f0ed998a0fe6a1c1393d74846f01719a5b07f26f00"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.46.2.tar.gz"
+      sha256 "fef63021d328d11f577f16c5fffd3eee9c0e3b028bd23389f4dc8b2778802fe2"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.1/glyd-v0.46.1-linux-x86_64.tar.gz"
-      sha256 "0587158273775c0d6433d14d2329bcf064f80240d6c0722b4155dcf497d08164"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.2/glyd-v0.46.2-linux-x86_64.tar.gz"
+      sha256 "7483a1a0d220110a75b012e0671d2400cf036987abe1b4b022481be3f4a625f1"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.1/glyd-v0.46.1-linux-aarch64.tar.gz"
-      sha256 "5483136a3e5274179ab5b6dc78c553c33410f1169b08f64d39fd3a929880bc4c"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.46.2/glyd-v0.46.2-linux-aarch64.tar.gz"
+      sha256 "2ed4b53ccfdf5189555894f191ff705726586815fa44312c7d1d513cb3c93e31"
     end
   end
 
