@@ -4087,6 +4087,17 @@ pub fn observe(prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     }
 }
 
+/// Replies of one person that `glyd tune` timed with the setup `a` (`glyd fit`'s words for it), at `speeds` tokens a second, kept with the setup's plan as a run's own are: a server
+/// of several places keeps none.
+pub(crate) fn tried(a: &crate::args::Args, speeds: &[f64]) {
+    // (a short question and as long a reply as `tune` asks for)
+    const ASKED: (usize, usize) = (64, 256);
+    let Ok(f) = planned(a) else { return };
+    let Some(lp) = f.plan.chosen.and_then(|c| c.load) else { return };
+    let Some(w) = watch_of(&crate::store::cache_root(), &f.model, &lp, f.shape, f.machine) else { return };
+    speeds.iter().filter(|x| **x > 0.0).for_each(|x| keep(&w, ASKED.0, 0.0, ASKED.1, (ASKED.1 - 1) as f64 / x));
+}
+
 /// `observe` against the plan of `w`.
 fn keep(w: &Watch, prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     let mut s = serde_json::json!({"prompt_tokens": prompt, "made": made, "drafted": w.drafted, "figures": figures_id()});

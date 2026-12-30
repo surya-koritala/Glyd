@@ -17,6 +17,8 @@ const ENOUGH: usize = 16_384;
 const LONGER: f64 = 1.25;
 /// A setup whose best round is this much under another's worst is not asked again.
 const BEHIND: f64 = 0.10;
+/// Rounds of one setup this far from their middle are said to be uneven.
+const UNEVEN: f64 = 0.10;
 /// The most setups that are tried.
 const MOST: usize = 8;
 
@@ -121,6 +123,16 @@ impl Held {
 
 /// What `glyd serve MODEL` would load with the settings `s`, by the loader's own plan. `base`: the other flags that the server is started with, which the plan reads too.
 pub fn planned(model: &str, base: &crate::args::Args, s: &Setup) -> Result<Held, String> {
+    let f = crate::plan::planned(&asked(model, base, s)).map_err(|r| r.what)?;
+    match (f.refusal, f.plan.chosen.and_then(|c| c.load)) {
+        (Some(r), _) => Err(r.what),
+        (None, Some(lp)) => Ok(Held::of(&lp, s.no_draft)),
+        (None, None) => Err("the planner has no plan of the loader's for it".into()),
+    }
+}
+
+/// `glyd fit`'s words for the setup `s`.
+fn asked(model: &str, base: &crate::args::Args, s: &Setup) -> crate::args::Args {
     let mut a = base.clone();
     a.pos = vec!["fit".into(), model.into()];
     a.flags.retain(|(k, _)| !matches!(k.as_str(), "context" | "ctx" | "users" | "no-draft"));
@@ -128,12 +140,7 @@ pub fn planned(model: &str, base: &crate::args::Args, s: &Setup) -> Result<Held,
     a.flags.extend(s.context.map(|n| ("context".to_string(), number(n))));
     a.flags.extend(s.users.map(|n| ("users".to_string(), number(n))));
     a.flags.extend(s.no_draft.then(|| ("no-draft".to_string(), None)));
-    let f = crate::plan::planned(&a).map_err(|r| r.what)?;
-    match (f.refusal, f.plan.chosen.and_then(|c| c.load)) {
-        (Some(r), _) => Err(r.what),
-        (None, Some(lp)) => Ok(Held::of(&lp, s.no_draft)),
-        (None, None) => Err("the planner has no plan of the loader's for it".into()),
-    }
+    a
 }
 
 /// Whether `b` can be timed on the server of `a`: it holds the same, and `a`'s guesses ahead or as `b` does. A request can say that its reply is not guessed.
@@ -209,10 +216,20 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
     let (mut n, mut busy, mut up, mut plain_only) = (all.len(), false, None, false);
     let first = bench.clock();
     let mut order: std::collections::VecDeque<(usize, bool)> = std::collections::VecDeque::from([(0, false)]);
-    let mut done = 0;
-    while let Some((i, second)) = order.pop_front() {
+    let (mut done, mut left): (usize, Vec<usize>) = (0, Vec::new());
+    loop {
+        // (at the end, one that was left out as behind and is no more so, the other's second round being slower than its first)
+        let next = order.pop_front().or_else(|| {
+            let at = left.iter().position(|&i| !behind(i, &all[..n], &came[..n]))?;
+            Some((left.remove(at), true))
+        });
+        let Some((i, second)) = next else { break };
         done += 1;
-        if matches!(came[i], Came::Failed(_)) || second && behind(i, &all[..n], &came[..n]) {
+        if matches!(came[i], Came::Failed(_)) {
+            continue;
+        }
+        if second && behind(i, &all[..n], &came[..n]) {
+            left.push(i);
             continue;
         }
         // (the one without guesses that has a twin with them: not timed where the model turns out to have nothing to guess by, as the two are then one)
@@ -467,6 +484,10 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
         if let Came::Failed(why) = x {
             s += &format!("Did not run: {}: {why}\n", named(i, all));
         }
+    }
+    if let (Some(r), false) = (ran.iter().filter(|r| r.spread > UNEVEN).max_by(|a, b| a.spread.total_cmp(&b.spread)), choice.busy) {
+        let (low, high) = (r.speed * (1.0 - r.spread), r.speed * (1.0 + r.spread));
+        s += &format!("The timings were uneven: the same setup gave {low:.0} and {high:.0}, so a smaller difference than that is not told. Try again when the computer is quiet.\n");
     }
     s
 }
@@ -881,6 +902,14 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let (came, busy) = run(&all, minutes * 60.0, &mut servers, &mut |l| eprintln!("  {l}"));
     drop(servers);
     let all = &all[..came.len()];
+    // (the plan's next figures are by what one person's replies came to, those not guessed ahead)
+    if to == For::Chat && !busy {
+        for (c, x) in all.iter().zip(&came).filter(|(c, _)| !c.held.drafts) {
+            if let Came::Speeds(x) = x {
+                crate::plan::tried(&asked(&planner, &base, &c.setup), x);
+            }
+        }
+    }
     let choice = choose(all, &came, set, busy);
     if a.has("json") {
         println!("{}", json(&given, all, &came, set, &choice));
@@ -1196,6 +1225,41 @@ mod tests {
         let mut b = Two(vec![]);
         let (came, _) = run(&all[..2], 600.0, &mut b, &mut |_| {});
         assert_eq!((b.0, came), (vec![200], vec![Came::Speeds(vec![96.0]), Came::Speeds(vec![200.0; 2])]), "one server for the two");
+    }
+
+    /// One that was left out for a second round has it after all where what it was behind turns out slower; and rounds that far apart are said.
+    #[test]
+    fn what_was_left_out_is_asked_again_where_the_other_falls() {
+        struct Falls(Vec<String>);
+        impl Bench for Falls {
+            fn busy(&mut self) -> bool {
+                false
+            }
+            fn serve(&mut self, _: &Candidate) -> Result<(), String> {
+                Ok(())
+            }
+            fn drafts(&self) -> bool {
+                true
+            }
+            fn visit(&mut self, c: &Candidate, second: bool) -> Result<f64, String> {
+                self.0.push(format!("{}{}", if c.held.drafts { "on" } else { "off" }, if second { " again" } else { "" }));
+                Ok(match (c.held.drafts, second) {
+                    (true, false) => 84.0,
+                    (true, true) => 58.0,
+                    _ => 75.0,
+                })
+            }
+            fn clock(&self) -> f64 {
+                0.0
+            }
+        }
+        let all = [cand(held(17_280, true)), cand(held(17_280, false))];
+        let mut b = Falls(vec![]);
+        let (came, _) = run(&all, 600.0, &mut b, &mut |_| {});
+        assert_eq!((b.0.join(", ").as_str(), &came[1]), ("on, off, on again, off again", &Came::Speeds(vec![75.0; 2])));
+        let c = choose(&all, &came, None, false);
+        let t = text(&all, &came, For::Chat, &c);
+        assert!(c.best == Some(0) && t.contains("The timings were uneven: the same setup gave 58 and 84, so"), "{t}");
     }
 
     #[test]
