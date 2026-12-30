@@ -119,12 +119,12 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 
 | op | request | reply |
 | :--- | :--- | :--- |
-| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level, weights: the level, the layout asked or `own`, and `fp8` `coded` or `gpu`, which every stage of one cluster must share), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, step_rows: the most rows of one `run_step`, 16, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
+| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level, weights: the level, the layout asked or `own`, and `fp8` `coded` or `gpu`, which every stage of one cluster must share), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, from, marks: whether the model has recurrent states, mark, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, step_rows: the most rows of one `run_step`, 16, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
 | `inspect` | | `available` false before `prepare`; after it: `layers` [{layer, kind, weights_bytes, kv_bytes_per_token, state_bytes}], `embedding_bytes`, `lm_head_bytes`, `small_tensors_bytes`, `kv_bytes_per_token`, `state_bytes`, `boundary_bytes_per_token`, and the allocation (below) |
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
 | `begin_session` | `instance`, `from` {`session`, `keep`} (optional: [an open session goes on as a new one](#a-session-that-goes-on-from-another-begin_sessions-from)) | `session` (a handle), `context_tokens`, `kv_bytes`, `state_bytes` (the session's own), `tokens` 0. The states zeroed. While fewer than `limits.sessions` are open. With `from`: `tokens` is how many it holds |
-| `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body in bf16, `"f32"` for it in floats (`body` {dtype} says which), `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
+| `run_chunk` | `session`, `phase` (prefill, decode), `position_start`, `head` (true: the last stage runs the head on the last row), the first stage: `tokens` [ids]; a later stage: `rows` and the body (the boundary of the stage before); the last stage: `logits` true for the body in bf16, `"f32"` for it in floats (`body` {dtype} says which), `head_rows` k (1 by default: the head on the last k rows, at most the chunk and `--head-rows`), `sampling` {temperature, top_p, top_k, min_p, seed, step} (below; with head_rows 1); any stage: `verify` true (a verify chunk: phase decode, 1 to `verify_rows` rows), `keep_previous` K (below: drafted tokens), `mark` true (phase prefill: [the states copied aside](#a-session-that-goes-on-from-another-begin_sessions-from)) | `rows`, `position_end`; a stage that is not the last: the body (the boundary) and `body` {what, rows, bytes}; the last, with `head`: `token`, `logit` (the last row's: the greedy token, or the drawn one and its logit), `tokens` [the greedy token of each of the k rows] where `head_rows` was given, and the logits' body where asked (`body` {what, dtype, rows k, width, bytes}) |
 | `run_step` | `rows` [{`session`, `position_start`, `token` where the stage reads the ids (the first; a later one whose layers do), `sampling` on the last stage where the token is to be drawn}]: a decode step of 1 to `step_rows` sessions, a token each, each session once; a later stage's body is the rows' boundary, one row after another (each its tensors in the declared order) | `rows` [{`ok`, `position_end`, and on the last stage `token` and `logit`; or `ok` false, `error` and `cancelled` (whether the session takes no more chunks; false: it is as it was)}], in the request's order; `passes` (how many the rows took); a stage that is not the last: the body (the boundary rows of the entries that ran, in order) and `body` {what, rows, bytes} ([below](#a-step-of-several-sessions-run_step)) |
 | `status` | `session` (optional) | `state` (empty, idle, running, cancelling, cancelled), `incarnation`, `instance`, `session`, `session_cancelled`, `tokens` (the named session's, else the earliest begun open one's), `running` {id, op, ms, session} or null, `sessions` [{session, tokens, cancelled}] (every open one, in the order begun), `draws` {from_gpu, read_row} (the sampled tokens this process drew from what its GPU made of the row, and by reading the whole row: none is to be of the second). Answered by the control thread at once, whatever runs |
 | `cancel` | `session` | the status (that session's). The session takes no more chunks; a chunk under way runs to its end, its output is withdrawn (its reply is an error), the state has it. Another session is not touched. `end_session` closes it |
@@ -220,8 +220,8 @@ scheduler's pages, each session's whole context reserved for it; elsewhere each 
 
 - `describe`: `limits.sessions` is N. With `--sessions 1` (the default) describe is what it was, byte for byte.
 - `prepare`: `kv_bytes`, `state_bytes` and `engine_bytes` count every session's. `begin_session`'s `kv_bytes` and
-  `state_bytes` are the session's own. `inspect`'s per-layer `kv_bytes_per_token` and `state_bytes`, and its
-  `state_bytes`, are one session's; its allocation fields are `prepare`'s.
+  `state_bytes` are the session's own, the copy at its mark with them. `inspect`'s per-layer `kv_bytes_per_token` and `state_bytes`, and its
+  `state_bytes`, are one session's without that copy; its allocation fields are `prepare`'s.
 - `begin_session` gives a new handle while fewer than N are open; past that it is refused ("this worker takes N at a
   time"). An ended session's room is the next one's.
 - `run_chunk`, `end_session` and `cancel` name their session; the chunk runs on that session's buffers only.
@@ -248,11 +248,18 @@ the next chunk's `position_start` is the reply's `tokens`. That is `keep`, or a 
 to, or 0 where there is none (the session then begins as any other): keys and values are kept by position, so an
 attention model goes back to any place, and one with sliding windows to any place whose windows all its layers still
 hold, which is about a chunk before the session's end; recurrent states are what they are after the last token, so a
-model with them goes on at the session's end alone, or among the rows of a verify chunk that was its last. The old
-handle is not valid any more, and the new session is not cancelled and has no draft on the way. A `from` that is refused
-(a session that is not open, one that was cancelled, a `keep` of 0 or past what it holds) leaves the session as it was.
-The tokens themselves are the caller's to remember: the worker does not hold them, and the caller says how many are the
-same.
+model with them goes on at the session's end, at its mark, or among the rows of a verify chunk that was its last. The
+old handle is not valid any more, and the new session is not cancelled and has no draft on the way. A `from` that is
+refused (a session that is not open, one that was cancelled, a `keep` of 0 or past what it holds) leaves the session as
+it was. The tokens themselves are the caller's to remember: the worker does not hold them, and the caller says how many
+are the same.
+
+The mark is where a session's recurrent states were copied aside: a `run_chunk` of a prompt with `mark` true copies them once
+it has run, so its end is a place `from` goes back to from any after it. A session has one copy, the last chunk's that asked
+for one, and keeps it as it goes on under a new handle after the mark; one that goes on before it has none. A stage whose
+layers have no states copies nothing and goes back to any place: the caller marks every stage of one model alike
+(`describe`'s `state.marks`, the same on each) and asks all for the same `keep`. The room is taken at `prepare`, a second
+time every session's states, and is part of `state_bytes`.
 
 ### A step of several sessions: run_step
 
@@ -282,7 +289,7 @@ linear-attention) a session is 64 KiB a token and 147 MiB of states for the whol
 
 ```
 glyd-engine rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2]]
-glyd-engine rangecheck MODEL[:level] --steps N [--plant swapped|another|window] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D]
+glyd-engine rangecheck MODEL[:level] --steps N [--plant swapped|another|window|early|late] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D]
 ```
 
 A development build's command (it loads the model three times and is a proof, not a tool). `--worker-exe`: the workers
@@ -341,6 +348,12 @@ cannot go back to a place says so on every stage, and the whole model too); one 
 control). `--plant another` lets a conversation go on in another's place, and `--plant window` from a place whose
 sliding window is given up: the check then fails. Workers with the first mistake must also differ in every run, and
 workers with the second in every run of a model whose window does not reach back to the early place.
+
+Last, on an NVIDIA GPU, a prompt that parts from the one before a few tokens past its mark, a session each and all at once: the
+place each goes on after (the mark, where the model has recurrent states), the answers to both prompts and their logits must be
+the whole model's that read the same tokens in the same pieces, to the bit, and one is run twice there (the control). `--plant
+early` and `--plant late` copy the states a chunk before the mark or a chunk after it, and the check then fails; on a model with
+recurrent states, workers with either mistake must also differ in every prompt of every run.
 
 ## Macs and NVIDIA GPUs in one pipeline: `--boundary residual`
 

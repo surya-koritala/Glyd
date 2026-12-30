@@ -390,11 +390,22 @@ it, so two conversations that share no more than a system prompt keep a slot eac
 
 `Go` carries that find to every stage, which goes back to it (the engine's `begin_session` with
 `from`, [range-worker.md](../../docs/range-worker.md)) and answers how many tokens it then holds.
-Where all hold the same number the run begins after them. Where one holds fewer (a model with
-recurrent states goes on at a session's end alone, a sliding window from where all its layers still
-hold it, a stage may have started again meanwhile), the run begins anew on all of them and the kept
-sessions end. The answer is the same either way. The
-report has `kept_tokens`.
+Where all hold the same number the run begins after them. Where one holds fewer (a sliding
+window goes on from where all its layers still hold it, a stage may have started again meanwhile),
+the run begins anew on all of them and the kept sessions end. The answer is the same either way.
+The report has `kept_tokens`.
+
+A model with recurrent states goes on from two places of a session alone: its end, and the place
+where the stages copied the states aside while they read its last prompts (`mark` of `Go`, and of
+the engine's `run_chunk`). That place is on a block of 16 tokens, 16 or more before the prompt's
+end, so a turn that has another answer than the one given, or none, or one without its reasoning,
+still begins with all the tokens before it. A chunk of the prompt ends there on every stage. The
+coordinator says where, as it is one place for all stages: the first stage's Count says after how
+many tokens the session found has its copy, and a new one is made a chunk or more past that alone,
+for it is a pass more. A session has one copy, which its next run keeps where it makes none; a
+cancelled or failed run leaves no session, and so none. A prompt that parts from the one before
+ahead of the copy (a question in other words, an earlier turn changed) is read from its first
+token. The plan counts each session's states twice.
 
 A scope is a request's credential (its client token) and its `cache_salt` together. `Claim` gives it
 to every stage as one name, an HMAC under a key that the coordinator draws as it starts and keeps to
