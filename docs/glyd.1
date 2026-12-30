@@ -606,9 +606,9 @@ Flags:
 .br
 \-\-models\-memory\-margin N
 .br
-\-\-no\-models\-autoload
-.br
 \-\-no\-draft
+.br
+\-\-no\-models\-autoload
 .br
 \-\-no\-think
 .br
@@ -682,10 +682,10 @@ Flags:
 .br
 Flags of development builds and scripts: \-\-background
 .TP
-.B glyd config show | set KEY VALUE [\-\-model NAME] | unset KEY [\-\-model NAME] | path | schema | page
+.B glyd config show | set KEY VALUE [\-\-model NAME] | unset KEY [\-\-model NAME] | keep | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
 .br
-show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section, or of a model's own with \-\-model NAME, and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
+show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section, or of a model's own with \-\-model NAME, and unset takes one out, the rest of the file as it was. keep shows a change of the file that another program made and asks, at a terminal, whether to keep it. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
 .br
 Flags:
 .br
@@ -1718,11 +1718,11 @@ the slowest reader an answer of a stated length is written whole for, in bytes a
 .B \-\-models\-memory\-margin N
 the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
 .TP
-.B \-\-no\-models\-autoload
-a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
-.TP
 .B \-\-no\-draft
 no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
+.TP
+.B \-\-no\-models\-autoload
+a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
 .TP
 .B \-\-no\-think
 thinking off unless a request turns it on (the default argument enable_thinking false)

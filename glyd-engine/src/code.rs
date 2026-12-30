@@ -196,11 +196,16 @@ fn environment(settings: String, key: &str, ours: Option<String>) -> Vec<(&'stat
 /// one of Glyd's settings files `files`, or of what is in its folder, by the tools that edit files, and a shell command that names either. For an agent that works in
 /// `folder`. (`glyd config set` is told by the program itself, from the words of the command: code/files/packages/core/src/glyd-apart.ts. A command is judged by its
 /// words: a script that it starts, and that reaches the file, is not told from another, as docs/guide/src/tools.md says.)
-fn kept_apart(files: &[PathBuf], folder: &Path) -> Vec<String> {
+fn kept_apart(files: &[PathBuf], secret: &Path, folder: &Path) -> Vec<String> {
     let text = |p: &Path| p.display().to_string().replace('\\', "/");
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let inside = format!("{}/", text(folder));
-    let mut of = Vec::new();
+    // the account's secret, by which its programs know each other's requests, by its bare name from wherever it is named, to read it too; and the state folder that has
+    // it and the note of the settings file (src/own_settings.rs), by its last two parts
+    let state = secret.parent().unwrap_or(Path::new("/"));
+    let last = format!("{}/{}", state.parent().map(name).unwrap_or_default(), name(state));
+    let mut of: Vec<String> = ["read", "edit", "shell"].map(|tool| format!("{tool}:*{}*", name(secret))).to_vec();
+    of.extend([format!("edit:{}", text(secret)), format!("edit:{}/*", text(state)), format!("edit:*{last}/*"), format!("shell:*{last}*")]);
     // (a link to the file, and the file)
     for f in files.iter().flat_map(|f| std::iter::once(f.clone()).chain(std::fs::canonicalize(f).ok().filter(|c| c != f))) {
         let dir = f.parent().unwrap_or(Path::new("/"));
@@ -219,13 +224,6 @@ fn kept_apart(files: &[PathBuf], folder: &Path) -> Vec<String> {
         }
     }
     of
-}
-
-/// The account's secret, by which its programs know each other's requests: to read it is asked about too.
-fn secret_apart(secret: &Path) -> Vec<String> {
-    let text = secret.display().to_string().replace('\\', "/");
-    let end: Vec<&str> = text.rsplit('/').take(2).collect();
-    vec![format!("read:{text}"), format!("edit:{text}"), format!("shell:*{}/{}*", end.get(1).unwrap_or(&""), end[0])]
 }
 
 /// Glyd's settings files that the agent is kept apart from: the usual one, whether it is there or read or not, and the one that GLYD_CONFIG names (`named`).
@@ -2140,7 +2138,8 @@ enum Theirs {
 }
 
 /// Where the settings file has a change that the person has not answered for, they are asked, before anything here reads it: `ask`. With nobody at a terminal (none) it
-/// is said in a line, and the file is read as it is and noted by nothing.
+/// is said in a line, and the file is read as it is and noted by nothing: that is meant so. A script that runs `glyd code -- run` has to go on working after its person
+/// has edited their own file, or has a Glyd that did not know it before; the line tells them, and the question comes where they next sit.
 fn settle(
     kept: &crate::own_settings::Kept,
     mut ask: Option<&mut dyn FnMut(&crate::own_settings::Change) -> Result<Theirs, Stop>>,
@@ -2163,11 +2162,11 @@ fn settle(
 /// The question of `settle` at the terminal, all of the change with it, until it is answered.
 fn ask_at_the_terminal(kept: &crate::own_settings::Kept, change: &crate::own_settings::Change) -> Result<Theirs, Stop> {
     let (question, text) = change.words(&crate::os::tilde(kept.path()));
-    eprintln!("glyd: {question}\n{text}\n  {}", change.lines.join("\n  "));
+    to_the_person(&format!("glyd: {question}\n{text}\n  {}\n", change.lines.join("\n  ")));
     loop {
         match change.first {
-            true => eprint!("Keep it, or quit? [keep/quit] "),
-            false => eprint!("Keep it, or put it back? [keep/back] "),
+            true => to_the_person("Keep it, or quit? [keep/quit] "),
+            false => to_the_person("Keep it, or put it back? [keep/back] "),
         }
         match answered()?.as_deref().map(|l| l.trim().to_ascii_lowercase()).as_deref() {
             Some("k" | "keep") => return Ok(Theirs::Keep),
@@ -2178,9 +2177,23 @@ fn ask_at_the_terminal(kept: &crate::own_settings::Kept, change: &crate::own_set
     }
 }
 
-/// Whether somebody is there to answer: a pipe gives none.
+/// Whether somebody is there to answer: their keyboard and their screen, whichever of the two outputs has it. (A pipe gives no answer.)
 fn at_a_terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    attended(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal())
+}
+
+fn attended(keys: bool, out: bool, err: bool) -> bool {
+    keys && (out || err)
+}
+
+/// `text` where the person at the terminal reads it: the standard error, or the output where that goes elsewhere.
+fn to_the_person(text: &str) {
+    if std::io::stderr().is_terminal() {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 /// `glyd config keep`: the settings file's change is shown, and the person at the terminal says whether to keep it. The exit status.
@@ -2267,11 +2280,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         if agent.ours {
             // (always: Glyd Code asks about every change where it is not told)
             let files = settings_files(crate::config::default_path(), std::env::var_os("GLYD_CONFIG"));
-            let mut apart = kept_apart(&files, &folder);
-            // (and what Glyd knows the file by)
-            let note = crate::own_settings::note_at().display().to_string().replace('\\', "/");
-            apart.extend([format!("edit:{note}"), "shell:*settings.kept*".into()]);
-            apart.extend(secret_apart(&service::secret_path()));
+            let apart = kept_apart(&files, &service::secret_path(), &folder);
             env.push((APART, json!(apart).to_string()));
         }
         Ok(env)
@@ -2822,7 +2831,7 @@ mod tests {
 
     #[test]
     fn glyds_settings_are_named_to_the_agent_as_the_persons() {
-        let of = |file: &str, folder: &str| kept_apart(&[file.into()], Path::new(folder));
+        let of = |file: &str, folder: &str| kept_apart(&[file.into()], Path::new("/no/home/.local/state/glyd/service.secret"), Path::new(folder));
         let usual = of("/no/home/.config/glyd/config.toml", "/no/home/work");
         for one in [
             "edit:/no/home/.config/glyd/config.toml",
@@ -2835,8 +2844,17 @@ mod tests {
         }
         // a folder that has the file in it names it from there
         assert!(of("/no/home/.config/glyd/config.toml", "/no/home/.config").contains(&"edit:glyd/config.toml".to_string()));
-        let secret = secret_apart(Path::new("/no/home/.local/state/glyd/service.secret"));
-        assert_eq!(secret, ["read:/no/home/.local/state/glyd/service.secret", "edit:/no/home/.local/state/glyd/service.secret", "shell:*glyd/service.secret*"]);
+        for one in [
+            "read:*service.secret*",
+            "edit:*service.secret*",
+            "shell:*service.secret*",
+            "edit:/no/home/.local/state/glyd/service.secret",
+            "edit:/no/home/.local/state/glyd/*",
+            "edit:*state/glyd/*",
+            "shell:*state/glyd*",
+        ] {
+            assert!(usual.iter().any(|u| u == one), "{one}: {usual:?}");
+        }
         // a file that the person put among others is kept alone
         let own = of("/no/home/mine.toml", "/no/home/work");
         assert!(
@@ -2867,6 +2885,11 @@ mod tests {
             let done = settle(&kept, Some(&mut ask), &mut |l| panic!("{l}")).is_ok();
             (done, times)
         };
+        // (a screen counts wherever the other output goes; no keyboard, no answer)
+        assert_eq!(
+            [attended(true, true, false), attended(true, false, true), attended(false, true, true), attended(true, false, false)],
+            [true, true, false, false]
+        );
         assert!(alone().is_empty(), "no file is nothing to tell");
         std::fs::remove_file(&note).unwrap();
         std::fs::write(&file, "[global]\nusers = 2\n").unwrap();
@@ -2900,7 +2923,8 @@ mod tests {
             let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"/no/\xff.toml".to_vec());
             assert_eq!(settings_files(usual(), Some(odd.clone())), [usual(), odd.into()]);
         }
-        let all = kept_apart(&settings_files(usual(), Some("/no/such/mine.toml".into())), Path::new("/no/home/work"));
+        let all =
+            kept_apart(&settings_files(usual(), Some("/no/such/mine.toml".into())), Path::new("/no/state/glyd/service.secret"), Path::new("/no/home/work"));
         assert!(all.contains(&"shell:*glyd/config.toml*".to_string()) && all.contains(&"shell:*mine.toml*".to_string()), "{all:?}");
     }
 

@@ -38,6 +38,9 @@ export function asks(request: Request, list: readonly string[] | null = apart) {
 /** Programs that run what they are given: a file, a text after -c or -e, or else what comes on their input. */
 const RUNS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|su|cmd|powershell|pwsh|python[\d.]*|node|bun|deno|perl|ruby|php|lua|osascript)$/
 
+/** Programs that run the command that follows them. */
+const WRAPS = /^(?:env|sudo|doas|nice|nohup|timeout|time|command|builtin|exec|setsid|stdbuf|ionice|xargs|parallel|watch|!)$/
+
 /** Whether the shell command `text`, run in the folder `cwd`, changes Glyd's own, or may. */
 export function command(text: string, shell: string, cwd = process.cwd(), list: readonly string[] | null = apart): boolean {
   if (!list) return true
@@ -59,6 +62,9 @@ export function command(text: string, shell: string, cwd = process.cwd(), list: 
     const base = words.map((word) => word.toLowerCase().split(/[\\/]/).at(-1)!.replace(/\.(?:exe|cmd|bat|ps1)$/, ""))
     // (the words after it that are no flags)
     const after = (at: number) => words.map((_, to) => to).filter((to) => to > at && (open[to] || !words[to]!.startsWith("-")))
+    // the command itself, past what runs another (`env -u NAME`, `nice -n 5`): one that is made as it runs may be any
+    const head = words.findIndex((word, at) => !WRAPS.test(base[at]!) && (open[at] ? !/^\w+=/.test(word) : !/^(?:-|\d|\w+=|[A-Z_][A-Z0-9_]*$)/.test(word)))
+    if (head >= 0 && open[head]) return true
     return words.some((word, at) => {
       const rest = after(at)
       const next = rest[0]
@@ -68,8 +74,6 @@ export function command(text: string, shell: string, cwd = process.cwd(), list: 
         if ((next === undefined && base.some((one) => one === "xargs" || one === "parallel")) || (next !== undefined && open[next]) || ((config || set) && rest.some((to) => open[to]))) return true
       // what may be Glyd: its name is made as the command runs
       if (open[at] && config && set && (at === 0 || (next !== undefined && base[next] === "config"))) return true
-      // (or where every word after it is made so too, or is one that counts)
-      if (at === 0 && open[0] && words.length > 1 && words.every((_, to) => open[to] || /^(?:config|set|unset|keep)$/.test(base[to]!))) return true
       // a program that runs a text: one that is made as the command runs, or that is not there and comes on its input
       if (/^(?:eval|iex|invoke-expression)$/.test(base[at]!) && next !== undefined && open[next]) return true
       if (RUNS.test(base[at]!) && !open[at] && (at === 0 || words.slice(0, at).every((_, to) => !RUNS.test(base[to]!)))) {
@@ -92,7 +96,7 @@ const said = (text: string) => {
 }
 
 /** Whether the shell makes something of the word as it runs: a variable, a command's output, names by a pattern. */
-const made = (raw: string) => /[$`*?[{]|%\w+%/.test(raw.replace(/\\./g, "").replace(/\$?'[^']*'/g, ""))
+const made = (raw: string) => !/^(?:\[\[?|\{\})$/.test(raw) && /[$`*?[{]|%\w+%/.test(raw.replace(/\\./g, "").replace(/\$?'[^']*'/g, ""))
 
 /** The files that a command writes into with `>`, as they are written there. */
 const targets = (text: string) =>
