@@ -1,0 +1,2 @@
+- `glyd config set KEY VALUE --model NAME` sets a key of a model's own section of the config file, and `glyd config unset KEY --model NAME` takes one out; the rest of the file stays as it is written.
+- `no_draft` (`--no-draft`, `GLYD_NO_DRAFT`) is a key of the config file, for all models or for one.

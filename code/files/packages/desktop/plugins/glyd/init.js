@@ -3,6 +3,7 @@
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
+const settings = require("./settings");
 
 const RPC = "glyd";
 const FACT = { size: 12, lineHeight: 18, color: "text-muted", truncate: true };
@@ -153,4 +154,6 @@ module.exports = plugin.defineWindow((ctx) => {
             });
         },
     });
+
+    settings.add(ctx, current);
 });

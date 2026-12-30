@@ -1,0 +1,254 @@
+Settings: Glyd's own, under /settings and /glyd (files/): the screen takes the one key that glyd code gives out as this program starts. What of Glyd's own the agent's
+tools would change is asked about each time, and the page's password is in no shell of the agent's.
+
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index f950a8f9..03434acb 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env bun
+ 
+ import { ensurePluginRuntime } from "@opencode/plugin/runtime"
++import { GlydScreen } from "@opencode/util/glyd-screen"
+ import { NodeRuntime, NodeServices } from "@effect/platform-node"
+ import { Cause, Effect } from "effect"
+ import { CliOutput } from "effect/cli"
+@@ -37,6 +38,8 @@ process.env.no_proxy = noProxy
+ 
+ // The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
+ delete process.env.OSC7577_TOKEN
++// Nor the key of the person's own screen, which is taken here, before anything of others runs.
++await GlydScreen.open()
+ 
+ ensurePluginRuntime()
+ 
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 8a66044d..4ea1819c 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -85,10 +85,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+       const { start } = yield* Effect.promise(() => import("@opencode/server/process"))
+       const environmentPassword = yield* Env.password
+       // Keep the lease credential out of the environment inherited by tools.
+-      if (options.mode === "stdio") {
+-        delete process.env.OPENCODE_PASSWORD
+-        delete process.env.OPENCODE_SERVER_PASSWORD
+-      }
++      delete process.env.OPENCODE_PASSWORD
++      delete process.env.OPENCODE_SERVER_PASSWORD
+       const password =
+         options.mode === "service"
+           ? config.password || randomBytes(32).toString("base64url")
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index 27ca8c24..2d144a11 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -1,4 +1,5 @@
+ import { FSUtil } from "@opencode/util/fs-util"
++import { GlydPage } from "@opencode/util/glyd-page"
+ import { Effect, FileSystem } from "effect"
+ import { HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http"
+ import { createHash } from "node:crypto"
+@@ -62,6 +63,15 @@ function serveUI(
+   if (request.method !== "GET" && request.method !== "HEAD")
+     return Effect.succeed(HttpServerResponse.empty({ status: 405 }))
+   const html = name === "index.html"
++  // (a page that is opened as one has this start's word for Glyd's settings in it: it is kept by no browser and is no other start's)
++  const own = html ? GlydPage.given(typeof file === "string" ? file : Buffer.from(file).toString(), request.headers) : undefined
++  if (own !== undefined && request.method === "GET")
++    return Effect.succeed(
++      HttpServerResponse.raw(own, {
++        headers: { "cache-control": "no-store", "content-security-policy": cspForHtml(own), "x-content-type-options": "nosniff" },
++        contentType: contentType(name),
++      }),
++    )
+   const etag = etagFor(etags, name, file, encoded !== undefined)
+   const headers = {
+     "content-type": contentType(name),
+diff --git a/packages/core/src/managed-policy.ts b/packages/core/src/managed-policy.ts
+index 9a9571d4..78a84521 100644
+--- a/packages/core/src/managed-policy.ts
++++ b/packages/core/src/managed-policy.ts
+@@ -2,6 +2,7 @@ export * as ManagedPolicy from "./managed-policy.js"
+ 
+ import { Document, type Entry } from "@opencode/schema/config"
+ import { ConfigIntegration } from "./config/integration.js"
++import { GlydApart } from "./glyd-apart.js"
+ import { Wildcard } from "./util/wildcard.js"
+ import { ConfigPolicy } from "@opencode/schema/config/policy"
+ import type { Credential } from "./credential.js"
+@@ -63,6 +64,8 @@ export function toolPolicy<Policy extends ConfigPolicy.Info>(
+     )
+     .find((policy) => policy?.effect === "deny")
+   if (denied) return denied
++  // Glyd's own settings are the person's: each change of them is asked about, whatever the settings here say.
++  if (GlydApart.asks(request)) return { effect: "ask" as const, message: undefined }
+   const autoDenied = request.resources.some(
+     (resource) =>
+       match(policies, "experimental.tool.auto", `${request.action}:${resource}`, {
+diff --git a/packages/core/src/shell/permissions.ts b/packages/core/src/shell/permissions.ts
+index fe1826f8..e7f0f551 100644
+--- a/packages/core/src/shell/permissions.ts
++++ b/packages/core/src/shell/permissions.ts
+@@ -3,6 +3,7 @@ export * as ShellPermissions from "./permissions.js"
+ import { Global } from "@opencode/util/global"
+ import { Effect, Result, Schema } from "effect"
+ import { FileAccess } from "../file-access.js"
++import { GlydApart } from "../glyd-apart.js"
+ import { PermissionPolicy } from "../permission/policy.js"
+ import { ShellParse } from "./parse.js"
+ 
+@@ -25,6 +26,8 @@ export const requests = Effect.fnUntraced(function* <E>(
+     readonly policy: Effect.Effect<PermissionPolicy.Policy, E>
+   },
+ ) {
++  // Glyd's own settings: the command is judged whole, a part that makes no request of its own (`unset NAME`) with it.
++  const own = GlydApart.command(input.command, input.program, input.target.absolute)
+   const scanned = yield* Effect.result(
+     ShellParse.scan(input.command, input.program, input.target.absolute, {
+       // The server's home is where a local `~` points, which a bare `os.homedir()` can miss.
+@@ -40,7 +43,7 @@ export const requests = Effect.fnUntraced(function* <E>(
+     // is never saved as a pattern.
+     return [
+       { action: "external_directory", resources: ["*"], save: undefined },
+-      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason } },
++      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason, ...(own && { glyd: true }) } },
+     ]
+   }
+   const parsed = scanned.success
+@@ -50,11 +53,12 @@ export const requests = Effect.fnUntraced(function* <E>(
+   )
+   const external = FileAccess.externalDirectoryRequest([input.target, ...directories])
+   const command =
+-    parsed.commands.length > 0 || input.once
++    parsed.commands.length > 0 || input.once || own
+       ? {
+           action: "shell",
+           resources: parsed.commands.length > 0 ? parsed.commands.map((command) => command.resource) : [input.command],
+           save: parsed.commands.map((command) => command.save),
++          ...(own && { metadata: { glyd: true } }),
+         }
+       : undefined
+   return [external, command].flatMap((request) =>
+diff --git a/packages/server/src/handlers/rpc.ts b/packages/server/src/handlers/rpc.ts
+index bc7013ce..f8d6d71b 100644
+--- a/packages/server/src/handlers/rpc.ts
++++ b/packages/server/src/handlers/rpc.ts
+@@ -1,12 +1,18 @@
+ import { Rpc } from "@opencode/core/rpc"
+ import { RpcError, RpcInternalError } from "@opencode/protocol/errors"
+ import { Effect } from "effect"
++import { HttpServerRequest } from "effect/http"
+ import { HttpApiBuilder } from "effect/http-api"
+ import { Api } from "../api"
++import { GlydSettings } from "../glyd-settings"
+ 
+ export const RpcHandler = HttpApiBuilder.group(Api, "server.rpc", (handlers) =>
+   handlers.handle("rpc.call", ({ params, payload }) =>
+     Effect.gen(function* () {
++      if (params.rpcID === GlydSettings.id) {
++        const { headers } = yield* HttpServerRequest.HttpServerRequest
++        return { output: yield* Effect.promise(() => GlydSettings.call(headers, params.method, payload.input)) }
++      }
+       const rpc = yield* Rpc.Service
+       const output = yield* rpc.call(params.rpcID, params.method, payload.input)
+       return output === undefined ? {} : { output }
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 0ef6cbd9..6c577fa6 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -71,6 +71,7 @@ import { useConnected } from "./component/use-connected"
+ import { DialogMcp } from "./component/dialog-mcp"
+ import { DialogStatus } from "./component/dialog-status"
+ import { DialogConfig } from "./component/dialog-config"
++import { DialogGlydSettings, useGlydFile } from "./component/dialog-glyd-settings"
+ import { DialogDebug } from "./component/dialog-debug"
+ import { DialogPair } from "./component/dialog-pair"
+ import { DialogHighlights } from "./component/dialog-highlights"
+@@ -511,6 +512,7 @@ function App() {
+   const client = useClient()
+   const toast = useToast()
+   const updater = useUpdateNotification()
++  useGlydFile()
+   const theme = useTheme()
+   const { mode, supports, setMode, locked, lock, unlock, afterPaint } = useThemes()
+   const data = useData()
+@@ -1093,6 +1095,15 @@ function App() {
+         },
+         category: "System",
+       },
++      {
++        name: "glyd.settings",
++        title: "Glyd's settings: chat length, level, memory",
++        slash: { name: "glyd" },
++        run: () => {
++          dialog.replace(() => <DialogGlydSettings />)
++        },
++        category: "System",
++      },
+       {
+         name: "opencode.status",
+         title: "View status",
+diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
+index 3324c50e..c0222e65 100644
+--- a/packages/tui/src/component/dialog-config.tsx
++++ b/packages/tui/src/component/dialog-config.tsx
+@@ -5,6 +5,7 @@ import { useThemes } from "../context/theme"
+ import { useDialog, type DialogContext } from "../ui/dialog"
+ import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
+ import { useToast } from "../ui/toast"
++import { DialogGlydSettings } from "./dialog-glyd-settings"
+ import { DialogThemeList } from "./dialog-theme-list"
+ 
+ type Setting = {
+@@ -396,6 +397,9 @@ export const settings: Setting[] = [
+   },
+ ]
+ 
++/** The row that opens Glyd's own settings, in place of a setting's number. */
++const GLYD = -1
++
+ export function settingID(setting: Setting) {
+   return setting.path.join(".")
+ }
+@@ -433,8 +437,17 @@ export function DialogConfig(props: { current?: string }) {
+     const index = setting.values?.indexOf(current)
+     return index === undefined || index < 0 ? String(current) : (setting.labels?.[index] ?? String(current))
+   }
+-  const options = createMemo(() =>
+-    settings.map((setting, index) => ({
++  const options = createMemo(() => [
++    {
++      title: "Models and memory",
++      category: "Glyd",
++      searchText: "glyd chat length context level users requests drafting keep alive pin thinking temperature model settings",
++      footer: "open",
++      footerOverhang: undefined,
++      detail: "How Glyd runs the model: its chat length, its level, how long it stays in memory",
++      value: GLYD,
++    },
++    ...settings.map((setting, index) => ({
+       title: setting.title,
+       category: setting.category,
+       searchText: setting.keywords?.join(" "),
+@@ -447,10 +460,10 @@ export function DialogConfig(props: { current?: string }) {
+       detail: newDesigns() ? setting.description : undefined,
+       value: index,
+     })),
+-  )
++  ])
+ 
+   async function change(direction: number, index = selected()) {
+-    if (saving()) return
++    if (saving() || index === GLYD) return
+     const setting = settings[index]
+     const current = value(setting)
+     const choices = values(setting)
+@@ -485,6 +498,7 @@ export function DialogConfig(props: { current?: string }) {
+       filterThreshold={0.7}
+       onMove={(option) => setSelected(option.value)}
+       onSelect={(option) => {
++        if (option.value === GLYD) return dialog.replace(() => <DialogGlydSettings />)
+         const open = settings[option.value].open
+         if (newDesigns() && open) return open(dialog)
+         void change(1, option.value)
