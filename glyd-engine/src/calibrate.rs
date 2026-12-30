@@ -926,7 +926,7 @@ fn loaded(
         }
         _ => return err(format!("{model}: its loader does not keep apart what this GPU does not hold")),
     };
-    Ok((Run::One((one.load)(dir, m, &OneGpuLoad { o, level, draft: None, head: None, experts, saved: None, embed: false })?), plan.words))
+    Ok((Run::One((one.load)(dir, m, &OneGpuLoad { o, level, draft: None, head: None, experts, saved: None, embed: false, rest: None })?), plan.words))
 }
 
 /// The first few of `names`, and how many more.

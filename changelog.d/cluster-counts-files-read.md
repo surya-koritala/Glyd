@@ -1,0 +1,2 @@
+- `glyd cluster` takes two copies of a model for the same where they differ only in files that Glyd does not read, as when another tool downloaded one of them with its `.gitattributes`. A cluster that was saved with such a copy has to be set up once more with a new `--state-dir`.
+- A machine of a `glyd cluster` that takes a model's files from the first one gets the chat template of a model that keeps it in `tokenizer-compat/`.

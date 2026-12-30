@@ -4448,6 +4448,14 @@ fn lfm3_reads_its_config_as_the_releases_code_does() {
         other => panic!("block {b}: {other:?}"),
     };
     assert_eq!((attn(&base, 2).rope, attn(&base, 4).rope, attn(&base, 4).window), (Some(Rope::proportional(1e6, 8, 0.5)), Some(Rope::plain(1e4, 8)), Some(3)));
+    // (a text model's MLX checkpoint carries an empty tower's config, which says nothing; one that says something is refused)
+    let with = |v: serde_json::Value| {
+        let mut c = ok.clone();
+        c["vision_config"] = v;
+        describe(&c)
+    };
+    assert_eq!(with(serde_json::json!({})).unwrap_or_else(|e| panic!("{}", e.msg)).desc.blocks.len(), base.desc.blocks.len());
+    assert!(with(serde_json::json!({"hidden_size": 8})).err().unwrap().msg.contains("config key vision_config is not understood"));
     // (the class's own: only the model type and the sizes that keep it small said)
     let bare = serde_json::json!({"model_type": "lfm3", "hidden_size": 32, "num_hidden_layers": 9, "vocab_size": 61, "intermediate_size": 48});
     let d = describe(&bare).unwrap_or_else(|e| panic!("{}", e.msg));

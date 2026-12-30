@@ -13,7 +13,7 @@
 //! | form | tensors beside a module `X` | weight [n, k] |
 //! |------|-----------------------------|---------------|
 //! | AWQ (AutoAWQ's GEMM layout, 4 bits) | `X.qweight` I32 [K, N/8], `X.qzeros` I32 [G, N/8], `X.scales` [G, N] | `(q - z[g, n]) * s[g, n]`, g = k / (K/G) |
-//! | GPTQ (AutoGPTQ, GPTQModel; 2, 4 or 8 bits) | `X.qweight` I32 [K/pack, N], `X.qzeros` I32 [G, N/pack], `X.scales` [G, N], `X.g_idx` I32 [K] | `(q - (z[g, n] + 1)) * s[g, n]`; `gptq_v2` stores z itself; g = g_idx[k], or k / group_size |
+//! | GPTQ (AutoGPTQ, GPTQModel; 2, 4 or 8 bits) | `X.qweight` I32 [K/pack, N], `X.qzeros` I32 [G, N/pack], `X.scales` [G, N], `X.g_idx` I32 [K] | `(q - (z[g, n] + 1)) * s[g, n]`; `gptq_v2` stores z itself, and so does a symmetric matrix whose stored zero point is already 2^(bits-1); g = g_idx[k], or k / group_size |
 //! | ModelOpt NVFP4 | `X.weight` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_scale_2` F32 | `e2m1(code) * (e4m3(scale) * scale_2)` |
 //! | ModelOpt NVFP4, a stack of experts | `X` U8 [E, N, K/2], `X_weight_scale` F8_E4M3 [E, N, K/16], `X_weight_scale_2` F32 [E] or [E, P] | expert e's rows in P equal parts, part p's as above by `scale_2[e, p]` |
 //! | ModelOpt NVFP4, a stack of experts with an amax (Inkling 2 Mini) | `X` U8 [E, N, K/2], `X_scale` F8_E4M3 [E, N, K/16], `X_amax` F32 [E], `X_outer_scale_denominator` F32 [1] | `e2m1(code) * e4m3(scale) * (amax[e] / denominator)` |
@@ -80,7 +80,12 @@ const SOURCE: &str = "quantized-source.json";
 
 /// The file a directory that stands for a quantized checkpoint read as stored keeps of it (`stand_in`): where the checkpoint is, its files as they were, and
 /// the bytes its weights hold when they are held as stored.
-const NATIVE: &str = "quantized-native.json";
+const NATIVE: &str = crate::records::NATIVE;
+
+/// That file's text in `dir`, where Glyd made the directory in its cache; None for any other.
+fn native_record(dir: &Path) -> Option<J> {
+    json::parse(&crate::records::read(dir, &["quantized-native", "quantized-plan"], NATIVE)?).ok()
+}
 
 /// E2M1's values, the low three bits the magnitude and the fourth the sign.
 const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
@@ -123,7 +128,8 @@ pub fn awq(qweight: &[u32], qzeros: &[u32], scales: &[f32], k: usize, n: usize, 
 
 /// A GPTQ matrix's tensors: `qweight` [ceil(k / pack), n], `qzeros` [groups, ceil(n / pack)], `scales` [groups, n], `g_idx` [k] where the checkpoint has
 /// one (else row k's group is k / `group_size`), and `zero_offset`: 1 for the first format (the stored zero point is one less than the one subtracted), 0
-/// for `gptq_v2`.
+/// for `gptq_v2`. `sym`: the config calls its scheme symmetric, whose zero point is 2^(bits-1) whatever the format: a stored 2^(bits-1) is that point
+/// itself (tools that name no format write it so), a stored one less is the first format's.
 pub struct Gptq<'a> {
     pub qweight: &'a [u32],
     pub qzeros: &'a [u32],
@@ -135,6 +141,7 @@ pub struct Gptq<'a> {
     pub groups: usize,
     pub group_size: usize,
     pub zero_offset: i32,
+    pub sym: bool,
 }
 
 pub fn gptq(t: &Gptq) -> Res<Vec<f32>> {
@@ -165,7 +172,15 @@ pub fn gptq(t: &Gptq) -> Res<Vec<f32>> {
     };
     // (a group's zero point, as subtracted: the stored one plus the format's offset, kept to the code's bits, so that a zero point of 0, stored by the
     // first format as all ones, is read as 0)
-    let zero = |g: usize, col: usize| (((t.qzeros[g * zwords + col / pack] >> ((col % pack) as u32 * bits)) & mask) as i32 + t.zero_offset) & mask as i32;
+    let half = 1i32 << (bits - 1);
+    let zero = |g: usize, col: usize| {
+        let stored = ((t.qzeros[g * zwords + col / pack] >> ((col % pack) as u32 * bits)) & mask) as i32;
+        if t.sym && stored == half {
+            half
+        } else {
+            (stored + t.zero_offset) & mask as i32
+        }
+    };
     let mut out = vec![0f32; n * k];
     let mut zeros = vec![0i32; groups];
     for col in 0..n {
@@ -457,9 +472,10 @@ pub fn bnb_shapes<'a>(names: impl Iterator<Item = &'a str>, state: &dyn Fn(&str)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Awq,
-    /// `v2`: the `gptq_v2` format, whose stored zero point is the one subtracted.
+    /// `v2`: the `gptq_v2` format, whose stored zero point is the one subtracted. `sym`: a symmetric scheme (`Gptq::sym`).
     Gptq {
         v2: bool,
+        sym: bool,
     },
     Nvfp4,
     Packed,
@@ -959,18 +975,30 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
                 return Err(refused(label, format!("GPTQ at {bits} bits, where the engine decodes GPTQ at 2, 4 and 8 (a word holds a whole number of codes)")));
             }
             Ok(Some(Scheme {
-                method: Method::Gptq { v2: format == "gptq_v2" },
+                method: Method::Gptq { v2: format == "gptq_v2", sym: q.get("sym").and_then(J::as_bool) == Some(true) },
                 bits: bits as u32,
                 group_size: int(&["group_size"]).filter(|g| *g > 0).unwrap_or(0) as usize,
             }))
         }
         "modelopt" => {
             let algo = q.get("quant_algo").and_then(J::as_str).unwrap_or("").to_ascii_uppercase();
-            // (FP8 is a scale a tensor, which `outs` holds each matrix to; ModelOpt's other algorithms, FP8 a channel or a block and the mixed ones, are
+            // (a release that names each module's own algorithm: NVFP4 where some are MXFP8, which `outs` tells apart by their tensors)
+            let mixed = || {
+                let of = q
+                    .get("quantized_layers")
+                    .and_then(J::as_object)?
+                    .iter()
+                    .map(|(_, m)| m.get("quant_algo").and_then(J::as_str))
+                    .collect::<Option<Vec<_>>>()?;
+                let nvfp4 = |a: &&str| matches!(*a, "NVFP4" | "W4A16_NVFP4");
+                (of.iter().any(nvfp4) && of.iter().all(|a| nvfp4(a) || *a == "MXFP8")).then_some(Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 })
+            };
+            // (FP8 is a scale a tensor, which `outs` holds each matrix to; ModelOpt's other algorithms, FP8 a channel or a block and other mixes, are
             // the engine's other readers' to load or refuse)
             Ok(match algo.as_str() {
                 "NVFP4" | "W4A16_NVFP4" => Some(Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 }),
                 "FP8" => Some(Scheme { method: Method::ModelOptFp8, bits: 8, group_size: 0 }),
+                "MIXED_PRECISION" => mixed(),
                 _ => None,
             })
         }
@@ -1107,7 +1135,7 @@ pub struct Out {
 fn suffixes(m: Method) -> &'static [&'static str] {
     match m {
         Method::Awq | Method::Gptq { .. } => &["qweight", "qzeros", "scales", "g_idx"],
-        Method::Nvfp4 => &["weight", "weight_scale", "weight_scale_2", "input_scale"],
+        Method::Nvfp4 => &["weight", "weight_scale", "weight_scale_2", "input_scale", "weight_scale_inv"],
         Method::Packed => &["weight_packed", "weight_scale", "weight_zero_point", "weight_shape", "weight_g_idx"],
         Method::Mlx => &["weight", "scales", "biases"],
         Method::Bnb4 { .. } => {
@@ -1238,6 +1266,15 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 (vec![*n, k], From::Gptq { bits, k: k as usize })
             }
             Method::Nvfp4 => {
+                // (MXFP8 beside NVFP4: a module of values of eight bits, each run of 32 of a row times its scale, `weight_scale_inv`)
+                if let (true, Some(("U8", scales)), [n, k]) = (dtype == "F8_E4M3", dims(&beside(4)), &shape[..]) {
+                    if scales != [*n, k / 32] || k % 32 != 0 {
+                        return Err(bad(x, format!("MXFP8 values of shape {shape:?} with scales of {scales:?}, where a scale is a run of 32 of a row")));
+                    }
+                    used.extend((0..sfx.len()).map(beside).filter(|n| t.contains_key(n)));
+                    out.push(Out { name: format!("{x}.weight"), shape: vec![*n, *k], from: From::CtMxfp8 });
+                    continue;
+                }
                 // (a module whose `weight` is not codes is not a quantized one)
                 let (true, Some(("F8_E4M3", [sn, runs])), Some(_)) = (dtype == "U8", dims(&beside(1)), dims(&beside(2))) else { continue };
                 let [n, half] = shape[..] else { return Err(bad(x, format!("NVFP4 codes of shape {shape:?}"))) };
@@ -1625,7 +1662,7 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
             let groups = dtype(2).map_or(0, |(_, shape)| shape[0] as usize);
             awq(&words(&read(0)?), &words(&read(1)?), &scales(2)?, k, n, groups).map_err(bad)
         }
-        (From::Gptq { bits, k }, Method::Gptq { v2 }) => {
+        (From::Gptq { bits, k }, Method::Gptq { v2, sym }) => {
             let groups = dtype(2).map_or(0, |(_, shape)| shape[0] as usize);
             let (qweight, qzeros, sc, idx) = (words(&read(0)?), words(&read(1)?), scales(2)?, g_idx(3)?);
             // (the config's group, where it is this matrix's; else one group a matrix, or equal groups of the size the scales' count says)
@@ -1645,6 +1682,7 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
                 groups,
                 group_size: size,
                 zero_offset: if v2 { 0 } else { 1 },
+                sym,
             };
             gptq(&t).map_err(bad)
         }
@@ -1711,7 +1749,7 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
         }
         (From::CtMxfp4, _) => crate::formats::mxfp4(&read(1)?, &read(2)?, n, k).map_err(|e| bad(e.msg)),
         (From::CtMxfp8, _) => {
-            let (q, sc) = (read(0)?, read(2)?);
+            let (q, sc) = (read(0)?, read(if s.method == Method::Nvfp4 { 4 } else { 2 })?);
             if q.len() != n * k || sc.len() * 32 != n * k {
                 return Err(bad(format!("{} values and {} scales for an MXFP8 matrix of {n} x {k}", q.len(), sc.len())));
             }
@@ -1878,8 +1916,7 @@ fn kept(name: &str, size: u64) -> bool {
         && !NOT.contains(&name)
         && !glyd_gpu::safetensors::INDEX_NAMES.contains(&name)
         && !WEIGHTS.iter().any(|w| name.ends_with(w))
-        && name != SOURCE
-        && name != NATIVE
+        && !crate::records::is_one(name)
         && size <= 64 << 20
 }
 
@@ -1954,6 +1991,10 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     // (a copy whose offset norms an earlier release wrote in fp32 is made again; every other copy stays)
     if r.outs.iter().any(|o| o.from == From::LessOne) {
         h.update(b"offset norms in bf16");
+    }
+    // (and a symmetric GPTQ copy, whose zero points an earlier release may have read one step off)
+    if r.scheme.method == (Method::Gptq { v2: false, sym: true }) {
+        h.update(b"symmetric zero points");
     }
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let out = root.join(made_name(label, dir, &key));
@@ -2069,7 +2110,7 @@ impl Native {
     /// The checkpoint the directory `dir` stands for (`stand_in`), None where `dir` stands for none; refused where its files are gone or are no longer the
     /// ones the directory was made of.
     pub fn open(dir: &Path) -> Done<Option<Native>> {
-        let Some(v) = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok()) else { return Ok(None) };
+        let Some(v) = native_record(dir) else { return Ok(None) };
         let get = |k: &str| v.get(k).and_then(J::as_str).map(str::to_string);
         let (Some(at), Some(label), Some(files)) = (get("dir"), get("model"), get("files")) else {
             return Err(Refusal::new(
@@ -2078,7 +2119,8 @@ impl Native {
             ));
         };
         let gone = |what: &str| Refusal::new(format!("{label}: its checkpoint in {at} {what}"), "Name the model again: glyd run MODEL");
-        let n = Native::read(Path::new(&at), &label)?.ok_or_else(|| gone("is not there"))?;
+        let from = crate::records::place(&at).ok_or_else(|| gone("is not a whole path on this computer"))?;
+        let n = Native::read(&from, &label)?.ok_or_else(|| gone("is not there"))?;
         match stamp_of(&n.r.ck) == files {
             true => Ok(Some(n)),
             false => Err(gone("has changed since the model was named")),
@@ -2147,16 +2189,19 @@ impl Native {
 
 /// The bytes the weights take as stored of the checkpoint the directory `dir` stands for (`stand_in`, `plan_dir`); None for another directory.
 pub fn native_held(dir: &Path) -> Option<u64> {
-    json::parse(&std::fs::read_to_string(dir.join(NATIVE)).ok()?).ok()?.get("held")?.as_u64()
+    native_record(dir)?.get("held")?.as_u64()
 }
 
 /// The weight files of the checkpoint the directory `dir` stands for; none for another directory.
 pub fn native_files(dir: &Path) -> Vec<PathBuf> {
-    let v = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok());
-    let (Some(at), Some(files)) = (v.as_ref().and_then(|v| v.get("dir")?.as_str()), v.as_ref().and_then(|v| v.get("files")?.as_str())) else {
+    let v = native_record(dir);
+    let at = v.as_ref().and_then(|v| v.get("dir")?.as_str()).and_then(crate::records::place);
+    let (Some(at), Some(files)) = (at, v.as_ref().and_then(|v| v.get("files")?.as_str())) else {
         return Vec::new();
     };
-    files.split(',').filter_map(|f| f.rsplitn(3, ':').nth(2)).map(|f| Path::new(at).join(f)).collect()
+    // (files of that folder, by their names)
+    let name = |f: &&str| glyd_gpu::safetensors::shard_path(f).is_some();
+    files.split(',').filter_map(|f| f.rsplitn(3, ':').nth(2)).filter(name).map(|f| at.join(f)).collect()
 }
 
 /// Whether this command's model runs on this computer's Apple GPU, whose kernels multiply by an MLX checkpoint's own codes: at the lossless level (none
@@ -2216,6 +2261,7 @@ pub(crate) fn stand_in(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str))
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let out = root.join(made_name(label, dir, &key));
     if std::fs::read_to_string(out.join(NATIVE)).is_ok_and(|t| t == native) {
+        crate::records::made_in(root);
         return Ok(Some(out));
     }
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", out.display()), "");
@@ -2233,6 +2279,7 @@ pub(crate) fn stand_in(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str))
     std::fs::write(tmp.join(SOURCE), text(vec![("model", s(label)), ("method", s(&n.r.scheme.name())), ("quantized", s(&types))])).map_err(io)?;
     table_of(&n.r.outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
     std::fs::write(tmp.join(NATIVE), &native).map_err(io)?;
+    crate::records::made_in(root);
     let _ = std::fs::remove_dir_all(&out);
     if std::fs::rename(&tmp, &out).is_err() {
         // (another run made it first)
@@ -2359,6 +2406,7 @@ pub fn plan_dir(
         table.write(&tmp.join(crate::sizes::GGUF_TENSORS));
         if let Some(b) = native {
             std::fs::write(tmp.join(NATIVE), format!("{{\"held\": {b}}}\n")).map_err(io)?;
+            crate::records::made_in(root);
         }
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -2783,6 +2831,7 @@ mod tests {
                     groups,
                     group_size: size,
                     zero_offset: if v2 { 0 } else { 1 },
+                    sym: false,
                 };
                 let got = gptq(&t).unwrap();
                 for col in 0..n {
@@ -2793,6 +2842,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A symmetric scheme's zero point is 2^(bits-1): stored one less by the first format, and as it is by tools whose config names no format. Both are
+    /// read as that point; without `sym` the first format's rule alone holds.
+    #[test]
+    fn a_symmetric_gptq_reads_both_ways_its_zero_point_is_stored() {
+        for bits in [2u32, 4, 8] {
+            let (half, max, n) = (1u32 << (bits - 1), 1u32 << bits, (32 / bits) as usize);
+            let codes: Vec<u32> = (0..n as u32).map(|i| i * 3 % max).collect();
+            let qweight = vec![pack_words(&codes, bits)[0]; n];
+            let read = |stored: u32, sym: bool| {
+                let qzeros = pack_words(&vec![stored; n], bits);
+                gptq(&Gptq {
+                    qweight: &qweight,
+                    qzeros: &qzeros,
+                    scales: &vec![0.5; n],
+                    g_idx: None,
+                    bits,
+                    k: n,
+                    n,
+                    groups: 1,
+                    group_size: n,
+                    zero_offset: 1,
+                    sym,
+                })
+                .unwrap()
+            };
+            let want: Vec<f32> = (0..n).flat_map(|_| codes.iter().map(|&q| (q as f32 - half as f32) * 0.5)).collect();
+            assert_eq!(read(half - 1, true), want, "{bits} bits, the first format's");
+            assert_eq!(read(half, true), want, "{bits} bits, the point itself");
+            assert_ne!(read(half, false), want, "{bits} bits, not said to be symmetric");
+        }
+        let c = json::parse(r#"{"quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": true}}"#).unwrap();
+        assert_eq!(scheme_of(&c, None, "m").unwrap_or_else(|r| panic!("{}", r.what)).unwrap().method, Method::Gptq { v2: false, sym: true });
     }
 
     /// compressed-tensors' pack-quantized form: signed codes and zero points stored plus 2^(bits-1), the codes packed along the inputs of a row, the zero
@@ -2865,11 +2948,11 @@ mod tests {
         assert!(no(r#"{"quant_method": "awq", "bits": 4, "zero_point": false}"#).contains("zero_point false"));
         assert_eq!(
             ok(r#"{"quant_method": "gptq", "bits": 4, "group_size": 128, "desc_act": true}"#),
-            Some(Scheme { method: Method::Gptq { v2: false }, bits: 4, group_size: 128 })
+            Some(Scheme { method: Method::Gptq { v2: false, sym: false }, bits: 4, group_size: 128 })
         );
         assert_eq!(
             ok(r#"{"quant_method": "gptq", "bits": 8, "group_size": -1, "checkpoint_format": "gptq_v2"}"#),
-            Some(Scheme { method: Method::Gptq { v2: true }, bits: 8, group_size: 0 })
+            Some(Scheme { method: Method::Gptq { v2: true, sym: false }, bits: 8, group_size: 0 })
         );
         assert!(no(r#"{"quant_method": "gptq", "bits": 3}"#).contains("GPTQ at 3 bits"));
         assert!(no(r#"{"quant_method": "gptq", "bits": 4, "is_marlin_format": true}"#).contains("marlin layout"));
@@ -2897,6 +2980,12 @@ mod tests {
             Some((Method::ModelOptFp8, "ModelOpt FP8".into()))
         );
         assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}"#), None);
+        // (a release that names each module's own: NVFP4 and MXFP8 are read; a mix with another form, or one that names none, is not this module's)
+        let mixed =
+            |of: &str| ok(&format!(r#"{{"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION", "quantized_layers": {{{of}}}}}"#)).map(|s| s.method);
+        let (a, b, c) = (r#""a": {"quant_algo": "W4A16_NVFP4"}"#, r#""b": {"quant_algo": "MXFP8"}"#, r#""c": {"quant_algo": "FP8"}"#);
+        assert_eq!(mixed(&format!("{a}, {b}")), Some(Method::Nvfp4));
+        assert_eq!([mixed(&format!("{a}, {c}")), mixed(b), mixed("")], [None, None, None]);
         assert_eq!(ok(r#"{"quant_method": "fp8", "weight_block_size": [128, 128]}"#), None);
         let legacy = json::parse(r#"{"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "NVFP4", "group_size": 16}}"#).unwrap();
         let plain = json::parse(r#"{"model_type": "llama"}"#).unwrap();
@@ -2934,7 +3023,7 @@ mod tests {
         stray.insert("l.k.weight_packed".into(), ("I32".into(), vec![4, 4]));
         assert!(outs(&s, &stray, "m").unwrap_err().what.contains("l.k.weight_packed"));
         // (a GPTQ module's bits are its own where its g_idx and its words' rows say so)
-        let g = Scheme { method: Method::Gptq { v2: false }, bits: 4, group_size: 128 };
+        let g = Scheme { method: Method::Gptq { v2: false, sym: false }, bits: 4, group_size: 128 };
         let mut t: Tensors = BTreeMap::new();
         for (name, d, shape) in
             [("a.qweight", "I32", vec![64u64, 96]), ("a.qzeros", "I32", vec![2, 24]), ("a.scales", "F16", vec![2, 96]), ("a.g_idx", "I32", vec![256])]
@@ -3018,6 +3107,52 @@ mod tests {
         assert!(lossy_words(&q, kind, false).contains("as lossy as the checkpoint, not the release's weights"));
         assert_eq!(materialize(&src, "src", &root.join("cache"), &log).unwrap().unwrap(), made);
         assert!(lossy_source(&src.to_string_lossy()).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A release that names each module's own algorithm (`MIXED_PRECISION`): its NVFP4 matrices and its MXFP8 ones (a scale, a power of two, a run of 32 of a row) are both made bf16 ones, the
+    /// activations' scale not kept; MXFP8 values whose scales are of another run are refused.
+    #[test]
+    fn a_release_of_nvfp4_and_mxfp8_matrices_is_made_bf16() {
+        let root = std::env::temp_dir().join(format!("glyd-quantized-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (n, k) = (4usize, 64usize);
+        let mut r = Rng(5);
+        let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next(256) as u8).collect();
+        let runs: Vec<u8> = (0..n * k / 16).map(|i| [0x38u8, 0x40, 0x30, 0x3c][i % 4]).collect();
+        // (every finite value of the eight bits, and scales of 1/8 to 4)
+        let values: Vec<u8> = (0..n * k).map(|i| (i % 0x7F) as u8 | ((i / 0x7F % 2) as u8) << 7).collect();
+        let powers: Vec<u8> = (0..n * k / 32).map(|i| 124 + (i % 6) as u8).collect();
+        write_st(
+            &src.join("model.safetensors"),
+            &[
+                ("m.a.input_scale", "F32", vec![], 1f32.to_le_bytes().to_vec()),
+                ("m.a.weight", "U8", vec![n as u64, (k / 2) as u64], codes.clone()),
+                ("m.a.weight_scale", "F8_E4M3", vec![n as u64, (k / 16) as u64], runs.clone()),
+                ("m.a.weight_scale_2", "F32", vec![1], 0.25f32.to_le_bytes().to_vec()),
+                ("m.b.weight", "F8_E4M3", vec![n as u64, k as u64], values.clone()),
+                ("m.b.weight_scale_inv", "U8", vec![n as u64, (k / 32) as u64], powers.clone()),
+                ("m.norm.weight", "BF16", vec![n as u64], vec![0x80, 0x3f].repeat(n)),
+            ],
+        );
+        let config = r#"{"model_type": "muse_glimmer", "dtype": "bfloat16", "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"m.a": {"quant_algo": "W4A16_NVFP4", "group_size": 16}, "m.b": {"quant_algo": "MXFP8", "group_size": 32}}}}"#;
+        std::fs::write(src.join("config.json"), config).unwrap();
+        let made = materialize(&src, "src", &root.join("cache"), &|_| {}).unwrap().unwrap();
+        let ck = Checkpoint::open(&made).unwrap();
+        assert_eq!(ck.names().collect::<Vec<&str>>(), ["m.a.weight", "m.b.weight", "m.norm.weight"]);
+        let read = |name: &str| -> Vec<u16> { ck.read(name).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        let a = modelopt_nvfp4(&codes, &runs, 0.25, n, k).unwrap();
+        assert_eq!(read("m.a.weight"), a.iter().map(|v| bf16_nearest(*v)).collect::<Vec<_>>());
+        let b = values.iter().enumerate().map(|(i, &v)| glyd_gpu::fp8::e4m3(v) * 2f32.powi(powers[i / 32] as i32 - 127));
+        assert_eq!(read("m.b.weight"), b.map(bf16_nearest).collect::<Vec<_>>());
+        let s = Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 };
+        let mut t: Tensors = BTreeMap::new();
+        t.insert("b.weight".into(), ("F8_E4M3".into(), vec![4, 64]));
+        t.insert("b.weight_scale_inv".into(), ("U8".into(), vec![4, 4]));
+        assert!(outs(&s, &t, "m").unwrap_err().what.contains("where a scale is a run of 32 of a row"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3597,7 +3732,7 @@ mod tests {
         assert!(at(Method::Bnb8).contains("compute from its 8-bit codes and each row's scale and held as bf16"));
         assert!(at(Method::Mlx).contains("compute from its codes, scales and biases and held as bf16"));
         assert!(at(Method::Awq).contains("compute from its codes, scales and zero points and held as bf16"));
-        assert!(at(Method::Gptq { v2: true }).contains("compute from its codes, scales and zero points and held as bf16"));
+        assert!(at(Method::Gptq { v2: true, sym: false }).contains("compute from its codes, scales and zero points and held as bf16"));
         assert!(at(Method::Nvfp4).contains("compute from its codes and scales and held as bf16"));
         assert!(at(Method::Packed).contains("zero points where it has them"));
         // (and no form's line names another's parts: only the MLX form has biases, and only AWQ and GPTQ always have zero points)
@@ -3607,7 +3742,7 @@ mod tests {
             Method::Nvfp4,
             Method::ModelOptFp8,
             Method::Awq,
-            Method::Gptq { v2: false },
+            Method::Gptq { v2: false, sym: false },
             Method::Packed,
             Method::Ct { forms: CT_FP8 },
         ] {
@@ -3660,6 +3795,8 @@ mod tests {
             ("granite-4.2-3b-MXFP4A16-GPTQ.json", "granite-4.2-3b.json", "compressed-tensors MXFP4", 280),
             ("granite-docling-v2-2b-FP8.json", "granite-docling-v2-2b.json", "compressed-tensors FP8", 168),
             ("granite-docling-v2-2b-W8A8-INT8.json", "granite-docling-v2-2b.json", "compressed-tensors INT8", 330),
+            // (each module's own form: the text model's 468 in NVFP4, the head and the embedding among them, the tower's 250 in MXFP8)
+            ("Muse-Glimmer-1.5-30B-NVFP4.json", "Muse-Glimmer-1.5-30B.json", "ModelOpt NVFP4", 718),
             // (#990: its form named by its hf_quant_config.json alone, the record's; its products of both streams (q, k, v, out, up, down), 12 a layer)
             ("Cosmos3-Edge-FP8.json", "Cosmos3-Edge.json", "ModelOpt FP8", 336),
         ] {
@@ -3681,6 +3818,27 @@ mod tests {
             let rel: serde_json::Value = serde_json::from_str(b["config"].as_str().unwrap()).unwrap();
             let r = crate::runtime::describe::describe(&rel).unwrap_or_else(|e| panic!("{bf}: {}", e.msg));
             assert_eq!(format!("{:?}", (&d.desc, &d.blocks, &d.shapes)), format!("{:?}", (&r.desc, &r.blocks, &r.shapes)), "{q}");
+        }
+    }
+
+    /// A Gemma 4 text model in GPTQ with a head of its own beside the embedding (a published checkpoint's header, 329 matrices, the head one of them; no format
+    /// named, the scheme symmetric): it decodes to what its description reads, every tensor, and the head is read, not the embedding in its place.
+    #[test]
+    fn a_gptq_gemma_with_a_head_of_its_own_decodes_to_what_its_description_reads() {
+        let h: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/gemma-4-12B-it-GPTQ-INT4.json")).unwrap();
+        let t: Tensors = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+        let s = scheme_of(&json::parse(h["config"].as_str().unwrap()).unwrap(), None, "m").unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
+        assert_eq!(s, Scheme { method: Method::Gptq { v2: false, sym: true }, bits: 4, group_size: 128 });
+        let o = outs(&s, &t, "m").unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
+        assert_eq!(o.iter().filter(|x| x.from != From::Copy).count(), 329);
+        let (made, t16) = decoded_record(&h, &t).unwrap();
+        let shape = |n: &str| t16.get(n).map(|x| x.1.clone());
+        let d = crate::runtime::describe::describe_held(&made, &t16.keys().cloned().collect()).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(!d.desc.head.tied);
+        assert_eq!(d.head.as_deref(), Some("lm_head.weight"));
+        assert_eq!((shape("lm_head.weight"), d.shapes.get("lm_head.weight").cloned()), (Some(vec![262144, 3840]), Some(vec![262144, 3840])));
+        for n in d.names() {
+            assert!(t16.contains_key(&n), "{n}");
         }
     }
 
@@ -4208,6 +4366,8 @@ mod tests {
             ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256),
             ("GLM-5.3-Flash-4bit", 37338, 0),
             ("LFM3-1.7B-OptiQ-4bit", 154, 0),
+            // (its config carries an empty vision_config)
+            ("LFM3-1.7B-MLX-8bit", 154, 0),
             ("Mellum2.1-12B-A2.5B-Thinking-6bit", 5518, 0),
             ("granite-4.2-3b-MLX-w4e8", 282, 0),
             ("Nanbeige4.3-3B-oQ8e", 156, 0),
@@ -4230,7 +4390,8 @@ mod tests {
             // (mlx-vlm's tower is the release's, tensor for tensor, its one convolution turned back; GLM-5.3's conversion keeps its under the release's names)
             let l = l.unwrap();
             assert!(made.get("generation_config").is_none() && l.towers.is_empty(), "{f}");
-            assert_eq!(made.get("vision_config").is_some(), f.starts_with("MiniCPM-V") || f.starts_with("GLM"), "{f}");
+            let tower = made.get("vision_config").and_then(|v| v.as_object()).is_some_and(|v| !v.is_empty());
+            assert_eq!(tower, f.starts_with("MiniCPM-V") || f.starts_with("GLM"), "{f}");
             assert_eq!(l.turned.len(), usize::from(f.starts_with("MiniCPM-V")), "{f}");
             if let Some(release) = f.strip_suffix("-4bit").filter(|_| f.starts_with("MiniCPM-V")) {
                 let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{release}.json"));

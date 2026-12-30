@@ -463,6 +463,14 @@
     "plan": "e573993f87371fd6",
     "family": "Layers"
   },
+  "headers/LFM3-1.7B-MLX-8bit.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "f88d35298b1cb8f6",
+    "weights": "b987f9af3f494f80",
+    "plan": "0fa9ead20583f698",
+    "family": "Layers"
+  },
   "headers/LFM3-1.7B-OptiQ-4bit.json": {
     "blocks": 48,
     "tensors": 286,
@@ -614,6 +622,14 @@
     "weights": "987ad1afb0cb1bf6",
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
+  },
+  "headers/Muse-Glimmer-1.5-30B-NVFP4.json": {
+    "blocks": 104,
+    "tensors": 627,
+    "kinds": "fc09e98e170c89e7",
+    "weights": "efd3c9653534f7cc",
+    "plan": "2f2c2c8a72a480a3",
+    "family": "Layers"
   },
   "headers/Muse-Glimmer-1.5-30B.json": {
     "blocks": 104,
@@ -830,6 +846,14 @@
     "weights": "33823caf8e1f8dfe",
     "plan": "fe242463b5f30e13",
     "family": "Layers"
+  },
+  "headers/gemma-4-12B-it-GPTQ-INT4.json": {
+    "blocks": 96,
+    "tensors": 667,
+    "kinds": "ef54324305b2b4ef",
+    "weights": "43d8a0766a3be2eb",
+    "plan": "2aa54b4b648969cb",
+    "family": "Gemma4"
   },
   "headers/gemma-4-12B-it.json": {
     "blocks": 96,

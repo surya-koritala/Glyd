@@ -3104,8 +3104,16 @@ fn draft_model(
     let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
     let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
-    let load =
-        OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, head: None, experts: None, saved: None, embed: false };
+    let load = OneGpuLoad {
+        o: crate::dynamic::Opts { ctx, ..o.clone() },
+        level: plan.layout,
+        draft: None,
+        head: None,
+        experts: None,
+        saved: None,
+        embed: false,
+        rest: None,
+    };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
     crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
@@ -3354,7 +3362,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => vec![&gpu],
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
-    let split = crate::parts::said(Some(&dir), &c, layout).map(|s| format!("not lossless: {s}"));
+    let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
     let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
@@ -4100,6 +4108,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         experts,
         saved: saved.as_ref(),
         embed: plan.embed > 0,
+        rest: plan.rest,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     // (the copies of its smaller matrices that the plan has room for, before anything is captured that reads them)

@@ -1,0 +1,2 @@
+outcome: refused: config key vision_config
+why: the MLX release's config carries an empty vision_config, which the family's builder takes as saying nothing; the generic reading does not

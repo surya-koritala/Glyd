@@ -408,6 +408,8 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            rest: None,
+            rest_else: None,
             copies: 0,
         }
     }

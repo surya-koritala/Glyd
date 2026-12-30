@@ -639,6 +639,25 @@ fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
     assert!(f.refusal.is_none() && j["experts"].is_null(), "{}", f.text);
     let at = |k: &str| j[k].as_u64().unwrap_or_else(|| panic!("{k}: {}", f.text));
     assert_eq!(at("users"), 4, "{}", f.text);
+    // (that GPU holds the model with everything in four bits alone, as it did before the matrices every token reads were in six; one with 48 GB has those in six and says so)
+    assert!(j["parts"].as_str().is_some_and(|p| p.starts_with("everything in four bits")), "{}", f.text);
+    let roomy = fit_report(&crate::args::Args::from(["fit", &format!("{}:wren", dir.display()), "--machine", "a6000"].map(String::from)))
+        .unwrap_or_else(|r| panic!("{}", r.what));
+    assert!(roomy.json["parts"].as_str().is_some_and(|p| p.contains("six bits")), "{}", roomy.text);
+    // (a 24 GB card for one user of a server: six bits would leave less than a coding agent's first message takes, so everything is in four, and the context at which it is not is said and holds)
+    let desk = |more: &[&str]| {
+        let model = format!("{}:wren", dir.display());
+        let words = [&["fit", &model, "--machine", "rtx4090", "--users", "1"], more].concat();
+        fit_report(&args(&words)).unwrap_or_else(|r| panic!("{}", r.what))
+    };
+    let own = desk(&[]);
+    assert!(own.json["context"].as_u64().is_some_and(|n| n >= 16384), "{}", own.text);
+    assert!(own.json["parts"].as_str().is_some_and(|p| p.starts_with("everything in four bits")), "{}", own.text);
+    let least = own.json["parts_else"]["context"].as_u64().unwrap_or_else(|| panic!("{}", own.text));
+    assert!(own.text.contains(&format!("with --context {least} everything but the routed experts is in six bits")), "{}", own.text);
+    let closer = desk(&["--context", &least.to_string()]);
+    assert_eq!(closer.json["context"].as_u64(), Some(least), "{}", closer.text);
+    assert!(closer.json["parts"].as_str().is_some_and(|p| p.ends_with("everything else in six bits")), "{}", closer.text);
     assert_eq!(pools_hold(&mut lows, &c, 4, at("kv_bytes"), at("context") as usize, at("chunk") as usize), Some(true), "{}", f.text);
     let said = match fit("8") {
         Ok(f) => f.refusal.map(|r| r.what).unwrap_or_else(|| panic!("8 users planned: {}", f.text)),
@@ -871,6 +890,9 @@ fn a_draft_head_is_planned_of_what_the_contexts_leave() {
     assert_eq!([1, 4, 8, 12, 16, 48, 64].map(|u| head_places(u, 64, 3)), [3, 12, 24, 36, 48, 48, 48]);
     assert_eq!([1, 4, 8, 12, 16, 48].map(|u| head_places(u, 48, 3)), [3, 12, 24, 36, 36, 36]);
     assert_eq!([1, 4, 8, 48].map(|u| head_places(u, 16, 3)), [3, 12, 12, 12]);
+    // (one user's copies from its own text are more than the head's guesses, and never more than the step has rows for)
+    assert_eq!([1, 2, 4, 16].map(|u| guess_places(u, 16, 3, 15)), [15, 7, 12, 12]);
+    assert_eq!([guess_places(1, 4, 3, 15), guess_places(1, 1, 3, 15), guess_places(1, 64, 15, 7)], [3, 0, 15]);
     // (a block drafter's fifteen: one user's whole block, then the step's rows shared)
     assert_eq!([1, 2, 4, 8, 16, 64].map(|u| head_places(u, 64, 15)), [15, 30, 60, 60, 60, 60]);
     // (`--no-draft` leaves it out, and `run`, whose one reply the scheduler does not hold, is planned as it was)
@@ -1083,7 +1105,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
         assert_eq!((with.context, with.kv, with.users), (without.context, without.kv, without.users), "{with:?} against {without:?}");
         assert!(with.text().contains("its draft model (") && !with.text().contains("draft head"), "{}", with.text());
         // (the guesses take no copies of states and no notes: the plan counts the ones its steps have rows for, and names no memory for them)
-        assert_eq!(h.places, head_places(with.users, rows, HEAD_GUESSES), "{with:?}");
+        assert_eq!(h.places, guess_places(with.users, rows, HEAD_GUESSES, COPY_GUESSES), "{with:?}");
         assert!(
             with.text().contains(&format!(", with room for up to {} guesses a step", h.places)) && !with.text().contains("in the notes"),
             "{}",
@@ -1125,7 +1147,7 @@ fn a_draft_model_that_reads_the_models_keys_is_planned_for_every_user() {
     .unwrap();
     let h = lv.beside.expect("a draft model").expect("its bytes");
     assert_eq!((h.weights, h.bytes(16, 8192, 16), h.per_token), (GEMMA_DRAFT_BYTES, GEMMA_DRAFT_BYTES, 0));
-    assert_eq!(h.places(16), head_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES));
+    assert_eq!(h.places(16), guess_places(16, crate::skinny::MOST_ROWS, HEAD_GUESSES, COPY_GUESSES));
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
@@ -1205,7 +1227,8 @@ fn a_block_draft_model_is_planned_for_every_user() {
         assert_eq!((h.block, h.guesses, h.places, h.place, p.draft, left), (true, 16, head_places(n, rows, 16), 0, 0, None), "{users} users");
         assert_eq!(p.pass, if n > 1 { PASS_ROWS } else { 0 }, "{users} users: {p:?}");
         let few = *of(&["serve", &m, "--users", users, "--draft-tokens", "2"]).0.head.held().unwrap();
-        assert_eq!((few.guesses, few.places), (2, head_places(n, rows, 2)), "{users} users, two guesses");
+        // (its copies from its own text are more than those)
+        assert_eq!((few.guesses, few.places), (2, guess_places(n, rows, 2, crate::dynamic::EXACT_ROWS - 1)), "{users} users, two guesses");
         let plain = of(&["serve", &m, "--users", users, "--no-draft"]).0;
         assert!(plain.head == Head::None && plain.kv < p.kv, "{users} users: {} bytes of keys and values with it, {} without", p.kv, plain.kv);
     }
@@ -1403,7 +1426,7 @@ fn guesses_past_one_a_user_take_nothing_from_the_conversations() {
         {
             let lv = sizing::level_of(&args(&["serve", "q"]), "q", "q", level, &mc(text), None, None, asked).unwrap_or_else(|r| panic!("{name}: {}", r.what));
             let h = lv.head.clone().expect("a model with a head").expect("its bytes");
-            let rows = (1..=64).find(|&r| head_places(users, r, HEAD_GUESSES) == users).expect("the rows of a step with one guess a user");
+            let rows = (1..=64).find(|&r| guess_places(users, r, HEAD_GUESSES, COPY_GUESSES) == users).expect("the rows of a step with one guess a user");
             let one = sizing::HeadOf { room: h.room.as_ref().map(|r| r.of_rows(rows)), ..h.clone() };
             let n = lv.needs(level, users, false, true, 0);
             for (gpu, free) in [(0, 56..=64u64), (1, 84..=96), (2, 168..=184)].into_iter().flat_map(|(g, r)| r.map(move |q| (g, q << 28))) {

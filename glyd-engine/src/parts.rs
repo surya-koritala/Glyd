@@ -74,9 +74,19 @@ pub(crate) fn tensor_of(m: &str) -> &str {
 }
 
 /// Whether the level `level` of a model of `family` holds the routed experts and the feed-forwards alone at its bits and everything else at six: the one line that says which levels are split
-/// so, and for which models. A model of the family with neither (its layers all mixers) is all at six bits there.
+/// so, and for which models. A model of the family with neither (its layers all mixers) is all at six bits there. Qwen4's hummingbird level holds everything but the experts lossless.
 fn splits(family: Family, level: Layout) -> bool {
-    matches!(level, Layout::Int4 | Layout::Hummingbird) && family == Family::NemotronH
+    match family {
+        Family::NemotronH => matches!(level, Layout::Int4 | Layout::Hummingbird),
+        Family::Qwen4 => level == Layout::Int4,
+        _ => false,
+    }
+}
+
+/// The layout that what the table of `family` at `level` names no level for takes where a GPU that would hold the whole model does not hold it by that table (`sizing::rest_is_short`): the level's own, as the
+/// family's was before its table was split. None for a family whose split level never had another form.
+pub fn rest_when_short(family: Family, level: Layout) -> Option<Layout> {
+    (family == Family::Qwen4 && splits(family, level)).then_some(level)
 }
 
 /// The layout of each part of a model at a level: a layout for some kinds of part, and one for everything else.
@@ -114,11 +124,30 @@ impl Parts {
         }
     }
 
+    /// The table of a save at `level` that says none (`of_save`): the family's as it was when saves began to say theirs, so that a save made before is held as it was made.
+    pub fn silent(family: Family, experts: bool, level: Layout) -> Parts {
+        match family {
+            Family::Qwen4 => Parts::all(level),
+            _ => Parts::of_family(family, experts, level),
+        }
+    }
+
+    /// `silent` of the model of a config.json.
+    pub fn silent_config(m: &ModelConfig, level: Layout) -> Parts {
+        let experts = || crate::runtime::describe::describe_config(m).is_ok_and(|d| !d.routed_experts().is_empty());
+        m.family().map_or(Parts::all(level), |f| Parts::silent(f, experts(), level))
+    }
+
+    /// The same table with everything it does not name at `layout`.
+    pub fn with_rest(self, rest: Layout) -> Parts {
+        Parts { rest, ..self }
+    }
+
     /// What the glyd.json of a save made by this table says of it (`SAID`), in the words `parse` reads. A save keeps in bf16 the matrices that are none of a block's products (the mixers of
-    /// residual streams, an attention's indexer's), and the loader packs those itself: by this table where the save says it, else by the family's. None where the two are the same: nothing is
+    /// residual streams, an attention's indexer's), and the loader packs those itself: by this table where the save says it, else by `silent`. None where the two are the same: nothing is
     /// to be said, and such a save is the one made before saves said it, byte for byte.
     pub fn to_say(&self, family: Family, experts: bool, level: Layout) -> Option<String> {
-        let own = Parts::of_family(family, experts, level);
+        let own = Parts::silent(family, experts, level);
         (!self.same_as(&own)).then(|| self.to_string())
     }
 
@@ -188,13 +217,6 @@ impl Parts {
     pub fn words(&self, experts: bool) -> Option<String> {
         const SAID: [&str; NAMED.len()] =
             ["the routed experts", "the shared experts", "the feed-forwards", "the attention", "the recurrent layers", "the embedding", "the LM head"];
-        let bits = |l: Layout| match l {
-            Layout::Int6 => "six bits".to_string(),
-            Layout::Int5 => "five bits".to_string(),
-            Layout::Int4 => "four bits".to_string(),
-            Layout::Tiered => "the release's own values (penguin)".to_string(),
-            l => format!("{}'s codes", word(l)),
-        };
         let mut said: Vec<(Layout, Vec<&str>)> = Vec::new();
         for (name, l) in SAID.iter().zip(&self.own).skip(usize::from(!experts)).filter_map(|(n, l)| l.filter(|&l| l != self.rest).map(|l| (*n, l))) {
             match said.iter_mut().find(|x| x.0 == l) {
@@ -270,11 +292,26 @@ fn word(l: Layout) -> &'static str {
     crate::levels::name_of(l)
 }
 
+/// The layout `l` as `Parts::words` says it.
+pub(crate) fn bits(l: Layout) -> String {
+    match l {
+        Layout::Int6 => "six bits".to_string(),
+        Layout::Int5 => "five bits".to_string(),
+        Layout::Int4 => "four bits".to_string(),
+        Layout::Tiered => "the release's own values (penguin)".to_string(),
+        l => format!("{}'s codes", word(l)),
+    }
+}
+
 /// What the model of the config.json `m` is at a level where its parts are not all in one layout, in words (`Parts::words`): as the saved directory `dir` holds it, or as it is packed. None where
-/// the level holds every matrix in one layout.
-pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout) -> Option<String> {
+/// the level holds every matrix in one layout by its table. `rest`: the layout of what its table names no level for, where the plan has it at another (`LoadPlan::rest`).
+pub fn said(dir: Option<&std::path::Path>, m: &ModelConfig, level: Layout, rest: Option<Layout>) -> Option<String> {
     let saved = dir.and_then(|d| crate::weights::v7_manifest(d).ok().flatten());
-    let table = Parts::of_config(m, level);
+    let own = Parts::of_config(m, level);
+    let table = rest.map_or(own, |l| own.with_rest(l));
+    if let (None, Some(all)) = (&saved, table.one().filter(|_| rest.is_some_and(|l| l != own.rest))) {
+        return Some(format!("everything in {}, for want of room: a GPU with more has what every token goes through in {}", bits(all), bits(own.rest)));
+    }
     if saved.is_none() && table.one().is_some() {
         return None;
     }
@@ -357,6 +394,15 @@ mod tests {
         // (its mixers are at six bits with experts beside them or none)
         assert_eq!(Parts::of(Family::NemotronH, false, Layout::Int4), Parts::of(Family::NemotronH, true, Layout::Int4));
         assert_eq!(Parts::of(Family::Qwen35, true, Layout::Int4).one(), Some(Layout::Int4));
+        // (Qwen4's at wren alone: at hummingbird the rest is lossless)
+        let p = Parts::of(Family::Qwen4, true, Layout::Int4);
+        assert_eq!(p.at(Part::Experts), Layout::Int4);
+        for x in [Part::Shared, Part::Attention, Part::Recurrent, Part::Embedding, Part::Head, Part::Other] {
+            assert_eq!(p.at(x), Layout::Int6, "{x:?}");
+        }
+        for level in [Layout::Tiered, Layout::Hummingbird, Layout::Int6, Layout::Int5] {
+            assert_eq!(Parts::of(Family::Qwen4, true, level).one(), Some(level));
+        }
     }
 
     /// A table is read from words and says itself in the same words; an unknown kind, a level no part is held at, a kind said twice, a table with no rest and experts at another level than the
@@ -436,6 +482,11 @@ mod tests {
         for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
             assert_eq!(Parts::all(level).to_say(Family::Qwen4, true, level), None, "{level:?}");
         }
+        // (a save that says none is as it was made, every part of Qwen4's at wren in four bits; one made by the family's table now says so)
+        assert_eq!(Parts::silent(Family::Qwen4, true, Layout::Int4).one(), Some(Layout::Int4));
+        assert_eq!(Parts::silent(Family::NemotronH, true, Layout::Int4), Parts::of_family(Family::NemotronH, true, Layout::Int4));
+        let own = Parts::of_family(Family::Qwen4, true, Layout::Int4);
+        assert_eq!(own.to_say(Family::Qwen4, true, Layout::Int4).as_deref(), Some("experts=wren,mlp=wren,rest=kestrel"));
         assert_eq!(Parts::of_family(Family::NemotronH, true, Layout::Hummingbird).to_say(Family::NemotronH, true, Layout::Hummingbird), None);
         assert_eq!(Parts::of_save(&manifest(""), Layout::Int4).unwrap(), None);
         for (parts, why) in [

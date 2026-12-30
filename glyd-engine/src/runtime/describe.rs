@@ -666,10 +666,12 @@ impl<'a> Keys<'a> {
         }
     }
     /// A key no getter read refuses the config, unless it is inert or null: a null value sets nothing (a dense release's config may carry its
-    /// family's expert keys as null, as gemma-4-31B-it's `expert_intermediate_size` is), as a getter reads null as absent.
+    /// family's expert keys as null, as gemma-4-31B-it's `expert_intermediate_size` is), as a getter reads null as absent. A tower's config that is an
+    /// empty object sets nothing either (a text model's MLX checkpoint may carry `"vision_config": {}`, as LFM3-1.7B-MLX-8bit's does).
     pub(crate) fn finish(&self) -> Result<()> {
         let used = self.used.borrow();
-        not_understood(&self.what, self.m.iter().filter(|(k, v)| !used.contains(*k) && !inert(k) && !v.is_null()).map(|(k, _)| k))
+        let said = |k: &str, v: &Value| !v.is_null() && !(matches!(k, "vision_config" | "audio_config") && v.as_object().is_some_and(Map::is_empty));
+        not_understood(&self.what, self.m.iter().filter(|(k, v)| !used.contains(*k) && !inert(k) && said(k, v)).map(|(k, _)| k))
     }
 }
 
@@ -11127,6 +11129,9 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
     };
     let mut out = finish(&k, desc, if eg2 { &names::EMBEDDING_GEMMA2 } else { &names::GEMMA }, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
+    if let Some(h) = &out.head {
+        shapes.insert(h.clone(), vec![vocab, d]);
+    }
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(pl) = per_layer {
         let x = names::roles(if eg2 { part::EG2_PER_LAYER_IN } else { part::GEMMA_PER_LAYER_IN }, prefix.trim_end_matches('.'), 0, all);

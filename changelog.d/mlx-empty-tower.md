@@ -1,0 +1,1 @@
+- A text model's MLX checkpoint whose config carries an empty `vision_config` runs, as LFM's MLX releases do. It was refused before.

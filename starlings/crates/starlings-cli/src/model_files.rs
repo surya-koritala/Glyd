@@ -9,7 +9,72 @@ use std::{
 /// Every file of a model directory that is hashed, by its name there: its bytes and digest.
 pub type Assets = BTreeMap<String, (u64, Digest)>;
 
-/// Hash every root file and chat template, including all weight shards. Hub
+/// Whether the file at `name` in a model's folder is the model's own: what `glyd fetch` takes of a
+/// release's top (glyd-engine/src/hub.rs, `wanted`: all that its engine and its server read there,
+/// and the model card with its license), and its chat templates. A copy that another tool made may
+/// hold more, the Hub's `.gitattributes`, pictures, code: it is the same model with and without.
+/// (Every weight file at the top is counted, a second copy too that a download leaves out: which of
+/// two is read is the engine's to say.)
+pub fn is_own(name: &str) -> bool {
+    const ENDINGS: [&str; 5] = [".safetensors", ".json", ".txt", ".model", ".jinja"];
+    match name.split_once('/') {
+        Some((TEMPLATES, file)) => !file.contains('/'),
+        Some(_) => name == COMPAT_TEMPLATE,
+        None if name.starts_with('.') => false,
+        None => {
+            let up = name.to_ascii_uppercase().replace('-', "_");
+            ENDINGS.iter().any(|e| name.ends_with(e))
+                || name.starts_with("tokenizer")
+                || name == "README.md"
+                || ["LICENSE", "LICENCE", "NOTICE"]
+                    .iter()
+                    .any(|l| up.starts_with(l))
+                || ["USE_POLICY", "ACCEPTABLE_USE"]
+                    .iter()
+                    .any(|l| up.contains(l))
+        }
+    }
+}
+/// The folder of a model's named chat templates.
+const TEMPLATES: &str = "chat_templates";
+/// The template that a release whose chat format is code gives other engines, and ours reads.
+const COMPAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
+
+/// The model's own files (`is_own`) in the folder `model`, by name.
+pub(crate) fn own(model: &Path) -> Result<BTreeMap<String, std::path::PathBuf>, String> {
+    let mut found = BTreeMap::new();
+    let mut take = |directory: &Path, prefix: &str| -> Result<(), String> {
+        for entry in fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let folder = entry.file_type().map_err(|e| e.to_string())?.is_dir();
+            // (a name that is no UTF-8 is none of a model's)
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let name = format!("{prefix}{name}");
+            if is_own(&name) && !(prefix.is_empty() && folder) {
+                found.insert(name, entry.path());
+            }
+        }
+        Ok(())
+    };
+    take(model, "")?;
+    // (a folder that is a link may lead anywhere: it is refused, or none of the model's)
+    let folder = |path: &Path| fs::symlink_metadata(path).map(|m| m.is_dir()).ok();
+    let templates = model.join(TEMPLATES);
+    match folder(&templates) {
+        Some(true) => take(&templates, "chat_templates/")?,
+        Some(false) => return Err("chat_templates must be a real directory".into()),
+        None => {}
+    }
+    let compat = model.join(COMPAT_TEMPLATE);
+    if compat.parent().and_then(folder) == Some(true) && compat.is_file() {
+        found.insert(COMPAT_TEMPLATE.into(), compat);
+    }
+    Ok(found)
+}
+
+/// Hash every file of the model's own (`is_own`), including all weight shards. Hub
 /// snapshots may use file symlinks into their blob store; directory symlinks are refused.
 /// This verifies files at load time, not hostile same-user mutation while a model is running.
 pub fn digest(model: &Path) -> Result<Digest, String> {
@@ -260,104 +325,83 @@ pub fn sealed_reading(
     let mut held = Vec::new();
     let mut writable = Vec::new();
     let mut assets = BTreeMap::new();
-    let mut directories = vec![(model.to_path_buf(), String::new())];
-    while let Some((directory, prefix)) = directories.pop() {
-        for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| "non-UTF-8 model filename")?;
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if prefix.is_empty() && name == "chat_templates" {
-                if !kind.is_dir() {
-                    return Err("chat_templates must be a real directory".into());
-                }
-                directories.push((entry.path(), "chat_templates/".into()));
-                continue;
-            }
-            if kind.is_dir() && prefix.is_empty() {
-                // The supported engine reads root assets and chat_templates only.
-                continue;
-            }
-            let metadata = fs::metadata(entry.path()).map_err(|e| e.to_string())?;
-            if !metadata.is_file() || assets.len() >= 65_536 {
-                return Err("invalid model asset or too many files".into());
-            }
-            let key = format!("{prefix}{name}");
-            if key.ends_with(HEADER) {
-                return Err("invalid model asset name".into());
-            }
-            let claim = match read {
-                Read::All => None,
-                Read::Small => blob_digest(model, &entry.path(), &key),
-                Read::Own(own) if own.contains(&key) => None,
-                Read::Own(_) => blob_digest(model, &entry.path(), &key),
-            };
-            let mut file = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
-            let before = file.metadata().map_err(|e| e.to_string())?;
-            if !before.is_file() {
-                return Err("model asset is not a regular file".into());
-            }
-            // (#1316: every weight file's header, read in full on every machine: a stage's engine
-            // reads every file's names, dtypes and shapes, and the tensors of its layers' alone)
-            if prefix.is_empty() && key.ends_with(".safetensors") {
-                let header = header_digest(&mut file, before.len())
-                    .map_err(|e| format!("model asset {name}: {e}"))?;
-                assets.insert(format!("{key}{HEADER}"), header);
-            }
-            if let Some(digest) = claim {
-                let blob = fs::canonicalize(entry.path()).map_err(|e| e.to_string())?;
-                if let Ok(stamp) = trusted(&file, &entry.path())
-                    && held.len() < MOST_HELD
-                {
-                    held.push((key.clone(), file, stamp));
-                }
-                claimed.push((key.clone(), blob));
-                assets.insert(key, (before.len(), digest));
-                continue;
-            }
-            let began = std::time::SystemTime::now();
-            let stamped = match trusted(&file, &entry.path()) {
-                Ok(stamp) => Some(stamp),
-                Err(Untrusted::Writable(failing)) => {
-                    writable.push((failing, before.len()));
-                    None
-                }
-                Err(Untrusted::Unknown) => None,
-            };
-            let kept = known
-                .and_then(|k| k.get(&key))
-                .filter(|(s, _)| stamped.as_ref() == Some(s))
-                .map(|(_, d)| d.clone());
-            let read = kept.is_none();
-            let hash = match kept {
-                Some(hash) => hash,
-                None => {
-                    let hash = starlings_security::catalog::fingerprint(&mut file, before.len())
-                        .map_err(|e| format!("model asset {name}: {e:?}"))?;
-                    let after = file.metadata().map_err(|e| e.to_string())?;
-                    if before.len() != after.len()
-                        || before.modified().ok() != after.modified().ok()
-                        || stamp(&file, &entry.path()) != stamped
-                    {
-                        return Err("model changed while hashing".into());
-                    }
-                    hash
-                }
-            };
-            if let Some(s) = stamped.filter(|s| !read || settled(s, began)) {
-                seal.insert(key.clone(), (s.clone(), hash.clone()));
-                if held.len() < MOST_HELD {
-                    held.push((key.clone(), file, s));
-                }
-            }
-            // (a blob read in full whose bytes are not the SHA-256 it is named by: named)
-            if blob_digest(model, &entry.path(), &key).is_some_and(|named| named != hash) {
-                wrong.push(key.clone());
-            }
-            assets.insert(key, (before.len(), hash));
+    for (key, path) in own(model)? {
+        let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || assets.len() >= 65_536 {
+            return Err("invalid model asset or too many files".into());
         }
+        if key.ends_with(HEADER) {
+            return Err("invalid model asset name".into());
+        }
+        let claim = match read {
+            Read::All => None,
+            Read::Small => blob_digest(model, &path, &key),
+            Read::Own(own) if own.contains(&key) => None,
+            Read::Own(_) => blob_digest(model, &path, &key),
+        };
+        let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let before = file.metadata().map_err(|e| e.to_string())?;
+        if !before.is_file() {
+            return Err("model asset is not a regular file".into());
+        }
+        // (#1316: every weight file's header, read in full on every machine: a stage's engine
+        // reads every file's names, dtypes and shapes, and the tensors of its layers' alone)
+        if key.ends_with(".safetensors") && !key.contains('/') {
+            let header = header_digest(&mut file, before.len())
+                .map_err(|e| format!("model asset {key}: {e}"))?;
+            assets.insert(format!("{key}{HEADER}"), header);
+        }
+        if let Some(digest) = claim {
+            let blob = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+            if let Ok(stamp) = trusted(&file, &path)
+                && held.len() < MOST_HELD
+            {
+                held.push((key.clone(), file, stamp));
+            }
+            claimed.push((key.clone(), blob));
+            assets.insert(key, (before.len(), digest));
+            continue;
+        }
+        let began = std::time::SystemTime::now();
+        let stamped = match trusted(&file, &path) {
+            Ok(stamp) => Some(stamp),
+            Err(Untrusted::Writable(failing)) => {
+                writable.push((failing, before.len()));
+                None
+            }
+            Err(Untrusted::Unknown) => None,
+        };
+        let kept = known
+            .and_then(|k| k.get(&key))
+            .filter(|(s, _)| stamped.as_ref() == Some(s))
+            .map(|(_, d)| d.clone());
+        let read = kept.is_none();
+        let hash = match kept {
+            Some(hash) => hash,
+            None => {
+                let hash = starlings_security::catalog::fingerprint(&mut file, before.len())
+                    .map_err(|e| format!("model asset {key}: {e:?}"))?;
+                let after = file.metadata().map_err(|e| e.to_string())?;
+                if before.len() != after.len()
+                    || before.modified().ok() != after.modified().ok()
+                    || stamp(&file, &path) != stamped
+                {
+                    return Err("model changed while hashing".into());
+                }
+                hash
+            }
+        };
+        if let Some(s) = stamped.filter(|s| !read || settled(s, began)) {
+            seal.insert(key.clone(), (s.clone(), hash.clone()));
+            if held.len() < MOST_HELD {
+                held.push((key.clone(), file, s));
+            }
+        }
+        // (a blob read in full whose bytes are not the SHA-256 it is named by: named)
+        if blob_digest(model, &path, &key).is_some_and(|named| named != hash) {
+            wrong.push(key.clone());
+        }
+        assets.insert(key, (before.len(), hash));
     }
     if !assets.contains_key("config.json")
         || !assets.contains_key("tokenizer.json")
@@ -596,20 +640,7 @@ fn note(
 
 /// The files `sealed` would take, counted without opening them.
 fn count(model: &Path) -> Result<usize, String> {
-    let mut n = 0;
-    let mut directories = vec![(model.to_path_buf(), true)];
-    while let Some((directory, root)) = directories.pop() {
-        for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if root && entry.file_name() == "chat_templates" && kind.is_dir() {
-                directories.push((entry.path(), false));
-            } else if !(kind.is_dir() && root) {
-                n += 1;
-            }
-        }
-    }
-    Ok(n)
+    own(model).map(|files| files.len())
 }
 
 /// Where a machine's daemon in `state` keeps the seal of the model whose files are `digest`: a
@@ -1390,6 +1421,29 @@ mod tests {
             assert!(verify(b.path(), &approved).is_err(), "{name}");
             fs::write(&path, original).unwrap();
         }
+        // (another tool's copy of the same model)
+        for name in [
+            ".gitattributes",
+            "figure.png",
+            "modeling_x.py",
+            "pytorch_model.bin",
+        ] {
+            fs::write(b.path().join(name), b"not the model's").unwrap();
+        }
+        fs::create_dir(b.path().join("original")).unwrap();
+        fs::write(b.path().join("original/config.json"), b"{}").unwrap();
+        assert_eq!(digest(b.path()).unwrap(), approved);
+        assert_eq!(
+            Some(count(b.path()).unwrap()),
+            assets(b.path()).ok().as_ref().map(files)
+        );
+        // (the template of a release that gives its chat format as code is the model's)
+        fs::create_dir(b.path().join("tokenizer-compat")).unwrap();
+        assert_eq!(digest(b.path()).unwrap(), approved);
+        fs::write(b.path().join(COMPAT_TEMPLATE), b"template").unwrap();
+        assert!(assets(b.path()).unwrap().contains_key(COMPAT_TEMPLATE));
+        assert!(verify(b.path(), &approved).is_err());
+        fs::remove_file(b.path().join(COMPAT_TEMPLATE)).unwrap();
         fs::write(b.path().join("extra.safetensors"), b"extra").unwrap();
         assert!(verify(b.path(), &approved).is_err());
         fs::remove_file(b.path().join("extra.safetensors")).unwrap();
