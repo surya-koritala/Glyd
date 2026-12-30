@@ -906,8 +906,8 @@ pub fn quantized(g: &Gguf) -> Option<String> {
 /// What a command says of a quantized file `file` whose quantized types are `types` (`quantized`), before it reads or plans it.
 fn quantized_said(file: &str, types: &str) -> String {
     format!(
-        "glyd: {file} holds quantized weights: {types}. Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the \
-         file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at"
+        "glyd: {file} holds quantized weights: {types}. Each is decoded to the values llama.cpp computes from it (rounded to the nearest bf16), so the model is as lossy as the file is, not the release's \
+         weights; the memory it takes goes by the level it runs at, not by the file's size"
     )
 }
 
@@ -1674,7 +1674,9 @@ pub fn plan_dir_of(g: &Gguf, label: &str, repo: Option<&str>, root: &Path, data:
             std::fs::write(tmp.join(SOURCE), source).map_err(io)?;
         }
         // the file's tensors by their headers, as the planner reads them (src/sizes.rs: the Hugging Face names the engine loads, the bytes the file holds)
-        crate::sizes::Table::from_gguf(&outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
+        let mut table = crate::sizes::Table::from_gguf(&outs);
+        crate::dynamic::tables::as_stored(&mut table, &config, &|n| outs.iter().find(|o| o.name == n).and_then(|o| gguf_served::stored_bytes(g, o)));
+        table.write(&tmp.join(crate::sizes::GGUF_TENSORS));
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }

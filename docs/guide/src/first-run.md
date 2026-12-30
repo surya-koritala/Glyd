@@ -169,7 +169,7 @@ rounded to the nearest. What that means:
   does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
   they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
   repo of GGUF files as `gguf` with its files' quantizations.
-- Memory and speed are a 16-bit model's at the level it runs at, not the file's: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
+- Memory and speed go by the level it runs at, not by the file's size: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
   on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. An n-gram table in the computer's memory is the file's size, its rows
   decoded as they are used.
 - No copy of the weights is written: they are decoded from the file as they are loaded, on every start, and the file has to stay where it is. A

@@ -127,6 +127,16 @@ fn mean_names(d: &crate::runtime::describe::Described) -> Vec<String> {
     d.extra.iter().filter(|(r, _)| r == "ngram").flat_map(|(_, s)| s.names()).collect()
 }
 
+/// The tables of the model whose config.json is `config` that the host reads by rows (`host_names`), in `table` at the bytes `stored` says of each: a GGUF's own, where its rows are read in the file. Every other
+/// tensor, and one `stored` says nothing of, stays at the bytes it is held in.
+pub fn as_stored(table: &mut crate::sizes::Table, config: &str, stored: &dyn Fn(&str) -> Option<u64>) {
+    let Ok(c) = crate::runtime::config::ModelConfig::parse(config) else { return };
+    let names: std::collections::HashSet<String> = host_names(&c).into_iter().collect();
+    for r in table.rows.iter_mut().filter(|r| names.contains(&r.name)) {
+        r.bytes = stored(&r.name).unwrap_or(r.bytes);
+    }
+}
+
 /// The tensors of `table` the GPUs hold (the planner's table less the tables the description of `c` holds on the host, `host_names`, in either stored
 /// form: a table at 4 bits stands for its bf16 name, `formats::stands_for`), and the bytes of those in the computer's memory as stored: the checkpoint's
 /// files mapped, the page cache's.
@@ -950,6 +960,12 @@ mod tests {
         let (gpu, host) = off_gpu(&table, &c);
         assert_eq!(host, (0..12u64).map(|i| (78 * 131072 + 2 * i + 1) * 256 * 2).sum::<u64>());
         assert_eq!(gpu.rows.len() + 12, table.rows.len());
+        // (of a GGUF whose rows are read in the file: the tables at the file's bytes, but one that is stored in another way, and no other tensor)
+        let mut stored = table.clone();
+        let bytes = |n: &str| if n.contains("embedders.3.") { None } else { Some(1000) };
+        as_stored(&mut stored, h["config"].as_str().unwrap(), &bytes);
+        let (same, less) = off_gpu(&stored, &c);
+        assert_eq!((same, less), (gpu.clone(), 11 * 1000 + (78 * 131072 + 7) * 256 * 2));
         assert!(
             gpu.rows.iter().any(|r| r.name == "model.ngram_embeddings.post_projs.0.weight") && gpu.rows.iter().any(|r| r.name == "model.embed_tokens.weight")
         );

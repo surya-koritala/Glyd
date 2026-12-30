@@ -426,22 +426,35 @@ pub(crate) struct RowsAt {
     pub off: usize,
     pub stride: usize,
     pub ty: u32,
+    /// The bytes of all of them.
+    pub bytes: u64,
+}
+
+/// A row's bytes of the tensor `o` as the GGUF `g` stores it, and the stored tensor's row it begins at: None where its rows are not stored one after another as the release has them.
+fn stored_rows(g: &gguf::Gguf, o: &Out) -> Option<(usize, u64)> {
+    let own = o.ints.is_none() && o.floats.is_none() && o.values == Values::Stored && o.wide == o.cols && o.shape.len() > 1;
+    let (from, cols) = (own.then(|| o.contiguous()).flatten()?, o.cols as usize);
+    match gguf_quant::block(g.tensors[o.src].ty) {
+        Some((values, size)) if cols.is_multiple_of(values) => Some((cols / values * size, from)),
+        None if g.tensors[o.src].ty == BF16 => Some((cols * 2, from)),
+        _ => None,
+    }
+}
+
+/// The bytes such a tensor's rows take in the file.
+pub(crate) fn stored_bytes(g: &gguf::Gguf, o: &Out) -> Option<u64> {
+    stored_rows(g, o).map(|(stride, _)| o.rows * stride as u64)
 }
 
 /// The rows of tensor `name` of the weight file `weights`, where that is read in place: None where they are not stored one after another as the release has them.
 pub(crate) fn rows_at(weights: &Path, name: &str) -> Option<RowsAt> {
     let s = served(weights)?;
     let i = s.l.all.binary_search_by(|p| p.o.name.as_str().cmp(name)).ok()?;
-    let p = &s.l.all[i];
-    let (a, t) = (p.run.filter(|_| p.kind == Kind::Bf16)?, &s.f.gguf.tensors[p.o.src]);
-    let cols = p.o.cols as usize;
-    let stride = match gguf_quant::block(t.ty) {
-        Some((values, size)) if cols.is_multiple_of(values) => cols / values * size,
-        None if t.ty == BF16 => cols * 2,
-        _ => return None,
-    };
+    let p = Some(&s.l.all[i]).filter(|p| p.kind == Kind::Bf16)?;
+    let t = &s.f.gguf.tensors[p.o.src];
+    let (stride, from) = stored_rows(&s.f.gguf, &p.o)?;
     let (path, off) = s.f.place(t);
-    Some(RowsAt { path: path.into(), off: off as usize + a as usize * stride, stride, ty: t.ty })
+    Some(RowsAt { path: path.into(), off: off as usize + from as usize * stride, stride, ty: t.ty, bytes: p.o.rows * stride as u64 })
 }
 
 /// The GGUF's files that the weight file `weights` is read from, where it is read in place.

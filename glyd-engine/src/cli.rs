@@ -2292,6 +2292,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         if chatting.is_none() {
             ui.borrow_mut().line(&match k {
                 1 if users > 1 => format!("One user at a time, of the {users} asked for."),
+                1 => "One user at a time.".to_string(),
                 _ if k < users => format!("Up to {k} users at once (the GPU's free memory holds {k} of the {users} asked for)."),
                 _ => format!("Up to {k} users at once."),
             });
