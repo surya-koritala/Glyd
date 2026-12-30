@@ -1616,7 +1616,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   where two tokens are nearly as likely, or a draw falls next to the edge between two. `--exact-replies` holds every reply to the reply alone and drafts
   nothing: prompt lookup is off, the model's own draft head is left out, and a model that has a draft model needs `--no-draft` beside it. A server whose model
   it is not held for does not start and says why (`exact replies (--exact-replies) are not held for this model: ...`; Exact replies, below, lists the reasons).
-  `--no-draft` turns drafting off for every request.
+  `--no-draft` turns drafting off for every request. A server started with it, or a model with no draft head or draft model, reads the end of a prompt by other kernels than one that has either: the same rows, with sums
+  that round elsewhere. So a reply of the one may part from the other's where two tokens are nearly as likely; `draft: false` on a server that has a draft head or a draft model changes no prompt.
   The drafts are a draft model's where there is one (Gemma 4's own, which reads the model's keys and values, guesses for every user at once as a draft head does, and has its room as one has), or those of the block draft model that
   `--draft DIR` names, which guesses for every user in the place of the model's own draft head and may be stored in any quantized form that Glyd reads a model in (rows of the embedding that it holds otherwise than the model are read from its own files, and the start says how many; beside a Llama, Mistral, Qwen2 or Qwen3 model without experts none is loaded yet, and the start says so); else those of the draft head the release ships (`mtp.*`: the Qwen3.5 layout, Nemotron 3 and Qwen4), which the
   server loads at every level but penguin (where it does not yet, and says so). Where `--context` says how long a conversation is, that is held first and the

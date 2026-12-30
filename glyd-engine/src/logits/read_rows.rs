@@ -80,7 +80,7 @@ const LENS: [usize; 3] = [41, 100, 23];
 const PASSES: usize = 4 + 1 + 1;
 
 /// How far two rows of scores are apart, a share of the first's size.
-fn apart(a: &[f32], b: &[f32]) -> f64 {
+pub(super) fn apart(a: &[f32], b: &[f32]) -> f64 {
     let sum = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>().sqrt();
     let d = sum(&mut a.iter().zip(b).map(|(x, y)| *x as f64 - *y as f64)) / sum(&mut a.iter().map(|x| *x as f64));
     if d.is_finite() && a.len() == b.len() {
