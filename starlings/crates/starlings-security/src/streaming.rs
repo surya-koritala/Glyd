@@ -139,6 +139,9 @@ impl ClientResponse {
     pub fn scope(&self) -> &Scope {
         self.output.scope()
     }
+    pub fn credential(&self) -> Credential {
+        self.output.credential()
+    }
     pub(crate) fn new(socket: TcpStream, grant: Arc<Grant>) -> Result<Self> {
         socket.set_nonblocking(true)?;
         Ok(Self {
@@ -237,6 +240,11 @@ pub struct Credential {
     scope: Scope,
 }
 impl Credential {
+    /// Whether one key was shown for both, whichever models they asked for: a client may hold
+    /// several keys, given to several people.
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.token_hash == other.token_hash && self.client == other.client
+    }
     /// The one a token of these bytes has. It opens nothing: only an authority's own row lets a
     /// request in, or makes this one hold.
     pub fn of(

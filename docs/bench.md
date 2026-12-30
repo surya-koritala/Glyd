@@ -10,6 +10,9 @@ glyd-engine bench ibm-granite/granite-4.2-3b:wren --suite gate --runs 5 --no-dra
 glyd-engine bench --against http://127.0.0.1:8001 --suite bar --out vllm.json   # any OpenAI-compatible server: vLLM, SGLang, llama.cpp
 ```
 
+A server that asks for a key gets the one in the variable `--api-key-env NAME` names. It goes over https, or to this computer; over plain http to another computer only with `--send-key-over-http`.
+With `--own-glyd` it goes to a Glyd of this account on this computer, on connections that it has proved itself on, one for each request; the first that is not proved ends the bench. The key is in no result.
+
 For each load (a prompt kind and a number of simultaneous requests) it runs a warm-up round and `--runs` rounds. Every prompt is different from its first token on, so no prefix is shared; the prompts
 are fixed (`bench::prompt`: a question of about 35 tokens, or random words of a fixed seed to 1,000 to 32,000 tokens and a question that ignores them), so two runs of two programs read the same text.
 Each request is a streamed chat completion at temperature 0 with `--max-tokens` (128) and thinking off.
@@ -154,9 +157,10 @@ bandwidth    gbs, source
 versions     glyd_engine, git, server
 server       against (the URL, or null), engine, started_by_bench, users (asked of a server the bench starts), concurrency (what the server says it runs at once)
 config       suite, loads, runs, warmup, max_tokens, seed, open_loop (rate, burstiness, ttft_ms, itl_ms, good_share: as asked)
+quality      null, or with --eval gsm8k and tools: each problems, correct, accuracy; tools also wrong[] {question, form, why} and failed[]; with --quality next_token, kl_vs_ref
 contention   busy_before, utilization_median_pct, before, after (memory, utilization, clocks, the computer's load)
 idle_mib, peak_mib
-cells[]      prompt, conc, prompt_tokens, errors, ceiling_tps_per_user, pct_of_ceiling,
+cells[]      prompt, conc, prompt_tokens, errors, measured_unix (when its measured rounds began and ended), ceiling_tps_per_user, pct_of_ceiling,
              ttft_s, decode_tps_per_user, itl_ms, itl_p99_ms, agg_tps, prefill_tps: each {mean, sd, median, min, max, runs[]}
              requests: asked, answered, per_s and output_tps {mean, sd, median, min, max, runs[]}, ttft_ms, itl_ms, prompt_tokens and output_tokens {mean, p50, p90, p95, p99, max}, sent_late_ms
              goodput (with a target): ttft_ms, itl_ms (the targets), good, share, per_s and output_tps {mean, sd, median, min, max, runs[]}
@@ -165,8 +169,28 @@ cells[]      prompt, conc, prompt_tokens, errors, ceiling_tps_per_user, pct_of_c
              gpu_profile (GLYD_PROF=1 only): passes[] {kind, rows, prompt_tokens, passes, graphs, gpu_ms, queued_ms, launches, launches_in_graphs, launches_between_passes,
                                                        ops[] {op, ms, share, launches}, layers[] {kind, layers, ms, launches, ops[] {op, ms, launches}}},
                                              steps[] {kind, calls, wall_ms, gpu_ms, host_ms, between_ms}
+             cluster (a cluster only): machines[] {load_pct, heat_max_c, joules}, joules_per_token
 rate_sweep[] (--rate with a target)  prompt, requests, burstiness, good_share, ttft_ms, itl_ms, highest_rate, past_it, points[] {rate, share}
+cluster      null, or what the figures were measured on (`glyd cluster bench`): machines[] {name, system, processor, release, memory, coordinates, gpus[]}, links[],
+             models[] {model, level, context, sessions, layers, parts[] {machine, layers, bytes, device}}
 ```
+
+## Whether the answers are right
+
+```bash
+glyd-engine bench Qwen/Qwen3.8-27B:linnet --loads short:1 --eval gsm8k:100,tools --out result.json
+```
+
+`--eval gsm8k` asks the first problems of GSM8K (30, or `gsm8k:N`) after the loads and counts the right results. `--eval tools` asks whether the model calls the tools it is given: 12 questions, each
+in the three forms agents speak (chat completions, Messages, Responses), greedy and with no thinking, so 36 replies. Each question has one right outcome: a call of one tool with the right values in the right
+types, a list of objects, the next call after one or two results, words made of a result, or words alone where no tool is needed. A call is judged by its values, not by its form alone, and every wrong
+one is told with what was wrong in it. A request the server refused or broke off says nothing of the model: it is counted under `failed` and not as wrong. Two levels of one model compare by these counts
+only roughly: 36 replies are few.
+
+## A cluster
+
+A cluster's machines are looked at once a second while a load runs. `joules` is the energy of a machine's GPUs over the measured rounds, and `joules_per_token` that of all machines for each token
+of the replies: null where a machine does not say its power, or where the rounds took less than three seconds. No address and no id of a machine is in the result.
 
 ## The gate
 

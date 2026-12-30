@@ -286,7 +286,7 @@ pub enum Job {
     /// A sequence the scheduler takes as it is, after its prompt was handed over or could not be (`apart::hand_over`).
     Direct(Submit),
     /// A sequence for the cluster the model runs on, with its request's bearer token (src/server/afar.rs).
-    Afar(Submit, Arc<str>),
+    Afar(Submit, afar::Asker),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
     Embed(crate::sched::Embed),
     /// A page's route picked by the model's router on the engine's thread, between the scheduler's rounds (`Sched::look_page`), before its prompt is made.
@@ -5633,9 +5633,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let b = format!("{{\"status\":{}}}", jstr(ctx.rt.weights.unready().unwrap_or("paused")));
             respond_with(&mut *s, 503, "application/json", &cors, b.as_bytes())
         }
-        ("GET", afar::CLUSTER_PATH) if ctx.rt.afar.get().is_some() => {
+        ("GET", p) if ctx.rt.afar.get().is_some() && afar::is_record(p) => {
             if let Some(front) = ctx.rt.afar.get() {
-                afar::cluster(front, &mut *s, &cors, req.auth.as_deref())
+                afar::cluster(front, &mut *s, &cors, req.auth.as_deref(), p)
             }
         }
         ("GET" | "HEAD", "/ready") if ctx.rt.afar.get().is_some() => {
@@ -7015,6 +7015,7 @@ fn track_begin(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32]
         t.remove(first);
     }
     t.push_back(Track { id: id.to_string(), scope: *scope, aborts: Vec::new(), cancel: None, began: crate::monitor::clock(), ended: None });
+    afar::named(id);
     true
 }
 

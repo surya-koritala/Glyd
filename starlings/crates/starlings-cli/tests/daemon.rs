@@ -4438,6 +4438,7 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
             release: served.release.clone(),
             model: manifest.clone(),
             words: served.words.clone(),
+            id: "msg_1".into(),
             prompt: repeat_prompt("REPEAT abc abd").into(),
             made: vec![].into(),
             most: 30,
@@ -4477,7 +4478,12 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         }
         // a reply longer than one run makes (40), of as many runs as it takes
         let mut long = ask.clone();
-        long.most = 200;
+        (long.id, long.most) = ("chatcmpl-long".into(), 200);
+        let traced = |id: &str| -> serde_json::Value {
+            let path = format!("{}/{id}", starlings_security::tokens::TRACES_PATH);
+            let asked = patient(|| coordinator.record(&path, Some(bearer.as_bytes())));
+            serde_json::from_slice(&asked.unwrap()).unwrap()
+        };
         let mut whole = Vec::new();
         let mut runs = 0;
         while whole.len() < 200 {
@@ -4486,8 +4492,54 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
             assert_eq!(end, Ok(Ended::Length), "{}", cluster.logs());
             whole.extend(got);
             runs += 1;
+            let trace = traced(&long.id);
+            let end = if runs < 5 { "goes_on" } else { "length" };
+            assert_eq!(trace["end"], end, "{trace}");
+            assert_eq!(trace["tokens"], whole.len(), "{trace}");
         }
         assert_eq!((runs, whole.len(), &whole[..30]), (5, 200, &made[..]));
+        // its trace is one, and has every step of both stages at a time that fits its run's
+        let trace = traced(&long.id);
+        assert_eq!(trace["prompt_tokens"], ask.prompt.len());
+        let ms = |v: &serde_json::Value| v.as_f64().unwrap();
+        for (k, of) in trace["runs"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                (&of["before"], &of["tokens"]),
+                (&(40 * k).into(), &40.into())
+            );
+            let end =
+                ms(&of["from_ms"]) + ms(&of["waited_ms"]) + ms(&of["setup_ms"]) + ms(&of["ran_ms"]);
+            for (stage, layers) in of["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([[0, 1], [1, 2]])
+            {
+                assert_eq!(stage["layers"], serde_json::json!(layers));
+                let steps = stage["steps"].clone();
+                let steps: starlings_protocol::TokenIds = serde_json::from_value(steps).unwrap();
+                // (steps, from, and four times of ten microseconds each)
+                let entries: Vec<_> = steps.chunks(6).collect();
+                let all: u32 = entries.iter().map(|e| e[0]).sum();
+                let prompt = stage["prompt_steps"].as_u64().unwrap() as u32;
+                if drafts == 0 {
+                    assert_eq!(all, prompt + 39, "{stage}");
+                }
+                assert!(prompt > 0 && all > prompt, "{stage}");
+                assert!(
+                    entries.iter().all(|e| e[4] > 0),
+                    "a step without a pass: {stage}"
+                );
+                let last = entries.last().unwrap();
+                let (from, off) = (ms(&stage["from_ms"]), ms(&stage["off_ms"]));
+                let whole = f64::from(last[1..].iter().sum::<u32>()) / 100.0;
+                assert!(
+                    from + off >= ms(&of["from_ms"]) && from - off + whole <= end,
+                    "{of}"
+                );
+            }
+        }
+        assert_eq!(traced("chatcmpl-none"), serde_json::Value::Null);
         // to an end of the request's own, which is the run's last token
         let mut ends = ask.clone();
         ends.ends = vec![made[9]];
@@ -4558,8 +4610,10 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         }
         // a client that leaves ends its run, and the next one runs
         let mut few = 0;
+        let mut leaves = ask.clone();
+        leaves.id = "msg_left".into();
         let end = patient(|| {
-            coordinator.run(bearer.as_bytes(), &ask, &gone, &kept, &mut |_| {
+            coordinator.run(bearer.as_bytes(), &leaves, &gone, &kept, &mut |_| {
                 few += 1;
                 few < 5
             })
@@ -4570,6 +4624,9 @@ fn pipeline_fake_engine_runs_a_request_given_in_tokens() {
         assert_eq!(next.0, made);
         // (none of these has a `cache_salt`: what was held is told to none)
         assert_eq!(kept.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // (it may have had all its tokens by then)
+        let left = traced("msg_left");
+        assert!(left["end"] == "left" || left["tokens"] == 30, "{left}");
         cluster.stop();
     }
 }
@@ -4616,6 +4673,7 @@ fn pipeline_fake_engine_the_clients_of_one_machine_have_a_scope_each() {
             release: served.release.clone(),
             model: manifest.clone(),
             words: served.words.clone(),
+            id: "chatcmpl-same".into(),
             prompt: repeat_prompt("REPEAT abcdefghabcd").into(),
             made: vec![].into(),
             most: 6,
@@ -4661,6 +4719,37 @@ fn pipeline_fake_engine_the_clients_of_one_machine_have_a_scope_each() {
     assert_eq!(ask(one, Some("a")), (held, held), "its own salt");
     assert_eq!(ask(two, Some("a")), (0, 0), "the salt of another token");
     assert_eq!(ask(two, None), (held, 0));
+    // Each token is told of its own requests, though one client holds both.
+    let path = starlings_security::tokens::TRACES_PATH;
+    let count = |record: &[u8]| -> usize {
+        let traces: Vec<serde_json::Value> = serde_json::from_slice(record).unwrap();
+        traces.len()
+    };
+    let told = |token: &ClientToken| -> usize {
+        let bearer = token.bearer();
+        loop {
+            match coordinator.record(path, Some(bearer.as_bytes())) {
+                Err(fault) if fault.why == Why::Unreachable => {
+                    thread::sleep(Duration::from_millis(300))
+                }
+                record => break count(&record.unwrap()),
+            }
+        }
+    };
+    assert_eq!((told(one), told(two)), (5, 3));
+    // A machine that joined is told of none by itself, by the list or by an id...
+    for path in [path.to_owned(), format!("{path}/chatcmpl-same")] {
+        assert!(coordinator.record(&path, None).is_err(), "{path}");
+    }
+    // ...and the operator of the machine that coordinates of all.
+    let all = Command::new(BIN)
+        .arg("--state-dir")
+        .arg(cluster.authority.state.parent().unwrap())
+        .args(["trace", "--json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success(), "{all:?}");
+    assert_eq!(count(&all.stdout), 8);
     cluster.stop();
 }
 
@@ -8614,6 +8703,27 @@ fn stand_in<P>(
     // (machine 3 answers the cluster's API too, whichever machine coordinates)
     said(2, "The cluster's API is on this machine too", 1);
     served(fronts[2]);
+    // Every request is shown on the machine that coordinates, and on no other: neither the standby
+    // nor, later, the one that coordinated and stands by.
+    let shown_on = |coordinates: usize| {
+        for (machine, state) in states.iter().enumerate() {
+            let all = Command::new(BIN)
+                .arg("--state-dir")
+                .arg(state)
+                .args(["trace", "--json"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&all.stdout);
+            if machine == coordinates {
+                assert!(text.contains("chatcmpl-"), "machine {machine}: {all:?}");
+            } else {
+                let why = String::from_utf8_lossy(&all.stderr);
+                assert!(!all.status.success() && text.is_empty(), "{all:?}");
+                assert!(why.contains("the machine that coordinates"), "{why}");
+            }
+        }
+    };
+    shown_on(0);
     // Two answers are in flight at the machines that stay as the first is lost: machine 3's
     // client has the first tokens of its own (machine 2's engine stops at the eighth), the
     // standby's client has none yet, or some. Both get the whole answer, as without the loss.
@@ -8688,6 +8798,7 @@ fn stand_in<P>(
     );
     said(1, "READY again.", 1);
     fronts.iter().for_each(|&front| served(front));
+    shown_on(1);
     assert_eq!(
         duties(1),
         [

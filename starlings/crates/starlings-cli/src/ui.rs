@@ -12,7 +12,10 @@
 //! a caller that is not on this machine reaches neither the UI nor the token.
 use serde_json::{Value, json};
 use starlings_protocol::{Digest, NodeId};
-use starlings_security::{Action, Authority, ClientToken, ClientTokenIssuer, Scope};
+use starlings_security::{
+    Action, Authority, ClientToken, ClientTokenIssuer, Scope, Standing,
+    tokens::{TRACES_PATH, is_record},
+};
 use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -237,7 +240,14 @@ pub fn snapshot(
         "cluster": authority.identity().cluster(), "coordinator": authority.identity().node(),
         "epoch": authority.registry_epoch().ok().map(|e| e.number.0),
         "nodes": nodes, "route": route, "view": view,
+        "coordinates": matches!(authority.standing(), Ok((Standing::Acting, ..))),
     })
+}
+
+/// The record that the page asks for at `/ui/v1/traces` or `/ui/v1/traces/ID`.
+fn record_of(path: &str) -> Option<String> {
+    let path = format!("{TRACES_PATH}{}", path.strip_prefix("/ui/v1/traces")?);
+    is_record(&path).then_some(path)
 }
 
 struct Request {
@@ -277,6 +287,22 @@ impl Shared {
                 let body = serde_json::to_vec(&self.state()).unwrap_or_default();
                 reply(&mut socket, "200 OK", "application/json", &body)
             }
+            ("GET", path) if let Some(path) = record_of(path) => {
+                let trace = self.record(&path).and_then(|record| {
+                    let other = "the machine that coordinates runs another release of Glyd";
+                    crate::trace::paged(&path, &record).ok_or_else(|| other.to_owned())
+                });
+                match trace {
+                    Err(words) if words == crate::trace::ELSEWHERE => {
+                        fail(&mut socket, "403 Forbidden", &words)
+                    }
+                    Ok(page) => {
+                        let page = page.to_string();
+                        reply(&mut socket, "200 OK", "application/json", page.as_bytes())
+                    }
+                    Err(words) => fail(&mut socket, "503 Service Unavailable", &words),
+                }
+            }
             ("POST", "/ui/v1/chat") => self.chat(&mut socket, &request.body),
             _ => reply(&mut socket, "404 Not Found", "text/plain", b""),
         }
@@ -309,6 +335,16 @@ impl Shared {
             return Err("401 Unauthorized");
         }
         Ok(())
+    }
+    /// A record of the last requests, on the machine that coordinates: the page of any other
+    /// says where to ask.
+    fn record(&self, path: &str) -> Result<Vec<u8>, String> {
+        let coordinates = |state: &Value| state["coordinates"] == true;
+        if !self.state.lock().is_ok_and(|state| coordinates(&state)) {
+            return Err(crate::trace::ELSEWHERE.into());
+        }
+        crate::api::record(&Default::default(), path, None)
+            .ok_or_else(|| "the cluster starts".into())
     }
     fn state(&self) -> Value {
         let mut state = match self.asks {
@@ -649,6 +685,13 @@ mod tests {
             (&Value::Null, &false.into())
         );
         assert_eq!(state["fault"], "the cluster starts");
+        // (every request is for the page of the machine that coordinates)
+        for path in ["/ui/v1/traces", "/ui/v1/traces/chatcmpl-1"] {
+            let traces = get(path, key);
+            assert!(traces.starts_with("HTTP/1.1 403"), "{traces}");
+            assert!(traces.contains("ask there"), "{traces}");
+        }
+        assert!(get("/ui/v1/traces", "").starts_with("HTTP/1.1 401"));
         drop(page);
         assert!(TcpStream::connect(&address).is_err());
         assert!(Member::open("0.0.0.0:0".parse().unwrap()).is_err());
@@ -706,8 +749,15 @@ mod tests {
             format!("X-Starlings-UI: {}\r\n", &key[..63]),
             format!("X-Starlings-UI: {key}0\r\n"),
         ] {
+            for path in ["/ui/v1/state", "/ui/v1/traces", "/ui/v1/traces/chatcmpl-1"] {
+                assert_eq!(
+                    status(get(path, &format!("Host: {host}\r\n{extra}"))),
+                    "HTTP/1.1 401 Unauthorized",
+                    "{path} {extra}"
+                );
+            }
             assert_eq!(
-                status(get("/ui/v1/state", &format!("Host: {host}\r\n{extra}"))),
+                status(get("/ui/v1/chat", &format!("Host: {host}\r\n{extra}"))),
                 "HTTP/1.1 401 Unauthorized",
                 "{extra}"
             );

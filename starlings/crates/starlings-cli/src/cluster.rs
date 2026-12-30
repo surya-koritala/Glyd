@@ -241,8 +241,10 @@ pub enum Command {
         text: String,
     },
     Standing,
-    /// The cluster as this coordinator sees it, left in its directory (`api::status`).
-    View,
+    /// A record of the cluster (`api::record`), left in the directory of this coordinator.
+    View {
+        path: String,
+    },
     Drain,
     Stop,
     /// `Stop`, for a daemon that is started again at once.
@@ -546,6 +548,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
         if json || crate::api::status::is_ours(&paths.state) || !paths.state.exists() {
             return crate::api::status::run(&paths.state, json);
         }
+    }
+    if let [cmd, rest @ ..] = args
+        && cmd == "trace"
+    {
+        return crate::trace::run(&paths.state, rest);
+    }
+    if let [cmd, rest @ ..] = args
+        && cmd == "bench"
+    {
+        return crate::bench::run(&paths.state, rest);
     }
     let own = [OsString::from("cluster"), "status".into()];
     let args = match args {

@@ -96,7 +96,7 @@ fn own_front_port() -> Option<u16> {
     }
     None
 }
-fn chat_address() -> String {
+pub(crate) fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
 }
 /// Where the coordinator itself listens on its own machine: beside the API where this program

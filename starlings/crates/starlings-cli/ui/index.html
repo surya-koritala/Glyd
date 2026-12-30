@@ -162,8 +162,18 @@ th, td { padding: 7px 10px; text-align: right; white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
 th { font-weight: 600; color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--line); }
 tr + tr td { border-top: 1px solid var(--line); }
-td.ok { color: var(--ok); }
 td.bad { color: var(--bad); }
+td button { border: 0; background: transparent; padding: 0; color: var(--accent); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+#trace { margin-top: 14px; }
+#trace h3 { font-size: 14px; margin: 14px 0 0; }
+.time { display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: var(--line); margin-top: 3px; }
+.time i { display: block; height: 100%; }
+.engine { background: var(--accent); }
+.waited { background: var(--line); }
+.queued { background: var(--reserved); }
+.sent { background: var(--stage2); }
+.key { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); margin-top: 12px; }
+.key i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; border: 1px solid var(--line); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 </style>
 </head>
@@ -229,20 +239,21 @@ td.bad { color: var(--bad); }
   </section>
   <section id="requests" class="view scroll" role="tabpanel" aria-labelledby="t-requests" hidden>
     <div class="wrap wide pad">
-      <h2>Recent requests</h2>
-      <p class="muted small" id="reqNote">The last 50 answers the coordinator sent, newest first. Times are this computer's.</p>
-      <div class="tablewrap">
+      <h2>Last requests</h2>
+      <p class="muted small">The last 50 that the cluster ran, newest first, kept in the memory of the machine that coordinates. There is nothing here of what was asked or answered.</p>
+      <p class="banner" id="reqNotice" hidden></p>
+      <div class="tablewrap" id="reqTable" hidden>
         <table>
           <thead><tr>
-            <th scope="col">Time</th><th scope="col" title="Prompt tokens, then answer tokens">Tokens</th><th scope="col" title="Answer tokens after the first, per second">Decode</th>
-            <th scope="col" title="From the request's start to its first text">First text</th><th scope="col" title="Count, plan, leases and grants">Setup</th><th scope="col">Total</th>
-            <th scope="col" title="Engine time on each stage">Engine</th><th scope="col" title="Pipeline time minus the stages' engine time">Network</th>
-            <th scope="col" title="Drafted tokens that held, of those sent">Drafts</th><th scope="col">Finish</th><th scope="col" title="Both stages reported the same tokens">Stages</th>
+            <th scope="col">Request</th><th scope="col">Came</th><th scope="col">Prompt</th><th scope="col">Reply</th>
+            <th scope="col" title="From when it came to its first text">First text</th><th scope="col">Took</th>
+            <th scope="col" title="The reply's tokens after the first, per second">Rate</th><th scope="col">End</th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
       <p class="muted" id="noRows">No requests yet.</p>
+      <div class="card" id="trace" hidden></div>
     </div>
   </section>
 </main>
@@ -251,7 +262,7 @@ td.bad { color: var(--bad); }
 'use strict';
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const S = { state: null, view: null, seen: 0, polling: false, tab: 'cluster', messages: [], busy: false, abort: null, join: false };
+const S = { state: null, view: null, seen: 0, polling: false, tab: 'cluster', messages: [], busy: false, abort: null, join: false, trace: null };
 const log = $('#log'), msgs = $('#msgs'), box = $('#box'), EMPTY = $('#empty'), EMPTY_TEXT = $('#emptyText');
 const store = { get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* blocked */ } } };
 
@@ -317,6 +328,7 @@ async function poll() {
       say1('');
     }
     render(st, kept);
+    if (S.tab === 'requests') await requests();
   } catch (e) {
     const locked = e.message === 'key';
     setLive(false, locked ? 'locked' : 'offline');
@@ -331,10 +343,8 @@ function render(st, view) {
   const model = view && view.models[0];
   $('#model').textContent = model ? model.model : view ? 'no model runs yet' : 'connecting\u2026';
   $('#t-chat').hidden = !st.chat;
-  $('#t-requests').hidden = !st.reports || !!st.fault || !st.route;
   if ($('#t-' + S.tab).hidden) show('cluster');
   if (view) renderCluster(view);
-  renderRequests(st);
   renderChatState(st);
 }
 
@@ -471,26 +481,86 @@ function renderJoin() {
   }
 }
 
-function renderRequests(st) {
-  const rows = $('#rows'); rows.textContent = '';
-  const reports = (st.reports || []).slice().reverse();
-  $('#noRows').hidden = reports.length > 0;
-  for (const r of reports) {
-    const f = figures(r), tr = el('tr');
-    const cell = (text, cls) => tr.append(el('td', cls, text));
-    cell(clock(f.at));
-    cell(f.prompt + ' → ' + f.tokens);
-    cell(f.tps == null ? '–' : f.tps.toFixed(1) + ' tok/s');
-    cell(ms(f.first));
-    cell(ms(f.setup));
-    cell(ms(f.total));
-    cell(f.engine.map((e) => ms(e)).join(' + '));
-    cell(ms(f.network));
-    cell(f.drafted ? f.accepted + ' / ' + f.drafted : '–');
-    cell(f.finish);
-    cell(f.agreed ? 'agreed' : 'differ', f.agreed ? 'ok' : 'bad');
-    rows.append(tr);
-  }
+// ---- the last requests: a line for each, and where the time of one went ----
+const ENDS = { stop: 'ended', length: 'at its length', goes_on: 'goes on', left: 'the client left', failed: 'failed' };
+const PARTS = [['engine', 'in the engine'], ['waited', 'waited for its input'], ['queued', 'waited for its turn'], ['sent', 'sent its output']];
+// (the command takes the beginning of an id too)
+const brief = (id) => id.length > 24 ? id.slice(0, id.search(/[-_]/) + 9) + '\u2026' : id;
+async function traces(id) {
+  const r = await api('/ui/v1/traces' + (id ? '/' + id : '')), body = await r.json();
+  if (!r.ok) throw new Error(body.error.message);
+  return body;
+}
+async function requests() {
+  const notice = $('#reqNotice');
+  try {
+    const all = await traces();
+    notice.hidden = true;
+    $('#noRows').hidden = all.length > 0;
+    $('#reqTable').hidden = !all.length;
+    const rows = $('#rows'), focus = document.activeElement && document.activeElement.dataset.id;
+    rows.textContent = '';
+    for (const t of all) {
+      const tr = el('tr'), open = el('button', null, brief(t.id)), first = el('td');
+      const cell = (text, cls) => tr.append(el('td', cls, text));
+      open.type = 'button'; open.dataset.id = t.id; open.title = t.id;
+      open.setAttribute('aria-controls', 'trace');
+      open.addEventListener('click', () => { S.trace = t.id; openTrace(true); });
+      first.append(open); tr.append(first);
+      cell(clock(t.at_ms));
+      cell(t.prompt_tokens);
+      cell(t.tokens);
+      cell(t.first_text_ms == null ? '\u2013' : ms(t.first_text_ms));
+      cell(ms(t.took_ms));
+      const after = t.took_ms - t.first_text_ms;
+      cell(t.first_text_ms != null && t.tokens > 1 && after > 0 ? ((t.tokens - 1) / after * 1000).toFixed(1) + ' tok/s' : '\u2013');
+      cell(ENDS[t.end] || t.end, t.end === 'failed' ? 'bad' : '');
+      rows.append(tr);
+      if (focus === t.id) open.focus();
+    }
+    const shown = all.find((t) => t.id === S.trace);
+    if (shown && shown.tokens !== S.traced) await openTrace(false);
+  } catch (e) { notice.textContent = e.message; notice.hidden = false; $('#noRows').hidden = true; }
+}
+async function openTrace(move) {
+  const card = $('#trace');
+  let t = null;
+  try { t = await traces(S.trace); } catch (e) { /* the next look says why */ }
+  if (!t) { card.hidden = true; return; }
+  S.traced = t.tokens;
+  card.textContent = '';
+  const top = el('div', 'top');
+  top.append(el('b', null, t.id), el('span', 'pill' + (t.end === 'failed' ? ' bad' : ''), ENDS[t.end] || t.end));
+  card.append(top, el('div', 'line', t.prompt_tokens + ' tokens of prompt, ' + t.tokens + ' of reply' + (t.model ? ' by ' + t.model : '') + ', ' + ms(t.took_ms)));
+  t.runs.forEach((run, k) => {
+    if (t.runs.length > 1) card.append(el('h3', null, 'Run ' + (k + 1) + ' of ' + t.runs.length + ', after ' + ms(run.from_ms)));
+    card.append(el('div', 'line', 'Waited for a place ' + ms(run.waited_ms) + ', set up ' + ms(run.setup_ms) + ', ran ' + ms(run.ran_ms) + ', ' + run.tokens + ' tokens' + (run.lost ? ', then a machine was lost' : '')));
+    for (const stage of run.stages) {
+      const layers = stage.layers[0] + ' to ' + (stage.layers[1] - 1);
+      if (!stage.steps) { card.append(el('div', 'line', stage.machine + ' (layers ' + layers + ') says no steps')); continue; }
+      ['prompt', 'reply'].forEach((what, p) => {
+        const spent = stage.spent[p], all = PARTS.reduce((sum, [part]) => sum + spent[part], 0);
+        if (!all) return;
+        const pool = el('div', 'pool'), label = el('div', 'plabel'), bar = el('div', 'time');
+        label.append(el('span', null, stage.machine + ', layers ' + layers + ', the ' + what), el('span', null, ms(all)));
+        const said = PARTS.map(([part, words]) => {
+          const i = el('i', part);
+          i.style.width = (100 * spent[part] / all) + '%';
+          bar.append(i);
+          return words + ' ' + ms(spent[part]) + ' (' + Math.round(100 * spent[part] / all) + '%)';
+        });
+        pool.append(label, bar, el('div', 'line', said.join(', ')));
+        card.append(pool);
+      });
+    }
+  });
+  const key = el('div', 'key');
+  for (const [part, words] of PARTS) { const one = el('span'); one.append(el('i', part), words); key.append(one); }
+  const cmd = el('div', 'cmd');
+  cmd.append(el('code', null, 'glyd cluster trace ' + t.id + ' --chrome trace.json'));
+  card.append(key, el('div', 'line', 'Step by step, for a browser\u2019s trace viewer:'), cmd);
+  card.hidden = false;
+  if (move) card.scrollIntoView({ block: 'nearest' });
 }
 
 // ---- tabs ----
@@ -501,6 +571,7 @@ function show(tab) {
   S.tab = tab;
   store.set('starlings.tab', tab);
   if (tab === 'chat') box.focus();
+  if (tab === 'requests') requests();
 }
 for (const t of TABS) $('#t-' + t).addEventListener('click', () => show(t));
 

@@ -20,6 +20,7 @@ pub mod ui;
 
 // The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
 mod asks;
+mod bench;
 mod brings;
 mod cluster;
 mod cluster_plan;
@@ -40,6 +41,7 @@ mod simulation;
 mod stage;
 mod surroundings;
 mod task_routing;
+mod trace;
 mod up;
 
 /// Strict local administrative response shared by the CLI and acceptance harness.

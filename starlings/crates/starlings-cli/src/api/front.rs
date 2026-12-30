@@ -6,7 +6,7 @@ use starlings_protocol::Digest;
 pub use starlings_security::tokens;
 use starlings_security::{
     PrivateDir,
-    tokens::{Coordinator, Ended, Fault, PassedTokens, Served, Why},
+    tokens::{CLUSTER_PATH, Coordinator, Ended, Fault, PassedTokens, Served, TRACES_PATH, Why},
 };
 use std::{
     collections::VecDeque,
@@ -21,6 +21,8 @@ use std::{
 
 /// A client's run, of the model the front end was opened for.
 pub struct Run<'a> {
+    /// The reply's id: all its runs have it.
+    pub id: &'a str,
     pub prompt: &'a [u32],
     pub made: &'a [u32],
     pub most: usize,
@@ -326,9 +328,17 @@ impl Front {
         {
             return view.clone();
         }
-        let view = self.asked(|way| way.view()).map(Arc::new);
+        let view = self
+            .asked(|way| way.record(CLUSTER_PATH, None))
+            .map(Arc::new);
         *seen = Some((Instant::now(), view.clone()));
         view
+    }
+    /// The last requests of the holder of `token`, or the one named `id` with all that is noted
+    /// of it (`null`: there is none).
+    pub fn traces(&self, token: &str, id: Option<&str>) -> Result<Vec<u8>, Fault> {
+        let path = id.map_or(TRACES_PATH.into(), |id| format!("{TRACES_PATH}/{id}"));
+        self.ask(|way| way.record(&path, Some(token.as_bytes())))
     }
     /// Runs `run` for the holder of `token`, each token to `each`, until it ends, `each` says no
     /// or `gone` is set.
@@ -353,6 +363,7 @@ impl Front {
             release: self.release.clone(),
             model: self.model.clone(),
             words: self.words.clone(),
+            id: plain(run.id),
             prompt: run.prompt.into(),
             made: run.made.into(),
             most: bounded(run.most),
@@ -396,6 +407,15 @@ fn for_another() -> Fault {
         Why::Forbidden,
         "this key is for another model of the cluster than the one that answers here",
     )
+}
+/// A reply's id as the cluster takes one: a client may have named its request in other letters.
+fn plain(id: &str) -> String {
+    let one = |c: char| match c {
+        c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') => c,
+        _ => '_',
+    };
+    let id: String = id.chars().take(tokens::MOST_ID).map(one).collect();
+    if id.is_empty() { "reply".into() } else { id }
 }
 fn f64_of(x: f32) -> f64 {
     x.to_string().parse().unwrap_or_else(|_| f64::from(x))
@@ -442,14 +462,17 @@ struct Open {
 }
 static OPENED: Mutex<Option<Open>> = Mutex::new(None);
 
+fn opened() -> Result<Arc<Front>, Fault> {
+    let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    let none = || Fault::new(Why::Unreachable, "the cluster starts").after(5);
+    opened
+        .as_ref()
+        .map(|open| open.front.clone())
+        .ok_or_else(none)
+}
 /// The cluster this process answers for, as its coordinator sees it.
 pub(crate) fn seen() -> Result<Arc<Vec<u8>>, Fault> {
-    let front = {
-        let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.as_ref().map(|open| open.front.clone())
-    };
-    let none = || Fault::new(Why::Unreachable, "the cluster starts").after(5);
-    front.ok_or_else(none)?.view()
+    opened()?.view()
 }
 
 /// What a cluster's machine answers its API for.
@@ -570,6 +593,7 @@ mod tests {
         let (dir, front) = front(&[1]);
         let key = "0".repeat(64);
         let run = Run {
+            id: "chatcmpl-1",
             prompt: &[1],
             made: &[],
             most: 1,
