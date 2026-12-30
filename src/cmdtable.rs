@@ -252,6 +252,9 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "render", "service"]),
+    Flag::new("kv", "FORMAT", "how a server keeps its conversations' keys and values: bf16, or lossless (12 bits a value, the same values bit for bit), which is taken where the model's attention has a kind for it, no draft model runs beside it and it takes no more memory than bf16 for the context and the users; with it nothing is drafted (fit --json says kv_format, and kv_lossless why not)")
+        .model("bf16")
+        .on(&["serve", "service", "fit"]),
     Flag::new("kv-events-replay", "ENDPOINT", "send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside --kv-events-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache")
         .model("none")
         .on(&["serve"]),
@@ -1118,7 +1121,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("kernel"),
     DevFlag::switch("kernels"),
     DevFlag::value("kl"),
-    DevFlag::value("kv"),
     DevFlag::switch("kv-host"),
     DevFlag::switch("kv12"),
     DevFlag::switch("last"),

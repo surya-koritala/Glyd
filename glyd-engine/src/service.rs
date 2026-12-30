@@ -1251,7 +1251,7 @@ pub fn sleepers_to_go(sleeping: &[(&str, u64)], key: &str, need: u64, free: u64)
 pub const PLAN_ROOM: &str = "GLYD_PLAN_ROOM";
 
 /// The flags of a model's own (`Own::flags`) that `glyd fit` takes too: what its plan depends on.
-const PLAN_FLAGS: &[&str] = &["context", "users", "device", "devices", "load-mode", "host-margin", "host-memory", "kv-host-memory", "no-draft"];
+const PLAN_FLAGS: &[&str] = &["context", "users", "device", "devices", "load-mode", "host-margin", "host-memory", "kv", "kv-host-memory", "no-draft"];
 
 /// The need `glyd fit --json` says (`Launcher::plan`): the plan's GPU memory less its reserve, and its context; None where the plan has no figure of the GPU's memory
 /// (the planner's estimate of a family no loader sizes, or nothing fits).
@@ -7263,7 +7263,14 @@ pub(crate) mod tests {
             let wanted = context_of(spec).unwrap_or(8192);
             let room = Some(self.room.load(Ordering::SeqCst)).filter(|r| *r > 0 && wanted <= 65_536)?;
             let context = wanted.min(room / users);
-            Some(serde_json::json!({"model_context": 65_536, "degrade": {"loads": context >= 512, "context": context, "steps": []}}))
+            // (compressed, a token of the chats takes three quarters; for two requests hardly less than it did, and for one alone not less)
+            let asked = spec.own.flags.iter().any(|(f, v)| f == "kv" && v.as_deref() == Some("lossless"));
+            let packs = asked && users > 1;
+            let why = (!packs).then(|| format!("it would save no memory with {context} tokens of context and one request at a time"));
+            Some(serde_json::json!({
+                "model_context": 65_536, "degrade": {"loads": context >= 512, "context": context, "steps": []}, "context": context, "level": "wren",
+                "kv_bytes": context * users * match (packs, users) { (true, 2) => 9_800, (true, _) => 7_500, _ => 10_000 }, "kv_lossless": asked.then(|| serde_json::json!({"taken": packs, "why": why})),
+            }))
         }
         fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
             std::thread::sleep(self.delay);

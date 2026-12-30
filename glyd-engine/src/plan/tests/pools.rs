@@ -407,6 +407,33 @@ fn the_twelve_bit_pages_are_planned_only_where_they_reserve_no_more_than_bf16() 
     assert!(t.json(m).contains(r#""kv_format":"12-bit""#) && t.text().contains("keys and values in 12-bit pages"), "{}", t.text());
 }
 
+/// `--kv lossless` asks for what GLYD_KV=lossless does, `--kv bf16` goes over the variable, the variable's older words are bf16, and another word is refused; the plan
+/// says why it stays bf16's, and its command names the flag where it has the pages.
+#[test]
+fn the_kv_flag_is_the_variable_and_the_plan_says_why_not() {
+    let text = fixture("gemma4_12b_config.json");
+    let dir = model_dir("kvflag", "gemma-4-12B", &text);
+    let m = dir.to_str().unwrap();
+    let words = |users: &'static str, kv: &[&'static str]| -> crate::args::Args {
+        args(&[&["fit", m, "--machine", "l4", "--no-draft", "--users", users][..], kv].concat())
+    };
+    let twelve = |variable: bool, kv: &[&'static str]| -> bool {
+        sizing::asking_lossless(variable, || planned(&words("8", kv))).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan").kv12
+    };
+    assert!(twelve(true, &[]) && twelve(false, &["--kv", "lossless"]) && !twelve(true, &["--kv", "bf16"]) && !twelve(false, &[]));
+    assert!(!twelve(false, &["--kv", "off"]) && !twelve(false, &["--kv", "auto"]));
+    let e = planned(&words("8", &["--kv", "12"])).err().unwrap();
+    assert!(e.what.contains("--kv 12") && e.fix.contains("lossless"), "{} {}", e.what, e.fix);
+    let said = |a: &crate::args::Args| -> serde_json::Value { fit_report(a).unwrap().json };
+    let v = said(&words("8", &["--kv", "lossless"]));
+    assert_eq!((&v["kv_format"], &v["kv_lossless"]["taken"], &v["kv_lossless"]["why"]), (&"12-bit".into(), &true.into(), &serde_json::Value::Null));
+    assert!(v["launch"]["serve"].as_str().unwrap().contains(" --kv lossless") && v["launch"]["helm"].as_str().unwrap().contains(r#""--kv","lossless""#), "{v}");
+    let v = said(&words("1", &["--kv", "lossless", "--context", "32768"]));
+    let why = v["kv_lossless"]["why"].as_str().unwrap();
+    assert_eq!((&v["kv_format"], why), (&"bf16".into(), "it would save no memory with 32768 tokens of context and one request at a time"));
+    assert!(said(&words("8", &[]))["kv_lossless"].is_null() && !said(&words("8", &[]))["launch"]["serve"].as_str().unwrap().contains("--kv"));
+}
+
 /// A check that runs the 12-bit pages where a server's plan is bf16's asks for the plan made for them (`sizing::twelve_always`): one user at 32,768 tokens of
 /// gemma-4-12B on an L4 is planned in bf16 for a server (the pages' worst case beside the tokens reserves more), and in 12-bit pages of more bytes for the
 /// check, which the loader's pools then take. Without the pages asked for (no GLYD_KV=lossless) the plan stays bf16's.
