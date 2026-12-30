@@ -987,6 +987,14 @@ fn json_call(t: &str, name: &str, key: &str) -> Option<(usize, usize, String, St
     None
 }
 
+/// Whether `t` has `name` and, after it, a JSON object that holds `key` itself: the arguments with no object of the call around them.
+fn bare_arguments(t: &str, name: &str, key: &str) -> bool {
+    let Some(after) = t.find(name).map(|i| &t[i + name.len()..]) else { return false };
+    let Some(object) = after.find('{').map(|i| &after[i..]) else { return false };
+    let mut closes = object.match_indices('}').take(8).map(|(i, _)| i);
+    closes.any(|end| matches!(json::parse(&object[..=end]), Ok(o @ Json::Object(_)) if o.get(key).is_some()))
+}
+
 /// The angle marks of `t` (`<...>`, no `<` or new line inside), each with where it begins and ends.
 fn angle_marks(t: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -1352,6 +1360,10 @@ impl Chat {
             }
             return Ok(row("derived", Shape::Json { open: open.to_string(), close: close.to_string(), name, args, compact, head: String::new() }, sep));
         }
+        // (the function's name, then its arguments as a JSON object of their own: `functions.NAME:0<|...|>{...}`, LLaDA2.2's)
+        if bare_arguments(t, PROBE_FN, PROBE_TEXT.0) {
+            return no("writes a call as the function's name and then its arguments as JSON, a form the server does not read yet");
+        }
         // (the probe's words in the call, in order: the name, the text key and value, the count key and value)
         let count = PROBE_COUNT.1.to_string();
         let mut at = Vec::new();
@@ -1538,6 +1550,21 @@ pub fn parse_messages(json: &str) -> Result<Vec<Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A template that writes a call as the function's name and then its arguments as JSON (LLaDA2.2's markup) is refused with that reason; one whose call is a
+    /// JSON object that holds the name is read.
+    #[test]
+    fn a_call_of_a_name_and_then_its_arguments_is_refused_by_what_it_is() {
+        let of = |call: &str| {
+            let head = "{% for m in messages %}<role>{{ m.role }}</role>{{ m.content }}{% for c in m.tool_calls or [] %}{% set f = c.function %}";
+            Chat::from_template(&format!("{head}{call}{{% endfor %}}{{% endfor %}}{{% if tools %}}{{% endif %}}")).unwrap()
+        };
+        let named = of("<|tool_call_begin|>functions.{{ f.name }}:0<|tool_call_argument_begin|>{{ f.arguments | tojson }}<|tool_call_end|>");
+        let why = named.tools_refused().expect("refused");
+        assert!(why.contains("the function's name and then its arguments as JSON") && why.ends_with("a request with tools cannot be served here"), "{why}");
+        let object = of("<tool_call>{\"name\": \"{{ f.name }}\", \"arguments\": {{ f.arguments | tojson }}}</tool_call>");
+        assert_eq!(object.tools_refused(), None);
+    }
 
     /// A template of the Qwen3 kind: a system turn, the turns, thinking closed for the answers after the last question, the generation prompt.
     const SMALL: &str = "{%- for message in messages %}\n    {%- if message.role == 'system' and loop.first %}\n        {{- '<|im_start|>system\\n' + message.content + '<|im_end|>\\n' }}\n    {%- elif message.role == 'user' %}\n        {{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}\n    {%- else %}\n        {{- '<|im_start|>assistant\\n' + message.content.strip('\\n') + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";

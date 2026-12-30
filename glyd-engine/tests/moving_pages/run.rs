@@ -212,6 +212,7 @@ impl Place {
             (_, "MODEL:kestrel") => "tiny/random:kestrel",
             (_, "ollama:MODEL") => "ollama:small:latest",
             (_, "ORG/NAME-GGUF:Q4_K_M") => "tiny/files-GGUF:Q4_K_M",
+            (_, "FILE.gguf") => "small-Q4_K_M.gguf",
             (_, "IN") => "in.jsonl",
             (_, "OUT") => "out.jsonl",
             (_, "/data/models") => return self.root.join("data").display().to_string(),
@@ -414,6 +415,14 @@ impl Up<'_> {
             if status != 401 {
                 return Err(format!("a request with no key: {said}"));
             }
+            // (and glyd connect finds it by its key, on a computer where nothing of Glyd's ran before)
+            if let (Some(key), None, None) = (&self.key, &self.tls, &self.socket) {
+                let port = self.port.to_string();
+                let said = self.place.well(&["connect", "openai", "--port", &port], &[("GLYD_API_KEY".into(), key.clone())])?;
+                if !said.contains(&format!("the server at http://127.0.0.1:{port} serves")) {
+                    return Err(format!("glyd connect does not find it: {said}"));
+                }
+            }
         }
         if has("--allowed-origins") {
             let said = self.ask_with("GET", "/v1/models", None, &format!("Origin: {ORIGIN}\r\n"))?.1.to_lowercase();
@@ -559,6 +568,15 @@ fn run(place: &Place, c: &Command) -> Result<(), String> {
                 ["batch", _, _, out] => {
                     let lines = std::fs::read_to_string(place.root.join("work").join(out)).unwrap_or_default();
                     (lines.lines().count() == 2).then_some(()).ok_or_else(|| format!("{lines}\n{said}"))
+                }
+                // (a folder of the person's own: its model is listed, and runs by its file's name)
+                ["config", "set", "model_folders", folder] => {
+                    put(&Path::new(folder).join("sub/own-Q4_K_M.gguf"), &model().gguf);
+                    let listed = place.well(&["ls"], &[])?;
+                    if !listed.contains("sub/own-Q4_K_M.gguf") {
+                        return Err(format!("the folder's model is not listed: {listed}"));
+                    }
+                    ran(place, &Command { vars: vec![], words: ["run", "own-Q4_K_M", "-p", "a question"].map(String::from).to_vec() })
                 }
                 ["config", "set", key, value] => {
                     let shown = place.well(&["config", "show"], &[])?;
