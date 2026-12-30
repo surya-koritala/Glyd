@@ -285,7 +285,7 @@ exports.add = (ctx, current, moved) => {
             return ui.row({ key: "glyd-more-models", gap: 8, align: "center" }, [ui.loader({ size: 14 }), ui.text(I18n.T("more.looking"), TEXT)]);
         }
         const way = offered.download;
-        const rows = offered.models.map((one) => {
+        const rows = offered.models.map((one, at) => {
             const mine = way != null && way.model === one.id ? way : null;
             const words = {
                 running: () => (mine.all ? I18n.T("more.come", { here: gigabytes(mine.here), all: gigabytes(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
@@ -307,12 +307,12 @@ exports.add = (ctx, current, moved) => {
                             disabled: way != null && way.state === "running",
                             onPress: () => task.spawn(() => get(one)),
                         });
-            return ui.settingsRow({ key: `get-${one.id}`, title: one.title || one.id, description: mine != null ? words[mine.state]() : about }, control);
+            return ui.settingsRow({ key: `get-${one.id}`, id: at === 0 ? "glyd-get" : undefined, title: one.title || one.id, description: mine != null ? words[mine.state]() : about }, control);
         });
         // (a look that stood in the way is begun again when the page is opened anew)
         const none = offered.looking ? I18n.T("more.looking") : offered.why ? I18n.T("more.none", { why: offered.why }) : rows.length === 0 ? I18n.T("more.all") : "";
         return ui.col({ key: "glyd-more-models", w: "full", gap: 8 }, [
-            rows.length > 0 ? ui.settingsList({ key: "glyd-get", title: I18n.T("more.title") }, rows) : null,
+            rows.length > 0 ? ui.settingsList({ key: "glyd-more-list", title: I18n.T("more.title") }, rows) : null,
             none ? ui.text(none, Object.assign({ key: "none" }, TEXT)) : null,
         ].filter(Boolean));
     }
@@ -456,7 +456,7 @@ exports.add = (ctx, current, moved) => {
         slash: { name: "download" },
         run: () => {
             offered = null;
-            ctx.GetService("Layout").OpenSettings("settings");
+            ctx.GetService("Layout").OpenSettings("settings#glyd-get");
         },
     });
     ctx.AddCommand({

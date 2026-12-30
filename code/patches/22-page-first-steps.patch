@@ -164,9 +164,18 @@ index 2ca51a71..e1a48c8e 100644
  }
  
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/tune.rs b/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
-index 73668c62..b067d1b4 100644
+index 73668c62..37629549 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
+@@ -4,7 +4,7 @@
+ use opencode_kit::model::effort_label;
+ use opencode_ui::palette::{Elevate as _, Pal};
+ use rune::{
+-    Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, icon, row, spacer, text,
++    Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, el, icon, row, spacer, text,
+ };
+ use rune_theme_opencode::icons as ic;
+ 
 @@ -27,10 +27,21 @@ const MARGIN: f32 = 8.0;
  const LEVEL_PAD_CHARS: f32 = 3.0;
  const FOOTNOTE: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0);
@@ -217,7 +226,7 @@ index 73668c62..b067d1b4 100644
  
  pub(super) fn tune_bar<S: PickerHost>(s: &S, p: &Pal, row_item: &Row<'_>, offered: &[Speed], menu_w: f32) -> El {
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view.rs b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
-index 4a8f4f1e..3e1e2cbe 100644
+index 4a8f4f1e..d5495055 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/view.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
 @@ -283,6 +283,7 @@ mod layer_ops {
@@ -235,7 +244,7 @@ index 4a8f4f1e..3e1e2cbe 100644
 +        fn more_models(&self, p: &Pal) -> Option<El> {
 +            let action = crate::ModelAction::Connect;
 +            self.picker_model_actions().contains(&action).then(|| {
-+                more_models_face(p, action.label()).on_press(move |s: &mut S, tx: &mut Tx| {
++                super::more_models_face(p, action.label()).on_press(move |s: &mut S, tx: &mut rune::Tx| {
 +                    tx.instant();
 +                    s.picker_model_action(action, tx);
 +                })
