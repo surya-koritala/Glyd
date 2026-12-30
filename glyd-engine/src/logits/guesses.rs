@@ -1440,7 +1440,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let blocks = BLOCK_CASES.contains(&case);
     let most = crate::dynamic::guess_rows(e.desc(), blocks).min(crate::sched::ModelStep::chunk(&e));
     let each = if let (By::Head(k), true) = (who, blocks) { k } else { crate::plan::HEAD_GUESSES };
-    let planned = crate::plan::guess_places(users, most, each).min(most.saturating_sub(users));
+    let planned = crate::plan::guess_places(users, most, each, crate::dynamic::copies_alone(e.desc())).min(most.saturating_sub(users));
     let (places, wide) = (if headed { e.head_beside(users) } else { 0 }, e.has_experts() || blocks || e.wide_steps());
     // (the most rows of a step with guesses of the head, the sequences' own among them)
     let guessed = if wide { e.guess_rows_most() } else { few };

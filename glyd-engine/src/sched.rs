@@ -2094,6 +2094,8 @@ fn heads(rows: &[Riding]) -> usize {
 
 /// The most tokens drafted for a sequence in a step: past seven a guess is seldom kept to its end, and the rows are better given to another sequence's first.
 const DRAFT_MOST: usize = 7;
+/// The same beside a draft head for a server's only sequence, where its steps have rows for them (`ModelStep::draft_rows`).
+const COPY_MOST: usize = crate::dynamic::EXACT_ROWS - 1;
 
 /// The steps on end in which none of a sequence's draft head guesses was worth its row, after which the head reads its rows no more: a stretch of a reply that is hard to guess is shorter.
 const SILENT: usize = 64;
@@ -6863,13 +6865,14 @@ impl<B: ModelStep> Sched<B> {
     fn copied(&mut self, id: u64) -> Option<crate::draft::Guess> {
         let l = self.copies.filter(|_| !self.heads_all && self.known.is_empty() && !self.trial.on())?;
         let masked = self.masks_rides();
+        let most = if self.users == 1 { COPY_MOST } else { DRAFT_MOST };
         let s = self.active.iter_mut().find(|s| s.id == id).filter(|s| rides(s, masked))?;
         #[cfg(feature = "dev")]
         if let Some(g) = crate::draft::known(&self.offered, &s.tokens, DRAFT_MOST, 0) {
             return Some(g);
         }
         if s.copy.0 != s.tokens.len() {
-            s.copy = (s.tokens.len(), s.index.guess(&s.tokens, l, DRAFT_MOST));
+            s.copy = (s.tokens.len(), s.index.guess(&s.tokens, l, most));
         }
         Some(s.copy.1.clone()).filter(|g| !g.toks.is_empty())
     }

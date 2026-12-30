@@ -55,12 +55,12 @@ fn scans_hold() -> bool {
     crate::tune!("GLYD_ENGINE_HELD_SCAN").is_none_or(|v| v != "0")
 }
 
-/// The most rows a sequence has in a step: its own, and where guesses ride in the steps (`guesses`) up to seven of tokens guessed to follow it.
-pub(super) fn a_step(guesses: bool) -> usize {
-    if guesses {
-        super::VERIFY_ROWS
-    } else {
-        1
+/// The most rows a sequence has in a step of a server of `users`: its own, and where guesses ride in the steps (`guesses`) up to seven of tokens guessed to follow it, or fifteen where it is the only one.
+pub(super) fn a_step(guesses: bool, users: usize) -> usize {
+    match (guesses, users) {
+        (false, _) => 1,
+        (true, 0 | 1) => super::EXACT_ROWS,
+        (true, _) => super::VERIFY_ROWS,
     }
 }
 
@@ -69,7 +69,7 @@ pub(super) fn a_step(guesses: bool) -> usize {
 pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64> {
     let guesses = guessed && super::rides(d);
     let n = notes(d).ok().filter(|_| users > 1 || guesses && super::held_alone(d))?;
-    Some(Held::bytes(&n, Held::ring(a_step(guesses))) as u64 * users as u64)
+    Some(Held::bytes(&n, Held::ring(a_step(guesses, users))) as u64 * users as u64)
 }
 
 /// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
@@ -269,14 +269,33 @@ impl Held {
         }
     }
 
-    /// The word that has the kernels go on from the states of the sequence in `slot` over its held rows to its first `to` tokens; None where its states are after those.
-    pub fn up_to(&self, slot: usize, to: usize) -> Result<Option<u64>> {
-        let Some(w) = self.seqs.get(slot).and_then(|s| s.written) else { return Ok(None) };
+    /// The words that have the kernels go on from the states of the sequence in `slot` over its held rows to its first `to` tokens, one launch after another of at most `BACK` rows each; none where its
+    /// states are after those.
+    pub fn up_to(&self, slot: usize, to: usize) -> Result<Vec<u64>> {
+        let Some(w) = self.seqs.get(slot).and_then(|s| s.written) else { return Ok(Vec::new()) };
         match to.checked_sub(w) {
-            Some(0) => Ok(None),
-            Some(h) if h <= BACK => Ok(Some(crate::kern::held_word(w % self.rows, h, 0, h, self.rows))),
+            Some(h) if h <= self.rows => Ok((0..h)
+                .step_by(BACK)
+                .map(|at| {
+                    let n = (h - at).min(BACK);
+                    crate::kern::held_word((w + at) % self.rows, n, 0, n, self.rows)
+                })
+                .collect()),
             _ => err(format!("the states of sequence {slot} are after {w} tokens: asked for after {to}")),
         }
+    }
+
+    /// Where the sequence in `slot`, of `n` tokens, holds more rows than a step runs again (a step of many guesses kept them): the tokens its states are to be written after before its next step
+    /// (`up_to`, then `written`), all of them landed.
+    pub fn behind(&self, slot: usize, n: usize) -> Option<usize> {
+        let w = self.seqs.get(slot).and_then(|s| s.written)?;
+        (n.saturating_sub(w) > BACK).then_some(w + BACK)
+    }
+
+    /// The states of the sequence in `slot` were written after its first `to` tokens.
+    pub fn written(&mut self, slot: usize, to: usize) {
+        self.seqs[slot].written = Some(to);
+        self.done.wrote += 1;
     }
 
     /// A step runs `rows` more tokens of the sequence in `slot`, which has `n`: the word that says so to the kernels. Its states are written in it where the rows held after it could be
@@ -294,7 +313,8 @@ impl Held {
             }
         };
         let keep = if held + rows + s.sooner > BACK { sure.min(n + rows).saturating_sub(w) } else { 0 };
-        if held + rows - keep > BACK {
+        // (past `BACK` they are more than the next step runs again: `behind`)
+        if held + rows - keep > BACK.max(ring - BACK) {
             return err(format!("sequence {slot}: {held} rows held and {rows} in the step, of which {keep} are sure"));
         }
         let guessed = (held > 0).then_some(rows > 1);
@@ -416,10 +436,10 @@ mod tests {
         // (of the four rows two are kept: the sequence has 52 tokens)
         let (first, held, rows, _) = parts(h.step(0, 52, 3, 53).unwrap());
         assert_eq!((first, held, rows), (50 % 12, 2, 3));
-        assert_eq!(parts(h.up_to(0, 54).unwrap().unwrap()), (50 % 12, 4, 0, 4));
-        assert!(h.up_to(0, 50).unwrap().is_none() && h.up_to(0, 49).is_err());
+        assert_eq!(h.up_to(0, 54).unwrap().into_iter().map(parts).collect::<Vec<_>>(), [(50 % 12, 4, 0, 4)]);
+        assert!(h.up_to(0, 50).unwrap().is_empty() && h.up_to(0, 49).is_err());
         h.whole(0);
-        assert_eq!((h.up_to(0, 3).unwrap(), parts(h.step(0, 51, 1, 52).unwrap()).1), (None, 0));
+        assert_eq!((h.up_to(0, 3).unwrap(), parts(h.step(0, 51, 1, 52).unwrap()).1), (vec![], 0));
     }
 
     /// A step's guessed tokens that are not kept leave no row among the held ones: the next step goes on from the kept ones' and writes its rows where the others were. The planted mistake
@@ -452,5 +472,40 @@ mod tests {
             n += 1 + (seed >> 40) as usize % rows;
         }
         assert!(h.done.again > 500 && h.done.wrote > 100);
+    }
+
+    /// One user's steps of a token and up to fifteen guesses, whatever is kept of them: where more rows are held than a step runs again the states are written first, after tokens that have landed, and
+    /// every held row is run once, in its order, from the row after the states on.
+    #[test]
+    fn a_long_copy_leaves_the_next_step_no_more_rows_than_it_runs_again() {
+        let most = a_step(true, 1);
+        let mut h = held(Held::ring(most), 1);
+        let (mut n, mut seed, mut wrote) = (10usize, 7u64, 0);
+        for _ in 0..500 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if let Some(to) = h.behind(0, n) {
+                assert!(to < n, "after {to} of {n} tokens");
+                assert_eq!(h.up_to(0, to).unwrap().len(), 1);
+                h.written(0, to);
+                assert_eq!(h.behind(0, n), None);
+                wrote += 1;
+            }
+            let w = h.seqs[0].written.unwrap_or(n);
+            let rows = if seed >> 60 < 9 { most } else { 1 + (seed >> 33) as usize % most };
+            let (first, held, _, keep) = parts(h.step(0, n, rows, n + 1).unwrap());
+            assert_eq!((first as usize, held as usize), (w % h.rows, n - w));
+            assert!(held as usize <= BACK && (keep == 0 || keep == held + 1));
+            n += if seed >> 61 < 5 { rows } else { 1 + (seed >> 40) as usize % rows };
+            // (the states after all of them, asked for between two steps: a few launches, one after another)
+            let w = h.seqs[0].written.unwrap_or(n);
+            let words: Vec<_> = h.up_to(0, n).unwrap().into_iter().map(parts).collect();
+            assert_eq!(words.iter().map(|x| x.1 as usize).sum::<usize>(), n - w);
+            let mut at = w;
+            for (first, held, rows, keep) in words {
+                assert_eq!((first as usize, rows, keep), (at % h.rows, 0, held));
+                at += held as usize;
+            }
+        }
+        assert!(wrote > 50, "{wrote}");
     }
 }

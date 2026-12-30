@@ -438,7 +438,7 @@ impl Dyn {
         let places = crate::tune!("GLYD_ENGINE_GUESS_PLACES").and_then(|v| v.parse().ok()).unwrap_or(planned);
         // (a block drafter makes all its guesses in one pass: as many each as the step has rows for)
         let each = if self.head_in_blocks() { self.head_guesses_most() } else { crate::plan::head_guesses() };
-        places.min(crate::plan::guess_places(users, self.guess_rows_most(), each)).min((users * self.head_guesses_most()).max(crate::plan::COPY_GUESSES))
+        places.min(crate::plan::guess_places(users, self.guess_rows_most(), each, super::copies_alone(&self.big.d)))
     }
 
     /// The head's room to follow the scheduler's `users` sequences: its logits and guesses for as many rows as the model's own, and the states of a pass's rows. Before the pools of keys and values take

@@ -1482,6 +1482,8 @@ pub(crate) struct HeadRoom {
     /// The bytes of a guessing row besides those, and the most guesses for a sequence that places are planned for.
     row: usize,
     each: usize,
+    /// The most tokens copied from its own text for a server's only sequence (`copies_alone`).
+    alone: usize,
     /// The guesses a sequence has lists for: all that the head was loaded to make, also where those are more than places are planned for. And the bytes of `row` that each of them takes.
     deep: usize,
     guess: usize,
@@ -1579,6 +1581,7 @@ impl HeadRoom {
             heads: head_rows(blocks),
             row: row(each),
             each,
+            alone: super::copies_alone(model),
             deep: each,
             guess: row(each + 1) - row(each),
             queued: super::behind::row_bytes(each),
@@ -1614,7 +1617,7 @@ impl HeadRoom {
 
     /// The most guesses that ride in a step of a server of `users` sequences.
     pub(crate) fn places(&self, users: usize) -> usize {
-        crate::plan::guess_places(users, self.most, self.each)
+        crate::plan::guess_places(users, self.most, self.each, self.alone)
     }
 
     /// The rows of a pass of whole blocks behind a step of `rows`; 0 for a head of another form.
@@ -2039,7 +2042,7 @@ impl Dyn {
         // limits as the plan's (`SeqRoom::noted`), as leave one sequence's whole context. A step has a sequence's own row, and up to seven of tokens guessed to follow it where guesses ride in the
         // steps. Where the rings do not fit, the states are written at every step)
         let guesses = self.guesses_states(users);
-        let a_step = super::held_rows::a_step(guesses.is_some());
+        let a_step = super::held_rows::a_step(guesses.is_some(), users);
         let held = self.holds_rows(users).and_then(|n| {
             let bytes = super::held_rows::Held::bytes(&n, super::held_rows::Held::ring(a_step)) * users;
             let whole: usize = (0..per.len()).map(|g| most[g] * covers[g] * per[g]).sum();
@@ -2210,6 +2213,12 @@ impl Dyn {
         }
         if part.rows > 1 || rows == 0 && part.start == self.seq_n(part.slot) {
             return self.states_home(part.slot);
+        }
+        // (a row that follows another stands past what has landed)
+        if let Some(to) = self.held.behind(part.slot, part.start).filter(|_| rows > 0) {
+            let own = self.states_in(part.slot, None)?;
+            self.states_to(part.slot, to, &own)?;
+            self.held.written(part.slot, to);
         }
         part.to = Some(self.held.rings_of(part.slot));
         part.word = if rows > 0 { self.held.step(part.slot, part.start, rows, sure)? } else { 0 };

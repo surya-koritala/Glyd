@@ -1842,12 +1842,13 @@ pub fn head_places(users: usize, rows: usize, each: usize) -> usize {
 }
 
 /// The most tokens copied from a sequence's own text that ride in a step beside a draft head: more than the head's own guesses, for the next token of a long match is nearly always the copy's, and there is no pass of the head to make
-/// it. As many as a sequence with recurrent states has rows held for (`dynamic::VERIFY_ROWS`).
+/// it. As many as a sequence with recurrent states has rows held for (`dynamic::VERIFY_ROWS`); a server's only sequence has `alone` (`dynamic::copies_alone`).
 pub const COPY_GUESSES: usize = crate::dynamic::VERIFY_ROWS - 1;
 
-/// `head_places`, and never fewer than one sequence alone copies from its own text (`COPY_GUESSES`): the guesses of either kind that a step has rows for.
-pub fn guess_places(users: usize, rows: usize, each: usize) -> usize {
-    head_places(users, rows, each).max(COPY_GUESSES.min(rows.saturating_sub(1)))
+/// `head_places`, and never fewer than one sequence copies from its own text: the guesses of either kind that a step has rows for.
+pub fn guess_places(users: usize, rows: usize, each: usize, alone: usize) -> usize {
+    let copies = if users == 1 { alone } else { COPY_GUESSES };
+    head_places(users, rows, each).max(copies.min(rows.saturating_sub(1)))
 }
 
 /// The guesses a user whose places come before a context that nobody named grows (`sizing::places_first`), on a model with no experts. Between 1 and `HEAD_GUESSES`: each one more makes several users'
@@ -6543,7 +6544,7 @@ pub mod sizing {
         let headed = |held: u64| plain(held) + held * h.sequence(ctx) + h.zero;
         let held = (1..=users).rev().find(|&c| plain(c) <= p.kv).unwrap_or(1);
         let room = |places: u64| p.free.saturating_sub(p.weights + p.draft + p.work + p.reserve + bytes(places));
-        let notes = if users > 1 || h.held_alone { users * h.held } else { 0 };
+        let notes = h.notes(users as usize);
         // (past one a user the guesses take what no conversation uses: where the pools hold fewer whole contexts than users, all the GPU has left is the pools')
         let one = users.min(most);
         let top = if held == users { most } else { one };
@@ -7394,6 +7395,8 @@ pub mod sizing {
         pub zero: u64,
         /// The bytes of the rows a sequence holds beside its recurrent states, its own and its guesses' (`dynamic::notes_planned`); 0: its model has none, or an operation on them that takes no such rows.
         pub held: u64,
+        /// The same of a server's only sequence, whose steps have more guesses.
+        pub held_one: u64,
         /// Its guesses ride only where those rows are held, and take no places for the states after them (`dynamic::held_alone`).
         pub held_alone: bool,
         /// Whether the model's feed-forwards are experts: each row of a step takes experts of its own, so a step's time grows with its rows, and guesses for some of the users alone cost more than
@@ -7414,6 +7417,15 @@ pub mod sizing {
             self.weights + self.room.as_ref().map_or(0, |r| r.bytes(users, ctx, beside))
         }
 
+        /// The bytes of the rows that `users` sequences hold beside their states: none where a server of one takes places for the states after its guesses.
+        pub(crate) fn notes(&self, users: usize) -> u64 {
+            match users {
+                0 | 1 if self.held_alone => self.held_one,
+                0 | 1 => 0,
+                n => n as u64 * self.held,
+            }
+        }
+
         /// The most guesses for a sequence that places are planned for (`HeadRoom::each`).
         pub(crate) fn each(&self) -> usize {
             self.room.as_ref().map_or(super::HEAD_GUESSES, |r| r.each())
@@ -7421,7 +7433,7 @@ pub mod sizing {
 
         /// The most guesses that ride in a step of a server of `users` sequences (`HeadRoom::places`): of a draft model still to come as many as with it.
         pub(crate) fn places(&self, users: usize) -> usize {
-            self.room.as_ref().map_or_else(|| super::guess_places(users, self.rows, super::HEAD_GUESSES), |r| r.places(users))
+            self.room.as_ref().map_or_else(|| super::guess_places(users, self.rows, super::HEAD_GUESSES, super::COPY_GUESSES), |r| r.places(users))
         }
 
         /// The same on a GPU that takes every guess of a head (`dynamic::takes_every_guess`), in steps of as many rows as a block draft model's.
@@ -7462,6 +7474,7 @@ pub mod sizing {
                 rings: Vec::new(),
                 zero: 0,
                 held: 0,
+                held_one: 0,
                 held_alone: false,
                 experts: false,
             }))
@@ -7892,6 +7905,7 @@ pub mod sizing {
                         last,
                         block: true,
                         held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                        held_one: crate::dynamic::notes_planned(&low, 1, true).unwrap_or(0),
                         held_alone: crate::dynamic::held_alone(&low),
                         zero,
                         experts: moe.is_some(),
@@ -7923,6 +7937,7 @@ pub mod sizing {
                     last,
                     block: false,
                     held: crate::dynamic::notes_planned(&low, 2, true).map_or(0, |n| n / 2),
+                    held_one: crate::dynamic::notes_planned(&low, 1, true).unwrap_or(0),
                     held_alone: crate::dynamic::held_alone(&low),
                     zero,
                     experts: moe.is_some(),
