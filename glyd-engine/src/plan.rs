@@ -3736,6 +3736,15 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
     }
 }
 
+/// The option taken in the place of a GGUF as the file has it (the lossless level's of `options`), where that leaves a user less than `sizing::REST_CTX` tokens and another level has them: the first that the
+/// ladder takes of those. None where the file as it is has them, or nothing has.
+fn roomier_than_own(options: &[Candidate], max_ctx: usize) -> Option<Candidate> {
+    let least = sizing::REST_CTX.min(max_ctx);
+    let own = options.iter().find(|o| o.level == "penguin" && o.placement.is_some())?;
+    let roomy: Vec<Candidate> = options.iter().filter(|o| o.context >= least).cloned().collect();
+    (own.context < least).then(|| choose(&roomy, max_ctx)).flatten()
+}
+
 /// The option the ladder takes: in the levels' order, the first in GPU memory alone with at least `PREFERRED_CTX` of context, else the first with
 /// experts in RAM at that context; only then a shorter context (a model held in 4,096 tokens is a poorer run than one level down at 32,768). A dense
 /// model with layers in the computer's memory (`Placement::DenseInRam`) comes after all of those, where no level loads without them: the level that
@@ -4750,7 +4759,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         // (and a dense model's hummingbird, made or not, is taken where it is named alone: `sizing::dense_hb_by_name`)
         let unmade = level.is_none() && (sizing::hb_unmade(model, fam) || sizing::dense_hb_by_name(model, fam));
         let pick: Vec<Candidate> = options.iter().filter(|o| !(unmade && o.level == "hummingbird")).cloned().collect();
-        p.chosen = choose_for(&pick, max_ctx, goal);
+        // (a GGUF whose blocks are held as the file has them)
+        let own = level.is_none() && context.is_none() && goal == Goal::Quality && crate::gguf_held::of(std::path::Path::new(model)).is_some();
+        p.chosen = own.then(|| roomier_than_own(&pick, max_ctx)).flatten().or_else(|| choose_for(&pick, max_ctx, goal));
         p.options = options;
         p.notes.retain(|n| !n.starts_with("nothing fits"));
         if p.chosen.is_none() {
@@ -5226,6 +5237,14 @@ impl Launch {
         Some(Launch { run, ..its })
     }
 
+    /// The commands of the model `given` with no level named: of a plan at its lossless level alone, which is the one it is planned at then too.
+    fn with_no_level(self, given: &str) -> Launch {
+        let bare = levels::split_tag(given).0;
+        let (tagged, bare) = (shell_word(&format!("{bare}:penguin")), shell_word(bare));
+        let of = |s: Option<String>| s.map(|s| s.replacen(&tagged, &bare, 1));
+        Launch { run: of(self.run), serve: of(self.serve), cluster: of(self.cluster), helm: of(self.helm) }
+    }
+
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({"run": self.run, "serve": self.serve, "cluster": self.cluster, "helm": self.helm})
     }
@@ -5302,6 +5321,10 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         Some(q) => Launch::of_both(&given, c, q, &f.machine),
         None => Launch::of(&given, c, &f.machine),
     });
+    // (a GGUF whose blocks are held as the file has them: a level that is named would unpack them, so the commands name none)
+    let own = p.chosen.as_ref().and_then(|c| c.load.as_ref()).filter(|lp| crate::gguf_held::lossless(lp.layout));
+    let held = own.and_then(|_| crate::gguf_held::of(std::path::Path::new(levels::split_tag(model).0)));
+    let launch = if held.is_some() { launch.map(|l| l.with_no_level(&given)) } else { launch };
     if let Some(l) = &launch {
         v["launch"] = l.json();
     }
@@ -5334,6 +5357,31 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     }
     if !shown.is_empty() {
         s += &quality_text;
+    }
+    // (a GGUF whose blocks are held as the file has them: what is held, what is unpacked and why, and the memory of each)
+    // (one that another level was taken for, with more room, and what a second rounding costs)
+    if let Some(c) = p.chosen.as_ref().filter(|c| !crate::levels::by_name(c.level).is_some_and(|l| l.lossless)) {
+        let dir = std::path::Path::new(levels::split_tag(model).0);
+        let as_it_is = p.options.iter().find(|o| o.level == "penguin" && o.placement.is_some()).filter(|_| crate::gguf_held::of(dir).is_some());
+        if let Some(own) = as_it_is {
+            v["gguf"] = serde_json::json!({"as_it_is_context": own.context});
+            let on_gpu = own.load.as_ref().map_or(own.weights, LoadPlan::weights_on_gpu);
+            s += &format!("note: with --context {} this GGUF runs as the file has it, {} of weights on the GPU\n", own.context, crate::ui::gib(on_gpu));
+        }
+        if let Some(words) = crate::gguf::quantized_of(model).and_then(|_| crate::gguf_held::again(c.level)) {
+            s += &format!("note: {words}\n");
+        }
+    }
+    if let Some(held) = &held {
+        let apart = matches!(p.chosen.as_ref().and_then(|c| c.placement.as_ref()), Some(Placement::ExpertsInRam { .. }));
+        let account = held.account(apart);
+        v["gguf"] = account.json();
+        s += "This GGUF runs as the file has it:\n";
+        let faster = crate::cli::model_config(model).ok().and_then(|c| crate::gguf_held::faster(&given, &c));
+        v["gguf"]["faster"] = faster.is_some().then(|| format!("{}:{}", levels::split_tag(&given).0, crate::gguf_held::FASTER)).into();
+        for l in account.lines().into_iter().chain(faster) {
+            s += &format!("  {l}\n");
+        }
     }
     if let Some(words) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| {
         let dir = std::path::Path::new(model);
@@ -11539,6 +11587,16 @@ mod tests {
         let mixed = [opt("penguin", gpu(), 32768, 20.0), unknown, opt("wren", None, 131072, 99.0)];
         assert_eq!((levels(&mixed, Goal::Latency), levels(&mixed, Goal::MaxContext)), (Some("penguin"), Some("penguin")));
         assert_eq!(levels(&[], Goal::Latency), None);
+        // (a GGUF as the file has it, the lossless level's option: it gives way where it leaves a user less than 16,384 tokens and another level has them, and not where none has)
+        let own = |held: usize, others: [usize; 2]| {
+            let v = [opt("penguin", gpu(), held, 20.0), opt("kestrel", gpu(), others[0], 35.0), opt("wren", gpu(), others[1], 50.0)];
+            roomier_than_own(&v, 32768).map(|c| c.level)
+        };
+        assert_eq!((own(16384, [32768; 2]), own(32768, [32768; 2])), (None, None));
+        assert_eq!((own(8192, [32768; 2]), own(8192, [12288, 20608]), own(16368, [16384; 2])), (Some("kestrel"), Some("wren"), Some("kestrel")));
+        assert_eq!(own(8192, [4096, 12288]), None, "none has the room: the file as it is");
+        let no_own = [opt("penguin", None, 0, 0.0), opt("kestrel", gpu(), 32768, 35.0)];
+        assert!(roomier_than_own(&no_own, 32768).is_none(), "the ladder's own choice");
         let goal = |w: &[&str]| Goal::of(&crate::args::Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
         assert_eq!(
             (goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()),

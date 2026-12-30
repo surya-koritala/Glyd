@@ -3,9 +3,10 @@
 //! pack of them as any other layout's (`fold::GGUF_TAG`; gpu/glyd_gpu_kernels.h's `Gguf`, which says where every byte lies), and the values are those the
 //! decoded path holds: every weight the bf16 nearest the f32 the file decodes to (but for a zero's sign).
 //!
-//! Development builds alone: `GLYD_ENGINE_GGUF=held` turns it on, on an NVIDIA GPU at the lossless level; every other run decodes, as before.
-//! `gguf::resolve` notes the file for the directory it makes of it (`note`), the loader packs a matrix from the file where every tensor of it is held
-//! (`packed`), and the planner counts the same matrices at the same bytes (`Held::item_bytes`, `Held::table`): one rule, `Held::ranges`.
+//! A file is held so where it is named with no level (`may`), on an NVIDIA GPU, at the lossless level the planner then has it at; a level that is named packs the decoded values at that level.
+//! `gguf::resolve_for` notes the file for the directory it makes of it (`note`), the loader packs a matrix from the file where every tensor of it is held
+//! (`packed`), and the planner counts the same matrices at the same bytes (`Held::item_bytes`, `Held::table`): one rule, `Held::ranges`. What is held, what is
+//! unpacked and why is one account (`Account`), which a start and `glyd fit` say.
 
 use crate::ffi::{err, Error, Result, Words};
 use crate::gguf::{bf16_nearest, f16_to_f32, File, Gguf};
@@ -154,6 +155,11 @@ impl Kept {
         k | if self.out.contiguous_cols() || form(k).unit != 256 { 0 } else { HALVES }
     }
 
+    /// The bytes of its row blocks.
+    fn data_bytes(&self) -> u64 {
+        (0..self.out.rows as usize / ROWS).map(|b| block_bytes(self.kind(b * ROWS), self.out.cols as usize) as u64).sum()
+    }
+
     /// Its types' names.
     fn name(&self) -> String {
         let mut names: Vec<&str> = self.types.iter().map(|t| name_of(*t)).collect();
@@ -168,6 +174,143 @@ pub(crate) struct Held {
     file: Option<File>,
     /// Each tensor held, by the release's name.
     tensors: HashMap<String, Kept>,
+    /// What of the file is held and what is unpacked, with every expert on the GPU and with them in the computer's memory.
+    account: Account,
+    apart: Account,
+}
+
+/// Why a quantized matrix is not held as the file has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Why {
+    /// No product here reads its type.
+    Type,
+    /// The converter stored its rows, its columns or its values in another form than the products read.
+    Form,
+    /// It is stacked in one product with a matrix that is not held.
+    Beside,
+    /// It is an expert's, in the computer's memory, where no expert is held as the file has it.
+    Host,
+    /// It is a small matrix, or one that is read as 16-bit numbers and not multiplied by.
+    Small,
+}
+
+impl Why {
+    fn words(self) -> &'static str {
+        match self {
+            Why::Type => "a type that no product here reads yet",
+            Why::Form => "stored in another order than the products read",
+            Why::Beside => "stacked in one product with a matrix that is unpacked",
+            Why::Host => "experts in the computer's memory, which are not held as the file has them yet",
+            Why::Small => "small matrices",
+        }
+    }
+
+    /// Its name in `fit --json`.
+    fn name(self) -> &'static str {
+        match self {
+            Why::Type => "type",
+            Why::Form => "form",
+            Why::Beside => "beside",
+            Why::Host => "host",
+            Why::Small => "small",
+        }
+    }
+}
+
+/// Matrices of one type: how many, their bytes in the file and in the GPU's memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sum {
+    pub(crate) matrices: usize,
+    pub(crate) file: u64,
+    pub(crate) memory: u64,
+}
+
+impl Sum {
+    fn add(&mut self, file: u64, memory: u64) {
+        *self = Sum { matrices: self.matrices + 1, file: self.file + file, memory: self.memory + memory };
+    }
+}
+
+/// What of a GGUF's quantized matrices is held as the file has it, by type, and what is unpacked to 16 bits, by reason and type. The tables that are read by rows in the file are neither.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Account {
+    pub(crate) held: BTreeMap<String, Sum>,
+    pub(crate) unpacked: BTreeMap<(Why, String), Sum>,
+}
+
+impl Account {
+    /// Of the file `g`, whose tensors are the release's `outs`: `tensors` held, `rows` those whose rows are read in the file; `apart`: its experts are in the computer's memory.
+    fn of(g: &Gguf, outs: &[Out], tensors: &HashMap<String, Kept>, rows: &HashSet<String>, apart: bool) -> Account {
+        let mut a = Account::default();
+        for o in outs.iter().filter(|o| o.shape.len() >= 2 && !rows.contains(&o.name)) {
+            let srcs: Vec<usize> = if o.join.is_empty() { vec![o.src] } else { o.join.iter().map(|p| p.src).collect() };
+            let of: Vec<&crate::gguf::Tensor> = srcs.iter().filter_map(|&s| g.tensors.get(s)).filter(|t| quant::block(t.ty).is_some()).collect();
+            if of.is_empty() || o.ints.is_some() || o.floats.is_some() {
+                continue;
+            }
+            let mut types: Vec<String> = of.iter().map(|t| t.type_name()).collect();
+            types.dedup();
+            let types = types.join("+");
+            // (its share of the stored tensors': a tensor of a stack has a part of one)
+            let values = o.rows * o.cols;
+            let each = |t: &crate::gguf::Tensor| t.bytes.unwrap_or(0) as f64 / t.elements().max(1) as f64;
+            let file = (of.iter().map(|t| each(t)).sum::<f64>() / of.len() as f64 * values as f64) as u64;
+            let host = apart && o.name.contains(".experts.");
+            match tensors.get(&o.name).filter(|_| !host) {
+                Some(k) => a.held.entry(types).or_default().add(file, k.data_bytes()),
+                None => {
+                    let why = if host {
+                        Why::Host
+                    } else if router(&o.name) || !large(o) {
+                        Why::Small
+                    } else if of.iter().any(|t| kind(t.ty).is_none()) {
+                        Why::Type
+                    } else if kept_of(g, o).is_some() {
+                        Why::Beside
+                    } else {
+                        Why::Form
+                    };
+                    a.unpacked.entry((why, types)).or_default().add(file, 2 * values);
+                }
+            }
+        }
+        a
+    }
+
+    /// The account in lines: what is held, then a line for each reason why something is unpacked.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        // (what is less than a tenth of a GiB in MiB)
+        let gib = |n: u64| if n < (1 << 30) / 10 { format!("{} MiB", n.div_ceil(1 << 20)) } else { crate::ui::gib(n) };
+        let many = |n: usize| if n == 1 { "1 matrix".to_string() } else { format!("{n} matrices") };
+        let held: Vec<String> = self.held.iter().map(|(t, s)| format!("{t} ({}, {})", many(s.matrices), gib(s.memory))).collect();
+        let mut lines = vec![format!("Held as the file has it: {}.", held.join(", "))];
+        let mut last: Option<Why> = None;
+        for (why, _) in self.unpacked.keys() {
+            if last.replace(*why) == Some(*why) {
+                continue;
+            }
+            let of: Vec<(&String, &Sum)> = self.unpacked.iter().filter(|(k, _)| k.0 == *why).map(|(k, s)| (&k.1, s)).collect();
+            let (file, memory) = of.iter().fold((0, 0), |a, (_, s)| (a.0 + s.file, a.1 + s.memory));
+            let types: Vec<String> = of.iter().map(|(t, s)| format!("{t} ({})", many(s.matrices))).collect();
+            lines.push(format!("Unpacked to 16 bits: {}, {}: {} where the file has {}.", types.join(", "), why.words(), gib(memory), gib(file)));
+        }
+        lines
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let sum = |t: &str, s: &Sum| serde_json::json!({"type": t, "matrices": s.matrices, "file_bytes": s.file, "bytes": s.memory});
+        let held: Vec<serde_json::Value> = self.held.iter().map(|(t, s)| sum(t, s)).collect();
+        let unpacked: Vec<serde_json::Value> = self
+            .unpacked
+            .iter()
+            .map(|((why, t), s)| {
+                let mut j = sum(t, s);
+                j["why"] = why.name().into();
+                j
+            })
+            .collect();
+        serde_json::json!({"held": held, "unpacked": unpacked})
+    }
 }
 
 /// What of a model's matrices is held, for a plan sized by its config: their bytes in bf16 and on the GPU, in all and each layer's.
@@ -180,9 +323,17 @@ pub(crate) struct Sizes {
 static ANY: AtomicBool = AtomicBool::new(false);
 static DIRS: Mutex<Vec<(PathBuf, Arc<Held>)>> = Mutex::new(Vec::new());
 
-/// Whether this run holds a GGUF's blocks at their own size.
-pub(crate) fn asked() -> bool {
-    crate::tune!("GLYD_ENGINE_GGUF").as_deref() == Some("held") && !cfg!(target_os = "macos") && crate::vendor::here().vendor == crate::plan::Vendor::Nvidia
+/// Whether the command `a` may hold a GGUF's blocks at their own size: one that names no level (`named`: the model's own `:level`) and loads the whole model here, on an NVIDIA GPU, this computer's or that of the machine it plans for. A
+/// development build's GLYD_ENGINE_GGUF=unpacked decodes them, for a comparison of the two.
+pub(crate) fn may(a: &crate::args::Args, named: bool) -> bool {
+    use crate::plan::Vendor;
+    if named || a.has("lossy") || a.has("weights-dir") || a.has("cluster") || crate::tune!("GLYD_ENGINE_GGUF").as_deref() == Some("unpacked") {
+        return false;
+    }
+    match a.flag("machine") {
+        Some(m) => crate::plan::Machine::preset(m).is_none_or(|m| !m.devices.is_empty() && m.devices.iter().all(|d| d.vendor == Vendor::Nvidia)),
+        None => !cfg!(target_os = "macos") && crate::vendor::here().vendor == Vendor::Nvidia,
+    }
 }
 
 /// Whether any directory of this process is held so.
@@ -195,17 +346,27 @@ fn key(dir: &Path) -> PathBuf {
 }
 
 /// Notes that the directory `dir` was made of the GGUF of header `g`, whose tensors are the release's `outs`: `file` is the file itself, None where only its
-/// headers were read (a plan). What it holds, as text; None where none of its matrices can be.
-pub(crate) fn note(dir: &Path, file: Option<File>, g: &Gguf, outs: &[Out]) -> Option<String> {
-    let held = Held { file, tensors: held_of(g, outs) };
-    let said = held.said(g);
+/// headers were read (a plan). Whether any of its matrices can be held.
+pub(crate) fn note(dir: &Path, file: Option<File>, g: &Gguf, outs: &[Out]) -> bool {
+    let tensors = held_of(g, outs);
+    let rows = crate::runtime::config::ModelConfig::load(dir).map(|c| crate::dynamic::tables::host_names(&c)).unwrap_or_default();
+    let rows = rows.into_iter().collect();
+    let [account, apart] = [false, true].map(|apart| Account::of(g, outs, &tensors, &rows, apart));
+    let held = Held { file, tensors, account, apart };
+    let any = !held.tensors.is_empty();
     let (dir, mut dirs) = (key(dir), DIRS.lock().unwrap_or_else(|e| e.into_inner()));
     dirs.retain(|x| x.0 != dir);
     if !held.tensors.is_empty() {
         dirs.push((dir, Arc::new(held)));
         ANY.store(true, Ordering::Relaxed);
     }
-    said
+    any
+}
+
+/// The directory `dir` is read as any other from here on, its blocks decoded.
+pub(crate) fn forget(dir: &Path) {
+    let dir = key(dir);
+    DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != dir);
 }
 
 /// What `note` noted of `dir`.
@@ -220,7 +381,7 @@ pub(crate) fn of(dir: &Path) -> Option<Arc<Held>> {
 /// Refused: a GPU's part of the matrices of a directory held so.
 pub(crate) fn whole_only(dir: &Path) -> Result<()> {
     match of(dir) {
-        Some(_) => err("GLYD_ENGINE_GGUF=held: a GGUF's blocks are held whole on one GPU, not a part of each matrix on each: leave it unset"),
+        Some(_) => err("a GGUF's blocks are held whole on one GPU, not a part of each matrix on each: name a level to unpack them (FILE.gguf:penguin)"),
         None => Ok(()),
     }
 }
@@ -281,32 +442,13 @@ fn held_of(g: &Gguf, outs: &[Out]) -> HashMap<String, Kept> {
 }
 
 impl Held {
-    /// What of the file `g` is held and what is decoded, as text; None where nothing is held.
-    fn said(&self, g: &Gguf) -> Option<String> {
-        if self.tensors.is_empty() {
-            return None;
+    /// What of the file is held and what is unpacked; `apart`: with its experts in the computer's memory.
+    pub(crate) fn account(&self, apart: bool) -> &Account {
+        if apart {
+            &self.apart
+        } else {
+            &self.account
         }
-        let (mut held, mut srcs) = (BTreeMap::<&str, usize>::new(), HashSet::new());
-        for k in self.tensors.values() {
-            for (i, ty) in k.types.iter().enumerate() {
-                let src = k.out.join.get(i).map_or(k.out.src, |p| p.src);
-                if srcs.insert(src) {
-                    *held.entry(name_of(*ty)).or_default() += 1;
-                }
-            }
-        }
-        let held = held.iter().map(|(n, c)| format!("{n} ({c} tensors)")).collect::<Vec<_>>().join(", ");
-        let mut rest = BTreeMap::<String, usize>::new();
-        for (i, t) in g.tensors.iter().enumerate() {
-            if quant::block(t.ty).is_some() && !srcs.contains(&i) {
-                *rest.entry(t.type_name()).or_default() += 1;
-            }
-        }
-        let rest = match rest.is_empty() {
-            true => String::new(),
-            false => format!("; decoded to bf16: {}", rest.iter().map(|(n, c)| format!("{n} ({c} tensors)")).collect::<Vec<_>>().join(", ")),
-        };
-        Some(format!("glyd: GLYD_ENGINE_GGUF=held: at the lossless level on one GPU, held at the file's own size: {held}{rest}"))
     }
 
     /// The rows an item of `members` stacked is read from, where every one of them is held and they are `rows` x `cols` in all; else None (it is decoded).
@@ -491,6 +633,33 @@ pub(crate) fn packed(dir: &Path, members: &[String], rows: usize, cols: usize, l
 /// The levels at which a file's blocks are held: the lossless ones.
 pub(crate) fn lossless(level: crate::weights::Layout) -> bool {
     matches!(level, crate::weights::Layout::Tiered | crate::weights::Layout::Twelve)
+}
+
+/// What a level that packs costs a file that is rounded already: of 100 next words after the same text, those that are the file's own likeliest one (granite 4.2 3B, Q4_K_M, 192 places of four texts, 2026-12-30:
+/// 93.2%, 79.7% and 76.6%; as the file has it 100%). None for a level that was not measured.
+pub(crate) fn again(level: &str) -> Option<String> {
+    let same = match level {
+        "kestrel" => 93,
+        "linnet" => 80,
+        "wren" => 77,
+        _ => return None,
+    };
+    Some(format!("{level} rounds this file's values a second time: with one Q4_K_M file that was measured, the likeliest next word was the file's own at {same} of 100 places"))
+}
+
+/// The level of a file's faster form: the one whose codes are closest to the file's values. The lower ones are faster still and round what is rounded already much further away.
+pub(crate) const FASTER: &str = "kestrel";
+
+/// What a start and `glyd fit` say beside a file that runs as it is: the faster form of it, by the name `model` it was given by, and what that is. None for a family that has no such level.
+pub(crate) fn faster(model: &str, c: &crate::runtime::config::ModelConfig) -> Option<String> {
+    let bare = crate::levels::split_tag(model).0;
+    let row = crate::support::row(c.family()?);
+    let bits = crate::plan::sizing::bits(crate::weights::Layout::Int6);
+    row.levels_now(bare).contains(&FASTER).then(|| {
+        format!(
+            "Faster, and close to the file: {bare}:{FASTER}, which rounds the file's values once more, to about {bits:.1} bits a weight, and packs the model once, at its first start."
+        )
+    })
 }
 
 fn name_of(ty: u32) -> &'static str {
@@ -819,7 +988,7 @@ pub(crate) fn plain(w: u16) -> u16 {
 /// What of a file is held, as a table for a test: the release's tensors by name, layers together, those decoded with why.
 #[cfg(test)]
 pub(crate) fn report(g: &Gguf, outs: &[Out]) -> String {
-    let held = Held { file: None, tensors: held_of(g, outs) };
+    let held = Held { file: None, tensors: held_of(g, outs), account: Account::default(), apart: Account::default() };
     let mut rows = BTreeMap::<(bool, String), (usize, u64, u64, u64, BTreeMap<String, usize>)>::new();
     for o in outs.iter().filter(|o| o.shape.len() >= 2) {
         let layerless = o.name.split('.').map(|p| if p.bytes().all(|c| c.is_ascii_digit()) { "N" } else { p }).collect::<Vec<_>>().join(".");

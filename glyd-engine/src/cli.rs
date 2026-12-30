@@ -210,6 +210,11 @@ fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<(Option<Layo
                                 gib(*bytes),
                                 l.name
                             )),
+                            // (a GGUF as the file has it, which has less room)
+                            (None, Some(_)) if o.level == "penguin" && crate::gguf_held::of(Path::new(model)).is_some() => Some(format!(
+                                "penguin: as the file has it there is room for {} tokens of context, and --context {} runs it so",
+                                o.context, o.context
+                            )),
                             _ => None,
                         });
                         return Ok((Some(planned), Asked::Chosen(above.collect())));
@@ -3152,10 +3157,32 @@ fn no_pre_packed(name: &str, level: &str) -> String {
 
 /// The line of a release whose penguin is its own files (`pack::tiered_unsaved`): nothing is packed and the cache gets no copy, at this start or a later one.
 fn as_stored(name: &str, dir: &Path) -> String {
+    if let Some(words) = held_words(name, Layout::Tiered, dir) {
+        return words;
+    }
     match crate::gguf::is_made(dir) {
         true => format!("{name} at the penguin level is read from its GGUF file: nothing is packed, and every start reads it."),
         false => format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them."),
     }
+}
+
+/// What a run says of a GGUF whose blocks are held as the file has them (src/gguf_held.rs), with what is held, what is unpacked and why, and the memory of each; None of any other.
+fn held_words(name: &str, layout: Layout, dir: &Path) -> Option<String> {
+    held_words_of(name, layout, dir, false)
+}
+
+/// `held_words`; `apart`: of a plan with its experts in the computer's memory.
+fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool) -> Option<String> {
+    let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
+    let typed = crate::plan::typed_name(&dir.to_string_lossy());
+    let faster = ModelConfig::load(dir).ok().and_then(|c| crate::gguf_held::faster(&typed, &c));
+    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(faster).map(|l| format!("  {l}")).collect();
+    Some(format!("{name} runs as its GGUF file has it: nothing is packed, and every start reads the file.\n{}", lines.join("\n")))
+}
+
+/// Whether the model in `dir` at `layout` is a GGUF whose blocks are held as the file has them.
+fn source_held(dir: &Path, layout: Layout) -> bool {
+    crate::gguf_held::lossless(layout) && crate::gguf_held::of(dir).is_some()
 }
 
 /// Where the model in `dir` is read from, in words: its GGUF file, or the release.
@@ -3188,6 +3215,9 @@ fn rounded_from(dir: &Path) -> Option<&'static str> {
 
 /// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
 fn packed_as_it_loads(name: &str, layout: Layout, dir: &Path) -> String {
+    if let Some(words) = held_words(name, layout, dir) {
+        return words;
+    }
     format!(
         "{name} at the {} level is read from {}, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
         level_name(layout),
@@ -3391,12 +3421,14 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
     let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
-    let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    let held = source_held(&dir, layout);
+    let bits = if split.is_some() || held { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
     let lossy = source.as_ref().map(|(_, kind)| {
-        format!("every weight is the quantized {kind}'s, decoded: as lossy as the {}", if *kind == "GGUF file" { "file" } else { "checkpoint" })
+        let how = if held { "its large matrices as the file has them" } else { "decoded" };
+        format!("every weight is the quantized {kind}'s, {how}: as lossy as the {}", if *kind == "GGUF file" { "file" } else { "checkpoint" })
     });
     // (a GGUF file in a converter's merged form: its weights are the file's, in that form, never the release's)
     let merged = crate::gguf::merged_of(&dir.to_string_lossy()).or_else(|| crate::gguf::merged_of(&model));
@@ -3425,6 +3457,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     ));
     if c.recognised() {
         ui.borrow_mut().note(&format!("{name}: {}.", crate::runtime::generic::LABEL));
+    }
+    if plan.experts.is_some() && held {
+        ui.borrow_mut().line("Its experts are in the computer's memory unpacked to 16 bits: they are not held there as the file has them yet.");
     }
     if let Some(c) = plan.experts {
         let held = if c.ram < c.host_bytes() {
@@ -4392,7 +4427,7 @@ fn dynamic_level_words(layout: Layout, dir: &Path) -> String {
         (None, None) => "the penguin level (lossless: the release's weights exactly)".into(),
         // (held at the file's own size where its kernels read the blocks: src/gguf_held.rs)
         (Some((q, _)), m) if crate::gguf_held::of(dir).is_some() => format!(
-            "the penguin level (the weights of a quantized GGUF file ({q}), its large matrices held at the file's own size: as lossy as the file, not the release's weights{})",
+            "the penguin level (the weights of a quantized GGUF file ({q}), its large matrices held as the file has them: as lossy as the file, not the release's weights{})",
             m.map_or(String::new(), |m| format!("; {m}"))
         ),
         (Some((q, kind)), m) => {
@@ -4625,6 +4660,9 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
+    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0) {
+        ui.borrow_mut().line(&own);
+    }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
     if let (true, Some(mode), Some(pack)) = (hb, crate::plan::sizing::mode_named(), crate::plan::sizing::codes_of(&dir)) {
         let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);
