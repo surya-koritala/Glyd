@@ -26,12 +26,17 @@ const INT4H: u32 = 13;
 /// A GGUF file's blocks held as the file has them (`fold::GGUF_TAG`; kernels/gguf_rows.cu): tiers[1] has a bit for each type of block in the matrix.
 const GGUF: u32 = crate::fold::GGUF_TAG;
 
-/// The processors of the Ada GPU that the products by those blocks were measured on: an L4's, whose memory is slow for them (300 GB/s; 2026-12-30). `skinnybench --gguf` reads another.
-const GGUF_SMS: i32 = 58;
+/// The GPUs that the products by those blocks were measured on (`skinnybench --gguf --mb 2048`, 2026-12-30): the compute capability, the processors, the rows of a matrix from which they are the faster ones at 1 to
+/// 8 rows, and whether a whole model was read too, without which a class keeps the product of every type (a development build's GLYD_ENGINE_GGUF_ROWS=1 takes them there, to read one).
+const GGUF_ON: [((i32, i32), i32, usize, bool); 2] = [
+    // (an L4, 300 GB/s for 58 processors: at every shape read, from 512 rows; Q4_K_M of two models whole)
+    ((8, 9), 58, 0, true),
+    // (an RTX A6000, 768 GB/s for 84: level at 1,024 rows, slower at 512)
+    ((8, 6), 84, 2560, false),
+];
 
 /// The most rows of one launch of those, and up to which they are the engine's: at 1 to 16 rows they were the faster ones on the L4, 1.6 to 2.8 times on matrices of 2,560 rows and more; from 17, where they read the blocks a
-/// second time, the product of every type was level or faster on most shapes (`skinnybench --gguf --mb 2048`, 2026-12-30). An RTX A6000 has them faster from 2,560 rows at 1 to 8 rows and slower at 512, and no whole
-/// model was read there: it keeps the product of every type.
+/// second time, the product of every type was level or faster on most shapes (`skinnybench --gguf --mb 2048`, 2026-12-30).
 const GGUF_ROWS: usize = 16;
 
 /// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
@@ -186,6 +191,8 @@ pub struct SkinnyKern {
     x4h: [By<crate::kt::skinnyx4h>; 2],
     /// Up to 8 rows and up to 16 by a GGUF file's blocks.
     gguf: [By<crate::kt::ggufrows8>; 2],
+    /// `gguf_from` of this GPU.
+    gguf_from: Option<usize>,
     // [Int4, Int5, Int4H], with the sums of the two blocks of each row block and their count (`split_blocks` row blocks at most)
     split: [By<crate::kt::skinnys4>; 3],
     // [Int4, Int5, Int6, Int4H][`Tiles`]
@@ -414,8 +421,8 @@ fn wide_shape(rows: usize, cols: usize, sms: i32) -> bool {
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
 pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
     if layout == GGUF {
-        // (a GPU class nobody measured keeps the product of every type)
-        known && sms == GGUF_SMS
+        // (by classes of its own: `gguf_from`)
+        false
     } else if known {
         faster(layout, rows, cols, sms)
     } else {
@@ -425,7 +432,12 @@ pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: 
 
 /// Whether the products of a few rows by a GGUF file's blocks are these on such a GPU: what a start and `glyd fit` say of the file's faster form goes by it.
 pub(crate) fn gguf_here(cc: (i32, i32), sms: i32) -> bool {
-    ours(GGUF, (0, 0), measured(cc, sms), sms, false)
+    gguf_from(cc, sms, false).is_some()
+}
+
+/// The rows of a matrix of those blocks from which its products of a few rows are these on such a GPU; None where they are not (`asked`: also where no whole model was read).
+fn gguf_from(cc: (i32, i32), sms: i32, asked: bool) -> Option<usize> {
+    GGUF_ON.iter().find(|x| (x.0, x.1) == (cc, sms) && (x.3 || asked)).map(|x| x.2)
 }
 
 /// The kernel of a product of `m` rows, 17 to `MOST_ROWS`: the fewest tiles that hold them. Three read the weights as `form` has it for 9 to 16 rows (a product split there asks ahead here: splitting three tiles gained a step next
@@ -537,6 +549,7 @@ impl SkinnyKern {
             ],
             x4h: [dev.by_args::<crate::kt::skinnyx4h>()?, dev.by_args::<crate::kt::skinnya4h>()?],
             gguf: [dev.by_args::<crate::kt::ggufrows8>()?, dev.by_args::<crate::kt::ggufrows16>()?],
+            gguf_from: gguf_from(dev.cc, dev.sms, crate::tune!("GLYD_ENGINE_GGUF_ROWS").as_deref() == Some("1")),
             split: [dev.by_args::<crate::kt::skinnys4>()?, dev.by_args::<crate::kt::skinnys5>()?, dev.by_args::<crate::kt::skinnys4h>()?],
             tiles: [
                 tiles!(dev, skinnyt3l4, skinnyt3a4, skinnyt4l4, skinnyt4o4, skinnyt6o4),
@@ -941,6 +954,7 @@ impl SkinnyKern {
             && match self.engine.as_deref() {
                 Some("0") => false,
                 Some("all") => true,
+                _ if of_gguf(w) => self.gguf_from.is_some_and(|from| whole >= from),
                 _ => ours(tiers[0] >> 24, (whole, w.cols as usize), self.known, self.sms, before),
             }
     }
@@ -1108,10 +1122,11 @@ mod tests {
     /// Which products are the engine's: a matter of the layout, the whole matrix's shape and the GPU's generation and processors, never of the rows multiplied.
     #[test]
     fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
-        // (a GGUF file's blocks: of any shape, on the one class that was measured)
-        let held = |known, sms| [(64, 256), (30720, 3840)].map(|shape| ours(GGUF, shape, known, sms, true));
+        // (a GGUF file's blocks: on the class that a whole model was read on, and, where asked, from the rows that were the faster ones on another)
+        assert_eq!([false, true].map(|asked| gguf_from((8, 9), 58, asked)), [Some(0); 2]);
+        assert_eq!([false, true].map(|asked| gguf_from((8, 6), 84, asked)), [None, Some(2560)]);
+        assert_eq!([((8, 9), 80), ((8, 6), 82), ((9, 0), 58)].map(|(cc, sms)| gguf_from(cc, sms, true)), [None; 3]);
         assert_eq!([((8, 9), 58), ((8, 9), 128), ((8, 6), 84), ((8, 9), 0)].map(|(cc, sms)| gguf_here(cc, sms)), [true, false, false, false]);
-        assert_eq!((held(true, 58), held(true, 80), held(true, 142), held(false, 58)), ([true; 2], [false; 2], [false; 2], [false; 2]));
         let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
         for sms in [58, 80, 142] {
             assert_eq!([1984, 2560, 3840, 30720].map(|r| of(r, 4096, sms)), [[false; 4], [true; 4], [true; 4], [true; 4]]);

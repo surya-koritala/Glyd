@@ -3056,7 +3056,7 @@ pub(crate) mod tests {
         let dir = temp("as-it-is");
         let file = dir.join("small-Q4_K_M.gguf");
         // (two heads of 128 channels, which a plan takes)
-        let model = sized_model(1, 256, [2, 2, 128, 512, 59, 4096], &|name, x| match name.contains("norm") {
+        let model = sized_model(1, 256, [2, 2, 128, 512, 59, 65536], &|name, x| match name.contains("norm") {
             true => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
             false => (gguf_quant::Q4_K, crate::gguf_held::blocks(gguf_quant::Q4_K, x.len(), &mut (name.len() as u64 * 977))),
         });
@@ -3079,6 +3079,8 @@ pub(crate) mod tests {
         );
         let held = own.json["gguf"]["held"].as_array().unwrap_or_else(|| panic!("{}", own.text));
         assert!(held.len() == 1 && held[0]["type"] == "Q4_K" && own.json["gguf"]["unpacked"].as_array().unwrap().is_empty(), "{:?}", own.json["gguf"]);
+        // (the longest context that is tried, not the 8,192 tokens of the family's row, which the unpacked file has)
+        assert_eq!(own.json["context"].as_u64(), Some(32768), "{}", own.text);
         let serve = own.json["launch"]["serve"].as_str().unwrap();
         assert!(!serve.contains(":penguin") && serve.contains(" --context "), "{serve}");
         for (level, may) in [(":penguin", true), ("", false)] {

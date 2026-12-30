@@ -3743,6 +3743,22 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
     }
 }
 
+/// The option that a plan takes of `options` for a model of the row `fam` (`family`: its config's) that has `most` tokens of context, `asked` the context named: a GGUF as the file has it (`own`) by its rule
+/// (`roomier_than_own`), any other by the goal's.
+fn taken(
+    options: &[Candidate],
+    fam: &crate::support::Support,
+    family: Option<crate::support::Family>,
+    (most, asked): (usize, Option<usize>),
+    goal: Goal,
+    own: bool,
+) -> Option<Candidate> {
+    let most_of = fam.max_ctx.unwrap_or(usize::MAX);
+    let max_ctx = asked.unwrap_or(fam.default_ctx.unwrap_or(TARGET_CTX).min(most)).min(most_of);
+    // (as many as the model has, not the row's default, which is what the file as it is falls back to)
+    own.then(|| roomier_than_own(options, most.min(most_of), &|l| crate::gguf_held::close(family, l))).flatten().or_else(|| choose_for(options, max_ctx, goal))
+}
+
 /// The option taken in the place of a GGUF as the file has it (the lossless level's of `options`), where that leaves a user less than `sizing::REST_CTX` tokens and another level has them: the first that the
 /// ladder takes of those that are known to be close to the file (`close`): a short true answer is better than a long other one. None where the file as it is has them, or nothing such has.
 fn roomier_than_own(options: &[Candidate], max_ctx: usize, close: &dyn Fn(&str) -> bool) -> Option<Candidate> {
@@ -4760,7 +4776,6 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // where run's own sizing covers the family: the plan `run` would load at each level, or the refusal it would give (the same functions: `sizing::size`)
     let probed = a.flag("machine").is_none();
     if let Some((options, refusals)) = exact_options(a, model, &config, level, fam, &sh, &machine, users, probed, ask.positions()) {
-        let max_ctx = context.unwrap_or(fam.default_ctx.unwrap_or(TARGET_CTX).min(sh.max_ctx)).min(fam.max_ctx.unwrap_or(usize::MAX));
         // (the hummingbird level of a release whose directory its first run makes, not made yet, is taken where it is named alone: a run with no level named
         // does not start the corpus pass and the pack of its own accord)
         // (and a dense model's hummingbird, made or not, is taken where it is named alone: `sizing::dense_hb_by_name`)
@@ -4768,11 +4783,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let pick: Vec<Candidate> = options.iter().filter(|o| !(unmade && o.level == "hummingbird")).cloned().collect();
         // (a GGUF whose blocks are held as the file has them)
         let own = level.is_none() && context.is_none() && goal == Goal::Quality && crate::gguf_held::of(std::path::Path::new(model)).is_some();
-        p.chosen = own
-            // (as many as the model has, not the row's default, which is what the file as it is falls back to)
-            .then(|| roomier_than_own(&pick, sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX)), &|l| crate::gguf_held::close(config.family(), l)))
-            .flatten()
-            .or_else(|| choose_for(&pick, max_ctx, goal));
+        p.chosen = taken(&pick, fam, config.family(), (sh.max_ctx, context), goal, own);
         p.options = options;
         p.notes.retain(|n| !n.starts_with("nothing fits"));
         if p.chosen.is_none() {
@@ -11635,6 +11646,21 @@ mod tests {
         assert_eq!(own(8192, [4096, 12288]), None, "none has the room: the file as it is");
         let no_own = [opt("penguin", None, 0, 0.0), opt("kestrel", gpu(), 32768, 35.0)];
         assert!(roomier_than_own(&no_own, 32768, &|_| true).is_none(), "the ladder's own choice");
+        // (as `fit` and `serve` take it, by the row of a family whose own context, 8,192 tokens, is under those 16,384: that context is no reason to stay with the file as it is)
+        let of = |family, held: usize, own: bool, asked: Option<usize>| {
+            let v = [opt("penguin", gpu(), held, 20.0), opt("wren", gpu(), 20608, 50.0)];
+            taken(&v, crate::support::row(family), Some(family), (1 << 20, asked), Goal::Quality, own).map(|c| (c.level, c.context))
+        };
+        use crate::support::Family::{Qwen3, Qwen4};
+        assert_eq!(crate::support::row(Qwen4).default_ctx, Some(8192));
+        assert_eq!((of(Qwen4, 8192, true, None), of(Qwen4, 12288, true, None)), (Some(("wren", 20608)), Some(("wren", 20608))));
+        assert_eq!((of(Qwen4, 16384, true, None), of(Qwen4, 32768, true, None)), (Some(("penguin", 16384)), Some(("penguin", 32768))));
+        assert_eq!(of(Qwen3, 8192, true, None), Some(("penguin", 8192)), "wren is far from a file of the family");
+        assert_eq!(
+            (of(Qwen4, 8192, false, None), of(Qwen4, 8192, false, Some(8192))),
+            (Some(("penguin", 8192)), Some(("penguin", 8192))),
+            "no GGUF as it is, or a context that is named"
+        );
         // (its contexts, where the row's own is short: the longest first, none past the model's, and the row's last)
         assert_eq!((sizing::held_contexts(8192, 1 << 20), sizing::held_contexts(8192, 16384)), (vec![32768, 16384, 12288, 8192], vec![16384, 12288, 8192]));
         assert_eq!((sizing::held_contexts(32768, 1 << 20), sizing::held_contexts(4096, 4096)), (vec![32768], vec![4096]));
