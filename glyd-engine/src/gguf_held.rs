@@ -638,7 +638,13 @@ pub(crate) fn lossless(level: crate::weights::Layout) -> bool {
 
 /// What a level that packs a file's values again was measured to cost: of a file of the family, or of any that has no figures of its own (granite 4.2 3B, Q4_K_M); the level; the KL divergence of the next word
 /// from the file's own; and of 100 places those whose likeliest next word is the file's (`glyd-engine quality`: 192 places of four texts, 2026-12-30).
-const AGAIN: [(Option<Family>, &str, f64, u32); 3] = [(None, "kestrel", 0.015, 93), (None, "linnet", 0.106, 80), (None, "wren", 0.275, 77)];
+const AGAIN: [(Option<Family>, &str, f64, u32); 4] = [
+    (None, "kestrel", 0.015, 93),
+    (None, "linnet", 0.106, 80),
+    (None, "wren", 0.275, 77),
+    // (Qwen4-35B-A3B UD-IQ4_XS, whose level keeps all but the experts and the feed-forwards in six bits; against the file as it is)
+    (Some(Family::Qwen4), "wren", 0.068, 90),
+];
 
 /// The divergence up to which a level is close to the file: one is taken in the file's place, for its room, only where it is known to be.
 const CLOSE: f64 = 0.1;
