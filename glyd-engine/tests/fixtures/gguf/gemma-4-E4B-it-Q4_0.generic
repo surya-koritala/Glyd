@@ -1,0 +1,2 @@
+outcome: refused: config keys num_global_key_value_heads, global_head
+why: its layers share keys and values and read inputs of their own by token, which a config says by keys the generic reading does not know
