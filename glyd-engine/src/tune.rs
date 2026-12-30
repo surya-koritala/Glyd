@@ -917,7 +917,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
         section,
         before: mine.iter().map(|(k, _)| (k.to_string(), had(&file, &given, k))).collect(),
         wrote: mine.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        found: Place::here(&card, &crate::plan::last_files(&fit.pos[1], &first.level, &card).unwrap_or_default()),
+        found: Place::here(&card, &crate::plan::last_files(&fit.pos[1], &all[0].held.level, &card).unwrap_or_default()),
         told: None,
     };
     let record = record.keep().map_err(bad)?;
