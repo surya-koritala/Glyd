@@ -29,7 +29,9 @@ const GGUF: u32 = crate::fold::GGUF_TAG;
 /// The processors of the Ada GPU that the products by those blocks were measured on: an L4's, whose memory is slow for them (300 GB/s; 2026-12-30). `skinnybench --gguf` reads another.
 const GGUF_SMS: i32 = 58;
 
-/// The most rows of one launch of those.
+/// The most rows of one launch of those, and up to which they are the engine's: at 1 to 16 rows they were the faster ones on the L4, 1.6 to 2.8 times on matrices of 2,560 rows and more; from 17, where they read the blocks a
+/// second time, the product of every type was level or faster on most shapes (`skinnybench --gguf --mb 2048`, 2026-12-30). An RTX A6000 has them faster from 2,560 rows at 1 to 8 rows and slower at 512, and no whole
+/// model was read there: it keeps the product of every type.
 const GGUF_ROWS: usize = 16;
 
 /// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
