@@ -1,0 +1,2 @@
+outcome: refused: config keys final_logit_softcapping, hidden_activation
+why: Muse in ModelOpt's NVFP4 with its tower in MXFP8, held as the 16-bit directory it decodes into: a soft-capped head, an output multiplier, norms of one plus their weight, as the release's
