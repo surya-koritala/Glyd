@@ -154,7 +154,7 @@ pub(crate) fn large_ada(code: i64, sms: i64, bus: i64) -> bool {
     [ADA, L40S + ADA].contains(&code) && sms >= LARGE_ADA_SMS && bus >= LARGE_ADA_BUS
 }
 
-/// Whether the current GPU takes the choices of a decode step's few rows that belong to the largest Ada chip, whatever the card is called: a layer's experts in one launch and the router's choice by the warp's reductions, both the bits of the launches they replace, and the gated residuals' mix by parts, whose sums are others in their last bits and no further from the release's (`mix_parts::rows_of`). (A development build's GLYD_ENGINE_BY_CHIP=0 leaves a card what its class by name has, for the time and the replies before and after.)
+/// Whether the current GPU takes the choices of a decode step's few rows that belong to the largest Ada chip, whatever the card is called: a layer's experts in one launch, its shared expert in that launch too and the router's choice by the warp's reductions, all the bits of the launches they replace, and the gated residuals' mix by parts, whose sums are others in their last bits and no further from the release's (`mix_parts::rows_of`). (A development build's GLYD_ENGINE_BY_CHIP=0 leaves a card what its class by name has, for the time and the replies before and after.)
 pub(crate) fn by_chip() -> Result<bool> {
     if crate::tune!("GLYD_ENGINE_BY_CHIP").as_deref() == Some("0") || !large_ada(this_gpu()?, sm_count()?, i64::MAX) {
         return Ok(false);
@@ -873,6 +873,31 @@ fn step_launches_like(u: Unpacker, k: i64, m: i64, like: i64, small: bool) -> Op
 fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
     let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
     Ok(step_grid(u, p, o, k, one, even)?.map(|g| g.4))
+}
+
+/// The parts K is cut in for every row block of W where the product of `m` tokens is the step product's and all of its row blocks are cut alike, a block a part (`even`: with K cut
+/// as the whole matrix's, `even_linear`'s for a decode step's rows; else as `linear` has it). None: another product, or row blocks cut unlike each other.
+pub(crate) fn step_parts(w: &Pack, m: i64, even: bool) -> Result<Option<i64>> {
+    let (o, k) = (w.rows, w.cols);
+    let Ok(u) = unpacker(w) else { return Ok(None) };
+    let steps = |even| -> Result<Option<i64>> {
+        let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
+        let (Some(grid), rb, ks) = (step_grid(u, p, o, k, one, even)?, o / 64, k / 16) else { return Ok(None) };
+        let q = grid.3 / rb;
+        Ok((one >= m && q > 0 && q * rb == grid.3 && ks % q == 0).then_some(q))
+    };
+    if !on() || u == Unpacker::V1 || !(1..=if even { ROW_MOST } else { 64 }).contains(&m) || !step_ok(o, k, m) {
+        return Ok(None);
+    }
+    if even {
+        return steps(Some(o));
+    }
+    let Some(r) = this_route(w.is_twelve(), o, k, m)? else { return Ok(None) };
+    if way(u, r, o, k, m) == Some(Way::Step) {
+        steps(None)
+    } else {
+        Ok(None)
+    }
 }
 
 /// The route the library takes W [o, k] (the 12-bit layout or not) for `m` tokens on this GPU (route_for, as mma_linear_run asks it); None in an AMD build
