@@ -135,8 +135,10 @@ fn a_large_ada_card_is_known_by_its_numbers() {
     for name in ["NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"] {
         let code = gpu_code((8, 9), name);
         let experts = |by_chip| crate::experts_core::pairs_an_expert(crate::experts_core::code_with(code, by_chip), 142);
-        assert_eq!(experts(false), None, "{name}: by its name");
+        let mix = |by_chip| crate::mix_parts::rows_with(crate::mix_parts::rows_of(code, 142), by_chip);
+        assert_eq!((experts(false), mix(false)), (None, 0), "{name}: by its name");
         assert_eq!(experts(true), crate::experts_core::pairs_an_expert(gpu_code((8, 9), "NVIDIA L40S"), 142), "{name}");
+        assert_eq!(mix(true), crate::mix_parts::ROWS_MOST, "{name}");
     }
 }
 

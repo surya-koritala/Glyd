@@ -154,8 +154,7 @@ pub(crate) fn large_ada(code: i64, sms: i64, bus: i64) -> bool {
     [ADA, L40S + ADA].contains(&code) && sms >= LARGE_ADA_SMS && bus >= LARGE_ADA_BUS
 }
 
-/// Whether the current GPU takes the choices of a decode step's few rows that belong to the largest Ada chip, whatever the card is called: a layer's experts in one launch and the
-/// router's choice by the warp's reductions, both the bits of the launches they replace. (A development build's GLYD_ENGINE_BY_CHIP=0 leaves a card what its class by name has, for the time and the replies before and after.)
+/// Whether the current GPU takes the choices of a decode step's few rows that belong to the largest Ada chip, whatever the card is called: a layer's experts in one launch and the router's choice by the warp's reductions, both the bits of the launches they replace, and the gated residuals' mix by parts, whose sums are others in their last bits and no further from the release's (`mix_parts::rows_of`). (A development build's GLYD_ENGINE_BY_CHIP=0 leaves a card what its class by name has, for the time and the replies before and after.)
 pub(crate) fn by_chip() -> Result<bool> {
     if crate::tune!("GLYD_ENGINE_BY_CHIP").as_deref() == Some("0") || !large_ada(this_gpu()?, sm_count()?, i64::MAX) {
         return Ok(false);
