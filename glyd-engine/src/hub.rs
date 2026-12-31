@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const RANGE: u64 = 32 << 20;
+pub(crate) const RANGE: u64 = 32 << 20;
 const TRIES: u32 = 5;
 
 /// Why the Hub did not give what was asked.
@@ -286,46 +286,82 @@ pub fn lacking(cache: &Path, repo: &str) -> Option<String> {
     if let Some(gone) = names.iter().find(|n| read(n) && !whole(n)) {
         return Some(format!("{at}/{gone}"));
     }
-    // (its words, which a download that another program was stopped at may lack where all else is there: they go by many names)
-    let beside = ["tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"];
-    let words = |n: &str| ["token", "vocab", "tekken"].iter().any(|w| n.contains(w)) && !beside.contains(&n) || n.ends_with(".model");
-    if both && !names.iter().any(|n| words(n)) && begun(&folder) {
-        return Some(format!("{at}/tokenizer.json"));
-    }
     // (a shard in a folder may be left out of a download on purpose: `wanted_reading`; and a checkpoint in one file needs none of an index's)
-    let index = snap.join(glyd_gpu::safetensors::INDEX_NAMES[0]);
-    if !index.exists() {
-        // (with no index yet, a numbered file says in its name how many there are)
+    let Ok(index) = std::fs::read_to_string(snap.join(glyd_gpu::safetensors::INDEX_NAMES[0])) else {
         let weights = names.iter().any(|n| n.ends_with(".safetensors") || n.ends_with(".gguf"));
-        return if weights { part_gone(&names).map(|n| format!("{at}/{n}")) } else { Some(format!(".safetensors file in {at}")) };
-    }
+        return (!weights).then(|| format!(".safetensors file in {at}"));
+    };
     if whole("model.safetensors") {
         return None;
     }
-    let gone = shards_named(&index)?.iter().find(|s| !whole(s))?.clone();
+    let gone = index_shards(&index).ok()?.into_iter().map(|(s, _)| s).find(|s| !s.contains('/') && !whole(s))?;
     Some(format!("{at}/{gone}"))
 }
 
-/// Whether the folder of `repo` in the Hub's cache `cache` has all that a run reads: a model that is on this computer, and not a part of one whose download was stopped. (Other
-/// programs write the name of the main revision before its files are there, so that alone does not say it.) A repo that has no config.json at its top, an adapter's or one with its
-/// files in folders, is whole where none of its files is still coming.
-pub fn whole(cache: &Path, repo: &str) -> bool {
+/// The file that a model in the Hub's cache `cache` surely lacks: its download was stopped, and a load would refuse it for that file. None: it is here, or this cannot tell. A cache is
+/// every program's: it holds models of kinds that Glyd does not load, adapters, a tokenizer alone, a model by a revision's name, and what a stopped download of something else has left
+/// (`*.incomplete`), and none of that says that a model is not whole.
+///
+/// Told by: a shard that the index names, or the numbers of those that are there; the config.json beside weights of the name that goes with one; and, in a download of Glyd's own, no
+/// weights at all. (That one is known by two things of Glyd's: it writes the revision's name last, so there is none yet, and beside a file that is coming it notes the file's ranges.)
+pub fn cut_off(cache: &Path, repo: &str) -> Option<String> {
     let folder = repo_folder(cache, repo);
-    let Some(gone) = lacking(cache, repo) else { return folder.is_dir() };
-    let Some(snap) = gone.strip_suffix("/config.json").map(|at| folder.join(at)) else { return false };
-    let in_folders = || {
-        let files = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten();
-        files(snap.clone()).flat_map(|d| files(d.path())).any(|f| f.file_name() == "config.json" || f.path().extension().is_some_and(|x| x == "gguf"))
-    };
-    (snap.join("adapter_config.json").exists() || in_folders()) && !begun(&folder)
+    let snapshots = folder.join("snapshots");
+    let names =
+        |d: &Path| -> Vec<String> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect() };
+    if let Ok(main) = std::fs::read_to_string(folder.join("refs").join("main")) {
+        return cut_off_in(&snapshots.join(main.trim()));
+    }
+    let all: Vec<PathBuf> = names(&snapshots).iter().map(|s| snapshots.join(s)).collect();
+    // (a model that was downloaded by a revision: whole where one of its snapshots is)
+    if !names(&folder.join("refs")).is_empty() || all.iter().any(|s| has_weights(s)) {
+        let gone: Vec<Option<String>> = all.iter().map(|s| cut_off_in(s)).collect();
+        return gone.into_iter().collect::<Option<Vec<_>>>()?.into_iter().next();
+    }
+    let adapter = all.iter().any(|s| s.join("adapter_config.json").exists());
+    let glyds = names(&folder.join("blobs")).iter().any(|n| n.ends_with(".ranges"));
+    (glyds && !adapter).then(|| "the weights".to_string())
 }
 
-/// Whether a file of the repo's folder is still coming, or was when its download was stopped.
-fn begun(folder: &Path) -> bool {
-    std::fs::read_dir(folder.join("blobs")).is_ok_and(|d| d.flatten().any(|f| f.file_name().to_string_lossy().ends_with(".incomplete")))
+/// Whether the files of `repo` are in the Hub's cache `cache` under no revision's name that a load finds them by: Glyd's own download that was stopped at one of its last small files,
+/// or a model that another program downloaded by a revision. `glyd pull` gives it the name, and fetches what is still missing. (Of GGUF files it would choose one: not of those.)
+pub fn unnamed(cache: &Path, repo: &str) -> bool {
+    let folder = repo_folder(cache, repo);
+    let gguf = |s: &Path| std::fs::read_dir(s).into_iter().flatten().flatten().any(|f| f.path().extension().is_some_and(|x| x == "gguf"));
+    let snapshots = || std::fs::read_dir(folder.join("snapshots")).into_iter().flatten().flatten().map(|s| s.path());
+    !folder.join("refs").join("main").exists() && snapshots().any(|s| s.join("config.json").exists()) && !snapshots().any(|s| gguf(&s))
 }
 
-/// Of the numbered files among `names` (`model-00001-of-00004.safetensors`), the first that is not there. Of GGUF files one whole set is enough: each is a model of its own.
+/// `cut_off` of one snapshot.
+fn cut_off_in(snap: &Path) -> Option<String> {
+    let names: Vec<String> = std::fs::read_dir(snap).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    let there = |n: &str| snap.join(n).metadata().is_ok();
+    let index = snap.join(glyd_gpu::safetensors::INDEX_NAMES[0]);
+    if !there("model.safetensors") {
+        // (a shard in a folder may be left out of a download on purpose: `wanted_reading`)
+        if let Some(gone) = shards_named(&index).and_then(|s| s.iter().find(|s| !there(s)).cloned()) {
+            return Some(gone);
+        }
+        if !index.exists() {
+            if let Some(gone) = part_gone(&names) {
+                return Some(gone);
+            }
+        }
+    }
+    let of_a_model = names.iter().any(|n| n == "model.safetensors" || n.starts_with("model-") && n.ends_with(".safetensors"));
+    (of_a_model && !there("config.json") && !there("adapter_config.json")).then(|| "config.json".to_string())
+}
+
+/// Whether there is a file of weights, of whatever kind, in the snapshot or in a folder of it.
+fn has_weights(snap: &Path) -> bool {
+    const KINDS: [&str; 10] = ["safetensors", "gguf", "bin", "pt", "pth", "ckpt", "onnx", "npz", "h5", "msgpack"];
+    let files = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect() };
+    let is = |p: &PathBuf| p.extension().is_some_and(|x| KINDS.iter().any(|k| x == *k));
+    files(snap).iter().any(|p| is(p) || files(p).iter().any(is))
+}
+
+/// Of the numbered files among `names` (`model-00001-of-00004.safetensors`), the first that is not there; they count from 0 or from 1. Of GGUF files one whole set is enough: each is
+/// a model of its own.
 fn part_gone(names: &[String]) -> Option<String> {
     let digits = |s: &str| !s.is_empty() && s.len() < 7 && s.bytes().all(|b| b.is_ascii_digit());
     let mut gone = None;
@@ -335,7 +371,8 @@ fn part_gone(names: &[String]) -> Option<String> {
             stem.rsplit_once("-of-").and_then(|(left, all)| left.rsplit_once('-').map(|(of, n)| (of, n, all))).filter(|(_, n, all)| digits(n) && digits(all));
         let missing = numbered.and_then(|(of, n, all)| {
             let part = |k: usize| format!("{of}-{k:0w$}-of-{all}.{end}", w = n.len());
-            (1..=all.parse().unwrap_or(0)).map(part).find(|p| !names.contains(p))
+            let first = usize::from(!names.contains(&part(0)));
+            (first..first + all.parse::<usize>().unwrap_or(0)).map(part).find(|p| !names.contains(p))
         });
         match missing {
             Some(m) => gone = gone.or(Some(m)),
@@ -2352,79 +2389,117 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A model is on this computer once all that a run reads is: not at the start of its download, not in the middle, and not where another program, which writes the name of the
-    /// main revision first, was stopped at one of its files. A kind with no config.json, and GGUF files beside a set that is not whole, are as they were.
+    /// The Hub's cache is every program's: a model of a kind that Glyd does not load, one by a revision, one with what a stopped download of something else has left beside it, are as they
+    /// were. A model is called cut off only for a file that a load would refuse it for.
     #[test]
-    fn a_part_of_a_model_is_not_a_model_that_is_here() {
-        let d = std::env::temp_dir().join(format!("glyd-hub-whole-{}", std::process::id()));
+    fn a_model_is_cut_off_only_where_a_file_surely_lacks() {
+        let d = std::env::temp_dir().join(format!("glyd-hub-cut-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let put = |repo: &str, file: &str, text: &str| {
-            let at = repo_folder(&d, repo).join(file);
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, text).unwrap();
+        let put = |repo: &str, files: &[&str]| {
+            for file in files {
+                let (at, text) = file.split_once('=').unwrap_or((file, "x"));
+                let at = repo_folder(&d, repo).join(at);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, text).unwrap();
+            }
         };
-        let gone = |repo: &str, file: &str| std::fs::remove_file(repo_folder(&d, repo).join(file)).unwrap();
-        assert!(!whole(&d, "org/none"));
-        // Glyd's own download: the small files, then the weights; the name of the revision last
-        put("org/a", "snapshots/c1/config.json", "{}");
-        assert!(!whole(&d, "org/a"), "at its start");
-        put("org/a", "blobs/w.incomplete", "x");
-        assert!(!whole(&d, "org/a"), "in the middle");
-        gone("org/a", "blobs/w.incomplete");
-        put("org/a", "snapshots/c1/model.safetensors", "x");
-        put("org/a", "refs/main", "c1");
-        assert!(whole(&d, "org/a"));
-        // (another revision's download beside it takes nothing away)
-        put("org/a", "snapshots/c1/tokenizer.json", "{}");
-        put("org/a", "blobs/other.incomplete", "x");
-        assert!(whole(&d, "org/a"));
-        // another program's: the name of the revision first, and the files as they come
-        put("org/b", "refs/main", "c1");
-        assert!(!whole(&d, "org/b"));
-        put("org/b", "blobs/c.incomplete", "x");
-        put("org/b", "snapshots/c1/README.md", "x");
-        assert!(!whole(&d, "org/b"), "its config.json is still coming");
-        put("org/b", "snapshots/c1/config.json", "{}");
-        put("org/b", "snapshots/c1/model-00001-of-00003.safetensors", "x");
-        put("org/b", "snapshots/c1/model-00003-of-00003.safetensors", "x");
-        assert_eq!(lacking(&d, "org/b").as_deref(), Some("snapshots/c1/tokenizer.json"));
-        put("org/b", "snapshots/c1/tokenizer.json", "{}");
-        assert_eq!(lacking(&d, "org/b").as_deref(), Some("snapshots/c1/model-00002-of-00003.safetensors"), "by the numbers, with no index yet");
-        let index = "snapshots/c1/model.safetensors.index.json";
-        put("org/b", index, r#"{"weight_map": {"a": "model-00001-of-00003.safetensors", "b": "model-00002-of-00003.safetensors", "c": "extra.safetensors"}}"#);
-        assert_eq!(lacking(&d, "org/b").as_deref(), Some("snapshots/c1/model-00002-of-00003.safetensors"));
-        put("org/b", "snapshots/c1/model-00002-of-00003.safetensors", "x");
-        assert_eq!(lacking(&d, "org/b").as_deref(), Some("snapshots/c1/extra.safetensors"));
-        // (the index as it is now is read, not the one of before)
-        put("org/b", index, r#"{"weight_map": {"a": "model-00001-of-00003.safetensors", "b": "model-00002-of-00003.safetensors"}}"#);
-        assert!(whole(&d, "org/b"));
-        // an adapter, which has no config.json, once nothing of it is coming any more
-        put("org/lora", "refs/main", "c1");
-        put("org/lora", "snapshots/c1/adapter_config.json", "{}");
-        put("org/lora", "blobs/w.incomplete", "x");
-        assert!(!whole(&d, "org/lora"));
-        gone("org/lora", "blobs/w.incomplete");
-        assert!(whole(&d, "org/lora"));
-        // its words by another name are its words, whatever an old download has left beside them
-        gone("org/b", "snapshots/c1/tokenizer.json");
-        put("org/b", "snapshots/c1/tokenizer_config.json", "{}");
-        assert!(!whole(&d, "org/b"));
-        put("org/b", "snapshots/c1/tiktoken.model", "x");
-        assert!(whole(&d, "org/b"));
-        // a model that lost its config.json is not whole; one with its files in folders is as it was
-        gone("org/b", "snapshots/c1/config.json");
-        assert!(!whole(&d, "org/b"));
-        put("org/f", "refs/main", "c1");
-        put("org/f", "snapshots/c1/Q8_0/m-Q8_0.gguf", "x");
-        assert!(whole(&d, "org/f"));
-        // GGUF files: each is a model, and one whole set is enough
-        put("org/g", "refs/main", "c1");
-        put("org/g", "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "x");
-        assert_eq!(lacking(&d, "org/g").as_deref(), Some("snapshots/c1/m-Q8_0-00002-of-00002.gguf"));
-        put("org/g", "snapshots/c1/mmproj-f16.gguf", "x");
-        assert!(!whole(&d, "org/g"), "a part beside a model is none");
-        put("org/g", "snapshots/c1/m-Q4_K_M.gguf", "x");
-        assert!(whole(&d, "org/g"));
+        let gone = |repo: &str| cut_off(&d, repo);
+        const MAIN: &str = "refs/main=c1";
+        // (what a download that was stopped, of another file or another revision, leaves for good)
+        const LEFT: &str = "blobs/7f3a.incomplete";
+        let index = |shards: &str| format!("snapshots/c1/model.safetensors.index.json={{\"weight_map\": {{{shards}}}}}");
+        let two = index(r#""a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors", "c": "tower/model.safetensors""#);
+
+        // ---- here, as they were
+        assert_eq!(gone("org/none"), None);
+        for (what, files) in [
+            ("a whole one", &[MAIN, "snapshots/c1/config.json", "snapshots/c1/model.safetensors"][..]),
+            ("GGUF files in folders, and a stopped download of others", &[MAIN, LEFT, "snapshots/c1/Q8_0/m-Q8_0-00001-of-00002.gguf"]),
+            ("GGUF files, one set of them whole", &[MAIN, LEFT, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/m-Q4_K_M.gguf"]),
+            ("an adapter", &[MAIN, LEFT, "snapshots/c1/adapter_config.json", "snapshots/c1/adapter_model.safetensors"]),
+            ("an adapter by the other name", &[MAIN, "snapshots/c1/adapter_config.json", "snapshots/c1/model.safetensors"]),
+            ("weights of PyTorch's", &[MAIN, LEFT, "snapshots/c1/config.json", "snapshots/c1/pytorch_model.bin"]),
+            ("a tokenizer alone", &[MAIN, LEFT, "snapshots/c1/tokenizer.json", "snapshots/c1/tokenizer_config.json"]),
+            ("a tokenizer alone, by a commit", &[LEFT, "snapshots/c1/tokenizer.json"]),
+            ("a config alone", &[MAIN, "snapshots/c1/config.json"]),
+            ("one with its words by another name", &[MAIN, LEFT, "snapshots/c1/config.json", "snapshots/c1/model.safetensors", "snapshots/c1/tiktoken.model"]),
+            ("one by a tag", &["refs/v1.0=c1", "snapshots/c1/config.json", "snapshots/c1/model.safetensors"]),
+            ("one by a commit", &[LEFT, "snapshots/c1/config.json", "snapshots/c1/model.safetensors"]),
+            (
+                "two revisions, one of them whole",
+                &["snapshots/c0/config.json", "snapshots/c0/model-00001-of-00002.safetensors", "snapshots/c1/config.json", "snapshots/c1/model.safetensors"],
+            ),
+            (
+                "shards that count from 0",
+                &[MAIN, "snapshots/c1/config.json", "snapshots/c1/model-00000-of-00002.safetensors", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            ("weights of another program's name", &[MAIN, "snapshots/c1/pytorch_lora_weights.safetensors"]),
+            ("a published pack, with its files in folders", &[MAIN, LEFT, "snapshots/c1/model/config.json", "snapshots/c1/fast/experts.safetensors"]),
+        ] {
+            let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+            put("org/m", files);
+            assert_eq!(gone("org/m"), None, "{what}");
+        }
+
+        // ---- cut off
+        let shard = Some("model-00002-of-00002.safetensors".to_string());
+        for (what, lacks, files) in [
+            // (Glyd's own first download: the name of the revision comes last, and a note of its ranges is beside the file that is coming)
+            ("Glyd's, at its first file", Some("the weights".into()), vec!["blobs/a.incomplete", "blobs/a.ranges"]),
+            (
+                "Glyd's, at the weights",
+                Some("the weights".into()),
+                vec!["snapshots/c1/config.json", "snapshots/c1/LICENSE", "blobs/a.incomplete", "blobs/a.ranges"],
+            ),
+            (
+                "Glyd's, at the second shard",
+                shard.clone(),
+                vec![&two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors", "blobs/a.incomplete"],
+            ),
+            // (the hub client's: the name first)
+            (
+                "another program's, at the second shard",
+                shard.clone(),
+                vec![MAIN, &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            (
+                "... with nothing left behind, and no index yet",
+                shard.clone(),
+                vec![MAIN, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            (
+                "by a tag, at the second shard",
+                shard.clone(),
+                vec!["refs/v1.0=c1", &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            ("a model with its config.json lost", Some("config.json".into()), vec![MAIN, "snapshots/c1/model.safetensors"]),
+            (
+                "GGUF files, no set of them whole",
+                Some("m-Q8_0-00002-of-00002.gguf".into()),
+                vec![MAIN, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/mmproj-f16.gguf"],
+            ),
+        ] {
+            let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+            put("org/m", &files);
+            assert_eq!(gone("org/m"), lacks, "{what}");
+        }
+
+        // the index as it is now is read, not the one of before; a shard in a folder may be left out
+        let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+        put("org/m", &[MAIN, &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"]);
+        assert_eq!(gone("org/m"), shard);
+        put("org/m", &[&index(r#""a": "model-00001-of-00002.safetensors""#)]);
+        assert_eq!(gone("org/m"), None);
+
+        // what `glyd pull` finishes before Glyd Code opens it: no revision's name, and no GGUF file, of which it would choose one
+        let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+        put("org/m", &["snapshots/c1/config.json", "snapshots/c1/LICENSE", "snapshots/c1/model.safetensors"]);
+        assert!(gone("org/m").is_none() && unnamed(&d, "org/m"));
+        put("org/m", &["snapshots/c1/m.gguf"]);
+        assert!(!unnamed(&d, "org/m") && !unnamed(&d, "org/none"));
+        std::fs::remove_file(repo_folder(&d, "org/m").join("snapshots/c1/m.gguf")).unwrap();
+        put("org/m", &[MAIN]);
+        assert!(!unnamed(&d, "org/m"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

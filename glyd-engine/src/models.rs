@@ -668,8 +668,7 @@ pub struct Local {
     pub name: Option<String>,
     /// The license its model card states (`card_license`); None where no card of it is here.
     pub license: Option<crate::license::License>,
-    /// Whether all that a run reads is here (`hub::whole`). Else it is a part of a model, which a download that was stopped left: it takes its room and can be removed, and is on no
-    /// list of the models that are here.
+    /// False for a part of a model, which a download that was stopped left (`hub::cut_off`): it takes its room and can be removed, and is on no list of the models that are here.
     pub whole: bool,
 }
 
@@ -694,14 +693,17 @@ fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// The bytes of the disk that the file `at` takes: its length, but for a download that is not whole, which is as long as the whole from its start, with what has not come a hole in it.
+/// The bytes of the disk that the file `at` takes: its length, but for a download of Glyd's that is not whole. That is as long as the whole from its start, with what has not come a
+/// hole in it: where the system does not say what a file takes, the ranges that are noted beside it count.
 fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    if at.extension().is_some_and(|x| x == "incomplete") {
-        return (std::os::unix::fs::MetadataExt::blocks(m) * 512).min(m.len());
+    if at.extension().is_none_or(|x| x != "incomplete") {
+        return m.len();
     }
-    let _ = at;
-    m.len()
+    #[cfg(unix)]
+    let had = Some(std::os::unix::fs::MetadataExt::blocks(m) * 512);
+    #[cfg(not(unix))]
+    let had = std::fs::metadata(at.with_extension("ranges")).ok().map(|n| n.len() / 4 * crate::hub::RANGE);
+    had.unwrap_or(m.len()).min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.
@@ -773,7 +775,7 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
             let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
-            let whole = crate::hub::whole(cache, &repo);
+            let whole = crate::hub::cut_off(cache, &repo).is_none();
             Some(Local { repo, bytes, level, name, license: card_license(&e.path()), whole })
         })
         .collect();

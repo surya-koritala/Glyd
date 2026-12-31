@@ -1546,18 +1546,21 @@ fn fetched(model: &str) -> Result<Option<String>, Stop> {
     crate::models::resolve_args(&mut named)?;
     let model = named.pos[1].clone();
     let listed = || listed_in(&crate::hub::hub_cache(), &model, &manifest);
-    // (a part of it, which a download that was stopped left, is not it: `glyd pull` goes on from there)
-    if let Some(name) = listed() {
-        return Ok(Some(name));
+    // (a part of it, which a download that was stopped left, is not it: `glyd pull` goes on from there. And one under no revision's name is there and does not load: that one is
+    // opened as it is where `glyd pull` cannot help)
+    let here = listed();
+    let unnamed = crate::hub::unnamed(&crate::hub::hub_cache(), crate::levels::split_tag(&model).0);
+    if here.is_some() && !unnamed {
+        return Ok(here);
     }
     let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
     if sig::asked() {
         return Err(Stop::CtrlC);
     }
-    if !got.success() {
+    if !got.success() && here.is_none() {
         return Err(Stop::Code(format!("{model} was not downloaded"), code_of(got)));
     }
-    Ok(listed())
+    Ok(listed().or(here))
 }
 
 /// The service started for Glyd Code with `model` loaded, downloaded first where it is not here, and what it says of itself. None: a model that a service does
@@ -3159,22 +3162,22 @@ mod tests {
         };
         put("snapshots/c1/chat_template.jinja", include_str!("../tests/fixtures/chat_glm53_tools.jinja"));
         put("snapshots/c1/config.json", "{}");
-        put("snapshots/c1/tokenizer.json", "{}");
+        put("blobs/w.incomplete", "");
+        put("blobs/w.ranges", "");
         assert!(!is_here(), "stopped at its start");
         put(
             "snapshots/c1/model.safetensors.index.json",
             r#"{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}"#,
         );
         put("snapshots/c1/model-00001-of-00002.safetensors", "x");
-        put("blobs/w.incomplete", "x");
         assert!(!is_here(), "in the middle");
         // (another program writes the name of the revision first)
         put("refs/main", "c1");
         assert!(!is_here(), "one shard to go");
         let why = service::spec_of("org/m", &manifest, &crate::models::scan(&cache, &manifest)).unwrap_err();
         assert_eq!(why, (404, "org/m isn't fully downloaded. To download the rest: glyd pull org/m".to_string()));
-        std::fs::remove_file(dir.join("blobs/w.incomplete")).unwrap();
         put("snapshots/c1/model-00002-of-00002.safetensors", "x");
+        // (what the stopped download has left takes nothing away)
         assert!(is_here(), "all of it");
         std::fs::remove_dir_all(&cache).unwrap();
     }
