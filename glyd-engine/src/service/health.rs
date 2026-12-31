@@ -853,8 +853,9 @@ esac
         assert_eq!((&v["title"], &v["update"]["mend"]), (&json!("Checking this computer"), &json!("look")));
         assert!(p.ran().is_empty(), "only where it is asked for");
         // a doctor that says nothing is said
-        assert_eq!(p.ask(json!({"do": "health", "begin": true})).1["running"], true);
-        let v = p.end(json!({"do": "health"}));
+        // (it may have ended by the first answer, which then says what came of it)
+        let (_, begun) = p.ask(json!({"do": "health", "begin": true}));
+        let v = if begun["running"] == true { p.end(json!({"do": "health"})) } else { begun };
         assert_eq!((&v["why"], &v["title"]), (&json!("no doctor here"), &json!("Glyd couldn't check this computer")));
         p.put("doctor", DOCTOR);
         p.ask(json!({"do": "health", "begin": true}));
