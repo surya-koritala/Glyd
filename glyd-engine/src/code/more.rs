@@ -176,6 +176,7 @@ impl Downloads {
             default: false,
             released: None,
             packs: None,
+            ready: None,
             license: None,
             gated: false,
             bytes: None,

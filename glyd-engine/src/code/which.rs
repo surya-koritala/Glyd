@@ -3,6 +3,7 @@
 //! takes a while. Its download begins only when the person says yes. One rule and one set of words for both commands: what they need of a model is in `Whose`.
 
 use super::{answered, calls_tools_in, given_by, plan_for, says_yes, takes, unless_stopped, Model, Stop, TIGHT};
+use crate::hub::look::Day;
 use crate::models::{Entry, Manifest};
 use crate::plan::AGENT_PACE;
 use crate::ui::Moving;
@@ -504,8 +505,8 @@ fn best_had(
 pub(super) fn as_downloaded(w: &Wanted, fits: Fits, e: &Entry, room: Option<u64>) -> Result<Option<(Fits, u64)>, Stop> {
     let whose = w.whose;
     as_downloaded_by(w, fits, e, room, &mut |level: &str| {
-        let (repo, level) = (e.repo.clone(), level.to_string());
-        Ok(unless_stopped(move || on_the_hub(whose, &repo, &level))??)
+        let (e, level) = (e.clone(), level.to_string());
+        Ok(unless_stopped(move || on_the_hub(whose, &e, &level))??)
     })
 }
 
@@ -517,52 +518,68 @@ fn as_downloaded_by(
     room: Option<u64>,
     at: &mut dyn FnMut(&str) -> Result<Option<u64>, Stop>,
 ) -> Result<Option<(Fits, u64)>, Stop> {
-    let (repo, whose) = (|| e.repo.clone(), w.whose);
+    let whose = w.whose;
     let mut pack = |level: &str| {
-        let (repo, level) = (repo(), level.to_string());
-        Ok(unless_stopped(move || pack_on_the_hub(&repo, &level))??)
+        let (e, level) = (e.clone(), level.to_string());
+        Ok(unless_stopped(move || pack_on_the_hub(&e, &level))??)
     };
     let name = crate::levels::split_tag(&fits.name).0.to_string();
     best_had(fits, &name, w.context.unwrap_or(whose.least()), at, &mut pack, &mut |name, n| plan_for(w, name, n, false, room))
 }
 
-/// The bytes that are not here yet of the pack of `repo` at `level` that is ready to be downloaded. None: there is none.
-fn pack_on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String> {
-    let pack = crate::store::packed_plan_on(crate::hub::Hub::for_a_look(), &crate::levels::packed_repo(repo, level), level).map_err(|r| r.what)?;
+/// The bytes that are not here yet of the pack of `e` at `level` that is ready to be downloaded. None: there is none.
+fn pack_on_the_hub(e: &Entry, level: &str) -> Result<Option<u64>, String> {
+    if !e.may_be_ready(level) {
+        return Ok(None);
+    }
+    let pack = crate::store::packed_plan_on(crate::hub::Hub::for_a_look(), &crate::levels::packed_repo(&e.repo, level), level).map_err(|r| r.what)?;
     Ok(pack.map(|(hub, remote, wanted)| hub.missing(&remote, &wanted)))
 }
 
-/// The bytes of the model `repo` at `level` that are not here yet, as the Hub has it. None: it cannot do the work of `whose` it would be.
-pub(super) fn on_the_hub(whose: Whose, repo: &str, level: &str) -> Result<Option<u64>, String> {
-    if !can_on_the_hub(whose, repo)? {
+/// The bytes of the model `e` at `level` that are not here yet, as the Hub has it. None: it cannot do the work of `whose` it would be.
+pub(super) fn on_the_hub(whose: Whose, e: &Entry, level: &str) -> Result<Option<u64>, String> {
+    if !can_on_the_hub(whose, &e.repo)? {
         return Ok(None);
     }
-    bytes_on_the_hub(repo, level).map(Some)
+    bytes_on_the_hub(e, level).map(Some)
 }
 
 /// Whether the model `repo` can do the work of `whose` it would be, by its small files on the Hub.
 fn can_on_the_hub(whose: Whose, repo: &str) -> Result<bool, String> {
     let hub = crate::hub::Hub::for_a_look();
+    let unread = |e| format!("cannot read {repo} from the Hugging Face Hub ({e})");
+    let remote = hub.list(repo, "main").map_err(unread)?;
     let dir = std::env::temp_dir().join(format!("glyd-code-{}", crate::service::random_hex(8)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for f in ["config.json", "tokenizer_config.json", "chat_template.jinja"] {
-        if let Ok(text) = hub.text(repo, "main", f) {
-            let _ = std::fs::write(dir.join(f), text);
-        }
-    }
-    let can = whose.can(&dir);
+    let can = ["config.json", "tokenizer_config.json", "chat_template.jinja"].iter().try_for_each(|f| {
+        let text = hub.text_of(&remote, f).map_err(unread)?;
+        text.into_iter().for_each(|t| drop(std::fs::write(dir.join(f), t)));
+        Ok(())
+    });
+    let can = can.map(|()| whose.can(&dir));
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(can)
+    can
 }
 
-fn bytes_on_the_hub(repo: &str, level: &str) -> Result<u64, String> {
-    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::for_a_look()), repo, Some(level)).map_err(|(_, why)| why)?;
+/// A model's files as the Hub said them within the day.
+type OfTheDay = (crate::hub::Hub<Day>, crate::hub::Remote<Day>, Vec<crate::hub::Entry<Day>>);
+
+/// What a pull of `e` at `level` would fetch.
+fn pulled(e: &Entry, level: &str) -> Result<OfTheDay, String> {
+    // (a level that no ready-made download has is packed here from the model's own weights)
+    let ready = Some(level).filter(|l| e.may_be_ready(l));
+    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::for_a_look()), &e.repo, ready).map_err(|(_, why)| why)?;
+    Ok((hub, remote, wanted))
+}
+
+fn bytes_on_the_hub(e: &Entry, level: &str) -> Result<u64, String> {
+    let (hub, remote, wanted) = pulled(e, level)?;
     Ok(hub.missing(&remote, &wanted))
 }
 
-/// What this connection brings of the model `repo` at `level`, in Mbit a second: a few seconds of its largest file, kept nowhere. None: nothing came of it.
-fn measured(repo: &str, level: &str) -> Option<f64> {
-    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::for_a_look()), repo, Some(level)).ok()?;
+/// What this connection brings of the model `e` at `level`, in Mbit a second: a few seconds of its largest file, kept nowhere. None: nothing came of it.
+fn measured(e: &Entry, level: &str) -> Option<f64> {
+    let (hub, remote, wanted) = pulled(e, level).ok()?;
     let largest = wanted.into_iter().max_by_key(|e| e.size)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(hub.rate(&remote, &largest, MEASURED)));
@@ -584,10 +601,15 @@ pub(super) fn ranked<'m>(
     seen: &(dyn Fn(&Fits, &Entry) + Sync),
 ) -> Result<(Vec<(Fits, &'m Entry)>, Option<u64>), Stop> {
     let all = may_be_offered(manifest, &crate::models::today());
-    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name, &|fits, (_, e)| seen(fits, e))?;
+    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name, &|(_, e)| listed_at_a_look(&e.repo), &|fits, (_, e)| seen(fits, e))?;
     let mut best: Vec<(Fits, &Entry)> = fits.into_iter().map(|(f, (_, e))| (f, *e)).collect();
     best.sort_by(|a, b| better(&a.0, &b.0));
     Ok((best, room))
+}
+
+/// Whether the Hub lists `repo`, asked once before the plan of it and its sizes are, which each need that: where it does not, nothing else is asked of it.
+fn listed_at_a_look(repo: &str) -> bool {
+    crate::hub::Hub::for_a_look().list(repo, "main").is_ok()
 }
 
 /// How the model `name` that a person asked for runs here, at the level it names or the best one. The inner Err: why it does not.
@@ -610,19 +632,23 @@ pub(super) fn one_named(w: &Wanted, name: &str, room: Option<u64>) -> Result<Res
 const LOOKING: &str = "looking at what this computer has";
 
 /// How each of `all` runs here by its `name`, of those that load, a few looked at at once, and the bytes of the graphics card's memory they were planned for. The
-/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s; `seen` is told of each that loads as soon as it is known.)
+/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`there`: whether one can be looked at at all; `here`, `room`: as `plan_for`'s; `seen` is told of each that loads as soon as it is known.)
 fn planned_side_by_side<'t, T: Sync>(
     w: &Wanted,
     all: &'t [T],
     here: bool,
     room: Option<u64>,
     name: &(dyn Fn(&T) -> &str + Sync),
+    there: &(dyn Fn(&T) -> bool + Sync),
     seen: &(dyn Fn(&Fits, &T) + Sync),
 ) -> Result<(Vec<(Fits, &'t T)>, Option<u64>), Stop> {
     let free = AtomicU64::new(0);
     let (looked, moving) = (AtomicUsize::new(0), Moving::start(LOOKING));
     let look = |t: &'t T, room: Option<u64>| {
         moving.say(&nth("looking at how", name(t), "runs here", &looked, all.len()));
+        if !there(t) {
+            return Ok(None);
+        }
         let mut plan = |name: &str, n: Option<usize>| {
             let v = plan_for(w, name, n, here, room)?;
             free.fetch_max(v.as_ref().and_then(|v| v["free_bytes"].as_u64()).unwrap_or(0), Relaxed);
@@ -686,9 +712,9 @@ fn offer(w: &Wanted, cache: &Path, asks: bool) -> Result<Option<Offer>, Stop> {
         })
     })?;
     let Some((first, e, _)) = found.first() else { return why.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(None), |w| Err(Stop::Why(w))) };
-    let (repo, level) = (e.repo.clone(), first.level());
+    let (one, level) = ((*e).clone(), first.level());
     moving.say("seeing how fast this connection is");
-    let mbit = if asks { unless_stopped(move || measured(&repo, &level))? } else { None };
+    let mbit = if asks { unless_stopped(move || measured(&one, &level))? } else { None };
     let Some(o) = offer_of(found, mbit, cache) else { return Ok(None) };
     moving.say(&format!("planning how {} runs here", o.fits.name));
     let started = |o: Offer| Ok::<_, Stop>(Offer { fits: as_started(w, o.fits, &mut |name, n| plan_for(w, name, n, false, room))?, ..o });
@@ -948,7 +974,10 @@ fn side_by_side() -> usize {
 
 /// The model `e` of the catalog as it would be downloaded and run here, its plan made and its sizes asked for at the same time. `long`: told as soon as no level of it comes within `SOON`.
 fn looked_at(w: &Wanted, name: &str, e: &Entry, cache: &Path, room: Option<u64>, long: &mut dyn FnMut()) -> Option<Offer> {
-    let mut sizes = Sizes::ask(w.whose, &e.repo);
+    if !listed_at_a_look(&e.repo) {
+        return None;
+    }
+    let mut sizes = Sizes::ask(w.whose, e);
     let (tell, planned) = std::sync::mpsc::channel();
     let (theirs, name) = (w.clone(), name.to_string());
     std::thread::spawn(move || {
@@ -970,15 +999,15 @@ type Size = Result<Option<u64>, String>;
 struct Sizes(Vec<(&'static str, std::sync::mpsc::Receiver<Size>, Option<Size>)>);
 
 impl Sizes {
-    fn ask(whose: Whose, repo: &str) -> Sizes {
+    fn ask(whose: Whose, e: &Entry) -> Sizes {
         let can = std::sync::Arc::new(std::sync::OnceLock::new());
         let level = |level: &'static str| {
             let (tell, told) = std::sync::mpsc::channel();
-            let (repo, can) = (repo.to_string(), can.clone());
+            let (e, can) = (e.clone(), can.clone());
             std::thread::spawn(move || {
                 let _quiet = Moving::silent();
-                let can: Result<bool, String> = can.get_or_init(|| can_on_the_hub(whose, &repo)).clone();
-                let _ = tell.send(can.and_then(|can| if can { bytes_on_the_hub(&repo, level).map(Some) } else { Ok(None) }));
+                let can: Result<bool, String> = can.get_or_init(|| can_on_the_hub(whose, &e.repo)).clone();
+                let _ = tell.send(can.and_then(|can| if can { bytes_on_the_hub(&e, level).map(Some) } else { Ok(None) }));
             });
             (level, told, None)
         };
@@ -1200,7 +1229,7 @@ fn unread(manifest: &Manifest, command: &str) -> Option<String> {
         return again(s);
     }
     let all = may_be_offered(manifest, &crate::models::today());
-    let hub = crate::hub::Hub::for_a_look();
+    let hub = crate::hub::Hub::soon();
     match hub.list(&all.first()?.1.repo, "main") {
         // (the catalog's models are there for everybody: what is refused is a token that the Hub does not accept)
         Err(crate::hub::HubError::Denied(401)) if hub.has_token() => Some(crate::hub::token_refused()),
@@ -1229,7 +1258,7 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
     if !here.is_empty() {
         note("looking at what this computer runs of the models that are here".into());
     }
-    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name, &|_, _| {})?;
+    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name, &|_| true, &|_, _| {})?;
     let fits = best_first(fits.into_iter().map(|(f, _)| f).collect());
     match fits.first() {
         Some(first) if fits.len() == 1 || !asks => {
@@ -1249,7 +1278,6 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
         return Err(Stop::Why(format!("{none}, and nothing is downloaded offline ({by})")));
     }
     note(format!("{none}: looking for one that it runs"));
-    let _look = crate::hub::Look::begin();
     let unread = || unread(&manifest, command).map(|why| format!("{none}, and {why}"));
     // (one that is known to run well is asked about at once, the others are looked at behind the question)
     if asks {
@@ -1303,7 +1331,18 @@ mod tests {
 
     fn entry(size: &str, billions: f64) -> Entry {
         let (parameters, bytes) = (Some((billions * 1e9) as u64), Some((billions * 2e9) as u64));
-        Entry { size: size.into(), repo: format!("o/{size}"), default: false, released: None, packs: None, license: None, gated: false, bytes, parameters }
+        Entry {
+            size: size.into(),
+            repo: format!("o/{size}"),
+            default: false,
+            released: None,
+            packs: None,
+            ready: None,
+            license: None,
+            gated: false,
+            bytes,
+            parameters,
+        }
     }
 
     /// The order in which models are looked at for a first chat: on a card the largest that it holds, a mixture of experts where the computer's memory helps; on the processor the smallest.

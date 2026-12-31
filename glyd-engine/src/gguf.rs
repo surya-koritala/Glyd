@@ -1870,6 +1870,9 @@ fn resolve_in(
     }
     // not downloaded: the Hub's listing says whether it is GGUF files (a Hub that does not answer is the usual path's to report, or where files are here, what
     // is here is what is read)
+    if plan && hub::look::has_no_gguf(path) {
+        return Ok(None);
+    }
     let hub = hub();
     let Ok(remote) = hub.list(path, "main") else { return if names.is_empty() { Ok(None) } else { from_here() } };
     let has = |ext: &str| remote.files.iter().any(|e| e.path.ends_with(ext));

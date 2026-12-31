@@ -46,12 +46,22 @@ pub struct Entry {
     pub released: Option<String>,
     /// The published packs the model runs from where no level is asked (`"packs"`), where the manifest names them.
     pub packs: Option<Packs>,
+    /// The levels at which there is a ready-made download of it (`"ready"`: `levels::packed_repo`), where the manifest says it.
+    pub ready: Option<Vec<String>>,
     /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
     pub license: Option<String>,
     pub gated: bool,
     /// The bytes of its weights as released, and its parameters, where the manifest says them: what is known of a model before anything is asked of the network.
     pub bytes: Option<u64>,
     pub parameters: Option<u64>,
+}
+
+impl Entry {
+    /// Whether there may be a ready-made download of it at `level`. Asked before one is looked for among the others: a pull asks the Hub itself, which may have one that is newer than this
+    /// manifest.
+    pub fn may_be_ready(&self, level: &str) -> bool {
+        self.ready.as_ref().is_none_or(|r| r.iter().any(|l| l == level))
+    }
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -166,12 +176,21 @@ impl Manifest {
                 };
                 let (bytes, parameters) = (count("bytes")?, count("parameters")?);
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
+                let ready = match m.get("ready") {
+                    None => None,
+                    Some(v) => {
+                        let level = |l: &serde_json::Value| l.as_str().map(levels::current).filter(|l| levels::by_name(l).is_some_and(|l| l.layout.is_some()));
+                        let all = v.as_array().and_then(|a| a.iter().map(level).collect::<Option<Vec<String>>>());
+                        Some(all.ok_or_else(|| format!("{name}:{size}: \"ready\" is a list of levels that a model is packed at"))?)
+                    }
+                };
                 models.push(Entry {
                     size,
                     repo,
                     default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false),
                     released,
                     packs,
+                    ready,
                     license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
                     gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
                     bytes,

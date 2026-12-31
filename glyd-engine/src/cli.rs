@@ -5178,7 +5178,12 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
 /// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
 /// no builder takes it (`runtime::generic`); as it is elsewhere.
 pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
-    let c = files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+    with_files_of(text, c, model, &|| crate::sizes::Table::find(model))
+}
+
+/// `with_files_found`, with MODEL's tensors by `table`.
+pub(crate) fn with_files_of(text: &str, c: Arc<ModelConfig>, model: &str, table: &dyn Fn() -> Option<crate::sizes::Table>) -> Arc<ModelConfig> {
+    let c = files_kept(text, c, |c| match table() {
         Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
         None => c,
     });
@@ -5188,7 +5193,7 @@ pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> 
         match here {
             Some(dir) => c.with_names_in(&dir),
             // (not here: the Hub's headers, which a plan reads too, asked for where the type is a wrapper's text model's by its name)
-            None if c.text_type.ends_with("_text") => match crate::sizes::Table::find(model) {
+            None if c.text_type.ends_with("_text") => match table() {
                 Some(t) => c.with_names(t.rows.iter().map(|r| r.name.as_str())),
                 None => c,
             },

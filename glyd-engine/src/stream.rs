@@ -129,16 +129,8 @@ impl Place {
             Place::Bucket(b) => {
                 let all = b.list().map_err(|e| HubError::Network(e.to_string()))?;
                 // (a bucket's keys as a repo's files, so that one rule says which are read: `hub::wanted`)
-                let files = all.into_iter().map(|(path, size)| Entry { path, size, blob: String::new(), sha256: None }).collect();
-                let remote = Remote {
-                    repo: String::new(),
-                    revision: String::new(),
-                    commit: String::new(),
-                    files,
-                    dtypes: Vec::new(),
-                    license: Default::default(),
-                    gated: None,
-                };
+                let files = all.into_iter().map(|(path, size)| Entry::new(&path, size)).collect();
+                let remote = Remote::of_files(files);
                 Ok(listed(hub::wanted(&remote).into_iter().map(|e| Listed { path: e.path, size: e.size }).collect()))
             }
             Place::Web { hub, .. } => {

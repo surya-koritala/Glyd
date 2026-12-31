@@ -4,7 +4,7 @@
 //! renamed into it, so a run that stops leaves nothing half made. The executor's 12-bit KV tables are kept in `kv12/` (src/dynamic/kv12.rs).
 
 use crate::ffi::{err, Error, Result};
-use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::hub::{self, Answers, Entry, Hub, HubError, Remote};
 use crate::pack::Behind;
 use crate::ui::{fmt_time, gb, Bar, Done, Refusal, Ui};
 use crate::weights::Layout;
@@ -119,7 +119,7 @@ pub fn is_gated(r: &Refusal) -> bool {
 
 /// Why the Hub refused a file of `model` (`HubError::Denied`): where it says the repo is gated, a gated model's words (`gated_refusal`); else
 /// `hub_refusal`'s. `remote`: the repo as listed, where it was, which says whether it is gated; else the Hub is asked.
-pub fn refused(hub: &Hub, model: &str, remote: Option<&Remote>) -> Refusal {
+pub fn refused<S: Answers>(hub: &Hub<S>, model: &str, remote: Option<&Remote<S>>) -> Refusal {
     let gate = match remote {
         Some(r) => r.gated.clone(),
         None => hub.about(model).ok().and_then(|(g, _)| g),
@@ -223,12 +223,12 @@ pub fn hub_plan_at(model: &str, revision: &str, ui: &RefCell<Ui>, exact: bool) -
 }
 
 /// `hub_plan_as` on `hub` (the environment's, or a test's): the repo `model` (a Hub id) listed, the files a download takes, its weights counted by dtype.
-pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+pub fn plan_on<S: Answers>(hub: Hub<S>, model: &str, exact: bool) -> Done<(Hub<S>, Remote<S>, Vec<Entry<S>>)> {
     plan_at(hub, model, "main", exact)
 }
 
 /// `plan_on` of the model as it is at `revision`.
-fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+fn plan_at<S: Answers>(hub: Hub<S>, model: &str, revision: &str, exact: bool) -> Done<(Hub<S>, Remote<S>, Vec<Entry<S>>)> {
     if !hub::is_revision(revision) {
         return Err(Refusal::new(format!("--revision {revision:?} is no revision of a model"), format!("Give {}", hub::REVISION)));
     }
@@ -276,7 +276,7 @@ fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Rem
 /// model's description reads (its config.json's text, `config`). Cosmos3-Edge's two shards of `transformer/` hold its text model, and its generator's
 /// tensors beside it, which are downloaded with them (a shard is fetched whole); its vision encoder's shard holds the tower alone and is left. A model no
 /// description builder takes (or no config) takes every shard its index names.
-pub fn folder_shards<'a>(remote: &'a Remote, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry>, HubError> {
+pub fn folder_shards<'a, S>(remote: &'a Remote<S>, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry<S>>, HubError> {
     let named = |c: &str| {
         let v: serde_json::Value = serde_json::from_str(index).ok()?;
         let names = v.get("weight_map")?.as_object()?;
@@ -305,7 +305,7 @@ pub fn hub_plan_packed(repo: &str, level: &str, ui: &RefCell<Ui>) -> Done<Option
 }
 
 /// `hub_plan_packed` on `hub` (the environment's, or a test's).
-pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Remote, Vec<Entry>)>> {
+pub fn packed_plan_on<S: Answers>(hub: Hub<S>, repo: &str, level: &str) -> Done<Option<(Hub<S>, Remote<S>, Vec<Entry<S>>)>> {
     let remote = match hub.list(repo, "main") {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Ok(None),
@@ -316,7 +316,7 @@ pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Re
 }
 
 /// The files to download of a repo whose glyd.json (text, where it has one) is a glyd-v7 save of `level`, else None.
-fn packed_files(remote: &Remote, glyd_json: Option<&str>, level: &str) -> Option<Vec<Entry>> {
+fn packed_files<S: Clone>(remote: &Remote<S>, glyd_json: Option<&str>, level: &str) -> Option<Vec<Entry<S>>> {
     (remote.files.iter().any(|e| e.path == "glyd.json") && glyd_v7_level(glyd_json?).as_deref() == Some(level)).then(|| hub::wanted(remote))
 }
 
@@ -1402,16 +1402,8 @@ mod tests {
         assert!(check_dtypes("glyd/Qwen3.5-9B-linnet", 6_000_000_000, &u8s, true).is_none());
         let q4 = check_dtypes("x-AWQ", 5_700_000_000, &d(&[("I32", 1_100_000_000), ("F16", 600_000_000)]), false).unwrap();
         assert!(q4.what.contains("4-bit"), "{}", q4.what);
-        let e = |p: &str, size| Entry { path: p.to_string(), size, blob: p.to_string(), sha256: None };
-        let remote = |files: Vec<Entry>| Remote {
-            repo: "glyd/m-linnet".into(),
-            revision: "main".into(),
-            commit: "c".repeat(40),
-            files,
-            dtypes: vec![],
-            license: Default::default(),
-            gated: None,
-        };
+        let e = |p: &str, size| Entry::new(p, size);
+        let remote = |files: Vec<Entry>| Remote { repo: "glyd/m-linnet".into(), revision: "main".into(), commit: "c".repeat(40), ..Remote::of_files(files) };
         let files = vec![e("glyd.json", 9), e("config.json", 9), e("model-00001-of-00002.safetensors", 100), e("sub/x.safetensors", 5)];
         let v7 = |level: &str| format!("{{\"format\": \"glyd-v7\", \"layout\": \"i5\", \"level\": \"{level}\"}}");
         let paths = |w: Option<Vec<Entry>>| w.map(|w| w.iter().map(|e| e.path.clone()).collect::<Vec<_>>());

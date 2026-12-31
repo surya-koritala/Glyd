@@ -215,6 +215,14 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             std::process::exit(1);
         }
     }
+    // a plan that is made at a look at what runs here: of a release, all that the planner asks of the Hub is given to it (src/hub/look.rs)
+    let _given = match crate::hub::look::plan_of_a_look(&a) {
+        Ok(given) => given,
+        Err(e) => {
+            eprintln!("{prog}: the model cannot be read from the Hugging Face Hub ({e})");
+            std::process::exit(1);
+        }
+    };
     // a model that is not on this computer, with `--load-mode stream`: read from where it is through a directory of its small files and headers (src/stream.rs)
     if let Some(code) = crate::stream::resolve_args(&mut a) {
         std::process::exit(code);

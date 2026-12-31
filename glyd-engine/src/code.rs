@@ -1318,13 +1318,25 @@ fn given_here(plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>,
     Ok(if better { Start { alone: true, ..one } } else { two })
 }
 
-/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `here`: with nothing read from the network; `room`: as `plan_for`'s.
-fn fit_says(spec: &service::Spec, here: bool, room: Option<u64>) -> Result<Option<Value>, Stop> {
+/// What a plan asks of the network.
+#[derive(Clone, Copy)]
+enum Asks {
+    /// Of a model that is here.
+    Nothing,
+    /// At a look at what runs here, before a model is chosen (src/hub/look.rs).
+    OnceADay,
+    Now,
+}
+
+/// What `glyd fit` says, as JSON, of a model with the flags of `spec`; `asks`: what is asked of the network for it; `room`: as `plan_for`'s.
+fn fit_says(spec: &service::Spec, asks: Asks, room: Option<u64>) -> Result<Option<Value>, Stop> {
     let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     c.args(service::Processes::fit_words(spec)).env("GLYD_NO_PROBE", "1").env("GLYD_SERVICE", "0");
     c.envs(room.map(|r| (service::PLAN_ROOM, r.to_string())));
-    if here {
-        c.env("HF_HUB_OFFLINE", "1");
+    match asks {
+        Asks::Nothing => drop(c.env("HF_HUB_OFFLINE", "1")),
+        Asks::OnceADay => drop(c.env(crate::hub::look::LOOKS, "1")),
+        Asks::Now => {}
     }
     let said = said_by(c, Duration::from_secs(300))?.map(|(_, s)| s).unwrap_or_default();
     Ok(said.lines().rev().find(|l| l.trim_start().starts_with('{')).and_then(|l| serde_json::from_str(l).ok()))
@@ -1335,7 +1347,11 @@ fn plan_for(w: &Wanted, model: &str, context: Option<usize>, here: bool, room: O
     let mut flags = vec![("users".to_string(), Some(w.whose.users().to_string()))];
     flags.extend(context.map(|n| ("context".to_string(), Some(n.to_string()))));
     flags.extend(w.flags.iter().filter(|(k, _)| !["users", "context", "ctx"].contains(&k.as_str())).cloned());
-    fit_says(&service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, here, room)
+    fit_says(
+        &service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() },
+        if here { Asks::Nothing } else { Asks::OnceADay },
+        room,
+    )
 }
 
 /// `glyd serve` of `model` as this command starts it: `word` is the person's own of `GLYD_DEGRADE`.
@@ -1370,7 +1386,7 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
                 flags.push(("users".to_string(), Some(ALONE.to_string())));
             }
             flags.extend(n.map(|n| ("context".to_string(), Some(n.to_string()))));
-            fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false, None)
+            fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, Asks::Now, None)
         };
         let moving = Moving::start("looking at what this computer has");
         start = if named { plan(None, false)?.map_or(start, |v| Start::of(given, &v)) } else { given_here(&mut plan)? };

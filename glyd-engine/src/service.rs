@@ -3392,11 +3392,12 @@ fn progress_line(status: &str, file: Option<(&crate::hub::Entry, u64)>) -> serde
 }
 
 /// What a pull fetches: the repo (a lossy level's pre-packed repo where the Hub has one, else the model's own, as `glyd pull` takes them), its files and the Hub.
-pub(crate) fn pull_plan(
-    hub_of: &dyn Fn() -> Result<crate::hub::Hub, String>,
+#[allow(clippy::type_complexity)]
+pub(crate) fn pull_plan<S: crate::hub::Answers>(
+    hub_of: &dyn Fn() -> Result<crate::hub::Hub<S>, String>,
     repo: &str,
     level: Option<&str>,
-) -> Result<(crate::hub::Hub, crate::hub::Remote, Vec<crate::hub::Entry>, bool), (u16, String)> {
+) -> Result<(crate::hub::Hub<S>, crate::hub::Remote<S>, Vec<crate::hub::Entry<S>>, bool), (u16, String)> {
     // (a gated model the token cannot reach is refused 403, in words that say how to get access: #243)
     let said = |r: crate::ui::Refusal| {
         let code = match r.code {
@@ -3420,7 +3421,7 @@ pub(crate) fn pull_plan(
         e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
     })?;
     let name = crate::levels::short_name(repo);
-    let c = crate::cli::with_files_found(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo);
+    let c = crate::cli::with_files_of(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo, &|| crate::sizes::Table::of(&hub, &remote));
     // (a family of the dynamic route runs its release as it is; any other is held to what the engine runs, and to bf16 weights, before anything is downloaded)
     if crate::dynamic::split::family_in(&c).is_none() {
         crate::cli::supported_in(&name, &c).map_err(said)?;
