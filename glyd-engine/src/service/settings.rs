@@ -322,6 +322,7 @@ const ROWS: &[Row] = &[
 ];
 
 /// The keys that no screen shows, each with why: they stay in the file, and with the commands.
+#[cfg(test)]
 const NOT_SHOWN: &[(&str, &str)] = &[
     ("insecure_no_auth", "for an address that is opened to other computers in the file"),
     ("host", "opens Glyd to other computers: what guards that address is set up with it, by whoever does so"),

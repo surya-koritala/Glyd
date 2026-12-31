@@ -102,7 +102,7 @@ pub fn setups(now: &Setup, to: For, plan: &dyn Fn(&Setup) -> Result<Held, String
     // (the chats' memory in 12 bits, or as it is where they are in use)
     let other = Setup { kv: !now.kv, ..now.clone() };
     asked.push(other.clone());
-    asked.extend(now.kv.then(|| Setup { context: Some(held.context), ..other }));
+    asked.extend(now.kv.then_some(Setup { context: Some(held.context), ..other }));
     if let For::Many(n) = to {
         asked.extend((n > 1).then(|| Setup { users: Some(n.div_ceil(2)), ..now.clone() }));
     }
