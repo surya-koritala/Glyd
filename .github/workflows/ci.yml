@@ -937,6 +937,13 @@ jobs:
         run: |
           cargo run --profile ci -q -p glyd-engine -- logitsmodel qwen35 "$RUNNER_TEMP/small" --servable
           python3 scripts/first_start.py target/ci/glyd "$RUNNER_TEMP/small" --within 60
+      # (each setting that the screen has for a model, against what its server says of itself after the reload, for a release and for a ready-made download of it, which is loaded by another
+      # name than the settings are kept under)
+      - name: What is set for a model is what it runs with (Glyd's settings screen)
+        if: matrix.linked && needs.changes.outputs.full == 'true'
+        run: |
+          cargo run --profile ci -q -p glyd-engine -- pack "$RUNNER_TEMP/small" "$RUNNER_TEMP/small-wren" --level wren
+          python3 scripts/settings_hold.py target/ci/glyd "$RUNNER_TEMP/small" "$RUNNER_TEMP/small-wren"
       # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
       # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every
       # /v1/glyd/info field of the older in the newer, the same requests answered with the older's keys)
