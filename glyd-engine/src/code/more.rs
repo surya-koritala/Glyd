@@ -231,6 +231,10 @@ impl crate::service::More for Downloads {
         json!({"object": "glyd.more", "looking": looked.on, "why": looked.why, "data": looked.list()})
     }
 
+    fn bytes(&self, name: &str) -> Option<u64> {
+        self.looked().list().iter().find(|m| m["id"] == name).and_then(|m| m["bytes"].as_u64())
+    }
+
     fn wanted(&self, body: &[u8]) -> Result<String, String> {
         let v: Value = serde_json::from_slice(body).unwrap_or_default();
         let name = v["model"].as_str().unwrap_or("");

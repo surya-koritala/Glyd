@@ -3,7 +3,7 @@ import { createSignal, onCleanup, Show } from "solid-js"
 import { useTheme } from "../context/theme"
 import { DialogConfirm } from "../ui/dialog-confirm"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
-import { pull, size, type More, type Where } from "../util/glyd"
+import { download, size, type Chosen, type More } from "../util/glyd"
 import { Spinner } from "./spinner"
 
 /** A model that is not on this computer: what its download is, which begins when the person says so. `onYes` is called then, and nothing is downloaded before. */
@@ -22,13 +22,13 @@ export function DialogGlydMore(props: { model: More; onYes: () => void }) {
 }
 
 /** The download as it comes. `onHere` is called when the model is on this computer; closed before that, the download stops, and what came of it is kept. */
-export function DialogGlydPull(props: { at: Where; onHere: () => void }) {
+export function DialogGlydPull(props: { at: Chosen; onHere: () => void }) {
   const theme = useTheme().surface("dialog")
   const [come, setCome] = createSignal<readonly [here: number, all: number]>()
   const [trouble, setTrouble] = createSignal<string>()
   const closed = new AbortController()
   onCleanup(() => closed.abort())
-  void pull(props.at, closed.signal, (here, all) => setCome([here, all])).then((said) => {
+  void download(props.at, closed.signal, (here, all) => setCome([here, all])).then((said) => {
     if (closed.signal.aborted) return
     if (said) return setTrouble(said.trouble)
     props.onHere()

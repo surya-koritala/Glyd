@@ -17,12 +17,14 @@ const calls = ["show", "fits", "check", "save", "load", "unload", "models", "rem
 type Download = { readonly model: string; readonly stop: AbortController; here: number; all: number; state: "running" | "done" | "stopped" | "failed"; trouble?: string }
 
 /** The models that can be downloaded, and the one that is on its way: `more` lists them, `look` finds one of any name (`name`), `pull` begins one (`model`) or stops it (`stop`). */
-export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "pull"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore) => {
+export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "download"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore) => {
   let one: Download | undefined
+  // (the size that the page was given with each: what a person says yes to)
+  const sizes = new Map<string, number>()
   const view = () => one && { model: one.model, here: one.here, all: one.all, state: one.state, ...(one.trouble && { trouble: one.trouble }) }
   // (an answer is JSON: what there is not is left out, for the server refuses an undefined)
   const way = () => (one ? { download: view() } : {})
-  const shown = (one: GlydMore.More) => ({ ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
+  const shown = (one: GlydMore.More) => (sizes.set(one.id, one.bytes), { ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
   return async (method: "more" | "look" | "pull", input: { readonly name?: unknown; readonly model?: unknown; readonly stop?: unknown }): Promise<GlydScreen.Answer> => {
     const at = place()
     if (!at) return { trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." }
@@ -44,9 +46,11 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
     const model = input.model
     if (typeof model !== "string" || !model) return { trouble: "No model is named." }
     if (one?.state === "running") return one.model === model ? { said: way() } : { trouble: `${one.model} is on its way: one model is downloaded at a time.` }
+    const bytes = sizes.get(model)
+    if (bytes === undefined) return { trouble: `${model} was not shown here: look at the list first.` }
     const mine: Download = { model, stop: new AbortController(), here: 0, all: 0, state: "running" }
     one = mine
-    void from.pull({ ...at, model }, mine.stop.signal, (here, all) => {
+    void from.download({ ...at, model, bytes }, mine.stop.signal, (here, all) => {
       mine.here = here
       mine.all = all
     }).then((said) => {
