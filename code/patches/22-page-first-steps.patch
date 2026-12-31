@@ -278,32 +278,46 @@ index 4a8f4f1e..d5495055 100644
  
      let surface = ops
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
-index 2e8740b4..aa7fc4d6 100644
+index 2e8740b4..36d31dd4 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
-@@ -38,6 +38,12 @@ pub(super) struct PresetRowData<'a> {
+@@ -38,6 +38,16 @@ pub(super) struct PresetRowData<'a> {
      pub(super) total: usize,
  }
  
 +/// What stands beside a model's name: its provider where the heading does not say it. Glyd Code: a model of this computer has a plain name, and beside it the one that commands take.
 +fn beside<'d>(d: &'d PresetRowData<'_>) -> Option<&'d str> {
-+    let own = (d.r.model.provider() == "glyd").then(|| d.r.model.id()).filter(|id| *id != &*d.r.model.name);
-+    own.or(d.provider)
++    command_name(d).or(d.provider)
++}
++
++/// The name that commands take, of a model of this computer that has a plain one.
++fn command_name<'d>(d: &'d PresetRowData<'_>) -> Option<&'d str> {
++    (d.r.model.provider() == "glyd").then(|| d.r.model.id()).filter(|id| *id != &*d.r.model.name)
 +}
 +
  #[inline(never)]
  fn preset_row_hash(
      type_id: TypeId,
-@@ -135,7 +141,7 @@ fn preset_row_inner(
+@@ -135,14 +145,16 @@ fn preset_row_inner(
      if let Some(sp) = d.r.preset.speed.as_deref() {
          name_group = name_group.child(speed_mark(p, sp, bolts_of(sp, d.offered)));
      }
 -    if let Some(provider) = d.provider {
 +    if let Some(provider) = beside(d) {
++        // (Glyd Code: a plain name keeps its room, and the command's name beside it gives way first)
++        let gives_way = if command_name(d).is_some() { 1000.0 } else { 1.0 };
          name_group = name_group.child(
              text(["·  ", provider].concat())
                  .key("preset-provider")
-@@ -260,7 +266,7 @@ fn preset_row_inner(
+                 .font(ROW_TEXT)
+                 .color(p.faint)
+                 .truncate_fade()
+-                .shrink()
++                .shrink_by(gives_way)
+                 .help_when_truncated(provider)
+                 .help_above(),
+         );
+@@ -260,7 +272,7 @@ fn preset_row_inner(
      if let Some(sp) = d.r.preset.speed.as_deref() {
          crate::view::push_label_part(&mut row_label, &speed_name(Some(sp)));
      }

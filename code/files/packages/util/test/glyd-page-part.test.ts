@@ -62,6 +62,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   const asked = new Set<string>()
   const pages: any[] = []
   const slots: any[] = []
+  const speeds: unknown[] = []
   const commands: any[] = []
   const nothing = () => {}
   const services: Record<string, unknown> = {
@@ -95,6 +96,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
     },
     Toast: { Success: nothing, Info: nothing, Error: nothing },
     Layout: { OpenSettings: nothing },
+    Theme: { AnswerSpeed: (on?: boolean) => (speeds.push(on), on ?? true) },
   }
   const disposing = signal()
   require(path.join(dir, "init.js"))
@@ -112,7 +114,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
     if (Array.isArray(node)) return node.flatMap(presses)
     if (!isNode(node)) return []
     const props = node.args[0] ?? {}
-    const own = [props.onPress, props.onToggle, props.onChange && (() => props.onChange({ value: props.options[0].value }))].filter((one) => typeof one === "function")
+    const own = [props.onPress, props.onToggle, props.onChange && (() => props.onChange(props.options ? { value: props.options[0].value } : { checked: !props.checked }))].filter((one) => typeof one === "function")
     return [...own.map((one) => [String(props.key), one] as const), ...node.args.flatMap(presses)]
   }
   let pressed = 0
@@ -130,5 +132,6 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   disposing.Fire()
   expect(wrong).toEqual([])
   expect(pressed).toBeGreaterThan(100)
+  expect(speeds).toContain(false)
   expect([...asked].sort()).toEqual(Object.keys(answers).sort())
 }, 60_000)

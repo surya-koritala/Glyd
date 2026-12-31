@@ -211,6 +211,9 @@ function DialogGlydSetting(props: { model: Model; row: Row; group?: string; type
       <text fg={theme.text.base} wrapMode="word">
         {row.source === "default" ? `Now: ${row.shown}, the default.` : `Now: ${row.shown}. ${row.source}. The default: ${row.default}.`}
       </text>
+      <Show when={!row.choices && !row.held}>
+        <text fg={theme.text.muted}>Leave it empty for the default.</text>
+      </Show>
       <Show when={row.flag}>{(flag) => <text fg={theme.text.muted}>{`For commands: ${flag()}`}</text>}</Show>
       <Show when={room()}>{(said) => <text fg={theme.text.base}>{said()}</text>}</Show>
       <Show when={props.trouble}>{(why) => <text fg={theme.text.feedback.error.base} wrapMode="word">{why()}</text>}</Show>

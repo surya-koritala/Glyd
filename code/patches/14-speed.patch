@@ -1,6 +1,36 @@
 The speed of an answer, in tokens per second, stands in the line under it, in the terminal and on the page, each with a setting that turns it off. It is counted from the
 first token to the last; an answer whose tokens did not come as they were written, or too few to tell, has none.
 
+diff --git a/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs b/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
+index ee5f4743..8ed0dc34 100644
+--- a/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
++++ b/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
+@@ -15,7 +15,7 @@ use opencode_ui::virtual_key::with_stack_key_parts;
+ 
+ use super::session::{other_server_session, server_id, session_value};
+ use super::{
+-    HostCtx, JsError, JsResult, Key, Val, arg_str, arg_val, lazy_signals, method, spec_half,
++    HostCtx, JsError, JsResult, Key, Val, arg_opt_bool, arg_str, arg_val, lazy_signals, method, spec_half,
+     with_app,
+ };
+ use crate::App;
+@@ -582,6 +582,16 @@ pub(super) fn build_theme(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsR
+         let family = arg_str(ctx, args, 0)?;
+         Ok(ctx.new_str(if family == "mono" { "OpenMono" } else { "Inter" }))
+     });
++    // Glyd Code: whether an answer's speed is shown, for the switch on Glyd's own page of the settings; asked with a boolean it sets that.
++    method(ctx, obj, "AnswerSpeed", |_ctx, args| {
++        let set = arg_opt_bool(args, 0)?;
++        with_app("Theme.AnswerSpeed", |app| {
++            if let Some(on) = set {
++                app.later(Box::new(move |s: &mut App, _tx: &mut rune::Tx| s.change_settings(|x| x.turn_speed = on)));
++            }
++            Ok(Val::bool(set.unwrap_or(app.settings.turn_speed)))
++        })
++    });
+     lazy_signals(ctx, vmx, obj, theme_binding::SERVICE, theme_binding::SIGNALS)
+ }
+ 
 diff --git a/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs b/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs
 index a4d3a679..0643ac03 100644
 --- a/packages/desktop/apps/desktop/src/shell/view/palette_sync.rs

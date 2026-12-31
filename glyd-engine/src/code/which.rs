@@ -213,7 +213,7 @@ impl Fits {
             Place::Memory => format!("in the computer's memory, in part or whole, which is slower{pace}"),
             Place::Processor => format!("on this computer's processor, which is slow{pace}"),
         };
-        format!("{place}, with a context of {} tokens", self.context)
+        format!("{place}, with a context of {} tokens", crate::term::grouped(self.context))
     }
 }
 
@@ -270,7 +270,7 @@ fn at_level(name: &str, level: &str) -> String {
 }
 
 /// Which of the two is better: by the grade, then the larger, then the faster. Below the last grade, where every one is slow, the faster, then the smaller.
-fn better(a: &Fits, b: &Fits) -> std::cmp::Ordering {
+pub(super) fn better(a: &Fits, b: &Fits) -> std::cmp::Ordering {
     let (larger, faster) = (b.parameters.total_cmp(&a.parameters), b.pace.unwrap_or(0.0).total_cmp(&a.pace.unwrap_or(0.0)));
     b.grade().cmp(&a.grade()).then(if a.grade() == 0 { faster.then(larger.reverse()) } else { larger.then(faster) })
 }
@@ -575,11 +575,16 @@ fn measured(repo: &str, level: &str) -> Option<f64> {
 const MEASURED: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The catalog's models that may be offered and load here, the best first, with the bytes of the graphics card's memory that they were planned for. (`room`: those
-/// they may have; None: what is free.)
+/// they may have; None: what is free. `seen` is told of each as soon as it is known, in no order.)
 #[allow(clippy::type_complexity)]
-pub(super) fn ranked<'m>(w: &Wanted, manifest: &'m Manifest, room: Option<u64>) -> Result<(Vec<(Fits, &'m Entry)>, Option<u64>), Stop> {
+pub(super) fn ranked<'m>(
+    w: &Wanted,
+    manifest: &'m Manifest,
+    room: Option<u64>,
+    seen: &(dyn Fn(&Fits, &Entry) + Sync),
+) -> Result<(Vec<(Fits, &'m Entry)>, Option<u64>), Stop> {
     let all = may_be_offered(manifest, &crate::models::today());
-    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name)?;
+    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name, &|fits, (_, e)| seen(fits, e))?;
     let mut best: Vec<(Fits, &Entry)> = fits.into_iter().map(|(f, (_, e))| (f, *e)).collect();
     best.sort_by(|a, b| better(&a.0, &b.0));
     Ok((best, room))
@@ -605,13 +610,14 @@ pub(super) fn one_named(w: &Wanted, name: &str, room: Option<u64>) -> Result<Res
 const LOOKING: &str = "looking at what this computer has";
 
 /// How each of `all` runs here by its `name`, of those that load, a few looked at at once, and the bytes of the graphics card's memory they were planned for. The
-/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s.)
+/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s; `seen` is told of each that loads as soon as it is known.)
 fn planned_side_by_side<'t, T: Sync>(
     w: &Wanted,
     all: &'t [T],
     here: bool,
     room: Option<u64>,
     name: &(dyn Fn(&T) -> &str + Sync),
+    seen: &(dyn Fn(&Fits, &T) + Sync),
 ) -> Result<(Vec<(Fits, &'t T)>, Option<u64>), Stop> {
     let free = AtomicU64::new(0);
     let (looked, moving) = (AtomicUsize::new(0), Moving::start(LOOKING));
@@ -622,7 +628,9 @@ fn planned_side_by_side<'t, T: Sync>(
             free.fetch_max(v.as_ref().and_then(|v| v["free_bytes"].as_u64()).unwrap_or(0), Relaxed);
             Ok(v)
         };
-        Ok(planned_for(w.whose, name(t), w.context, &mut plan)?.map(|f| (f, t)))
+        let fits = planned_for(w.whose, name(t), w.context, &mut plan)?;
+        fits.iter().for_each(|f| seen(f, t));
+        Ok(fits.map(|f| (f, t)))
     };
     let (first, rest) = all.split_at(all.len().min(1));
     let mut fits = a_few_at_once(first, &|t| look(t, room))?;
@@ -660,7 +668,7 @@ pub(super) fn room_on_the_disk(cache: &Path) -> Option<u64> {
 /// The model of the catalog for this computer; `asks`: a person is there to say yes to it, so that the connection is worth its look.
 fn offer(w: &Wanted, cache: &Path, asks: bool) -> Result<Option<Offer>, Stop> {
     let manifest = Manifest::load();
-    let (best, room) = ranked(w, &manifest, None)?;
+    let (best, room) = ranked(w, &manifest, None, &|_, _| {})?;
     // (one that the Hub does not give is left out; where it gives none, why it does not is what is said)
     let why = std::sync::Mutex::new(None);
     let moving = Moving::start("asking the Hugging Face Hub for their sizes");
@@ -1111,7 +1119,7 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
     if !here.is_empty() {
         note("looking at what this computer runs of the models that are here".into());
     }
-    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name)?;
+    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name, &|_, _| {})?;
     let fits = best_first(fits.into_iter().map(|(f, _)| f).collect());
     match fits.first() {
         Some(first) if fits.len() == 1 || !asks => {
@@ -1299,7 +1307,7 @@ mod tests {
         };
         let f = Fits::of(Agent, "fam:8b", &plan("gpu", json!([]))).unwrap();
         assert_eq!(f, fits("fam:8b:linnet", 8.0, 32_768, Card, Some(41.2)));
-        assert_eq!((f.grade(), f.where_it_runs().as_str()), (WELL, "on the graphics card, with a context of 32768 tokens"));
+        assert_eq!((f.grade(), f.where_it_runs().as_str()), (WELL, "on the graphics card, with a context of 32,768 tokens"));
         // a lower level than the name's is its own name here; layers in the computer's memory wait for a yes that a service cannot ask for
         assert!(Fits::of(Agent, "fam:8b", &plan("gpu", json!([{"kind": "lower_level", "confirm": true}]))).is_some());
         assert_eq!(Fits::of(Agent, "fam:8b", &plan("dense_in_ram", json!([{"kind": "dense_in_ram", "confirm": true}]))), None);
@@ -1309,7 +1317,7 @@ mod tests {
             assert_eq!((f.place, f.grade()), (Experts, WELL));
             assert_eq!(
                 f.where_it_runs(),
-                "on the graphics card, with part of its experts in the computer's memory, about 41 tokens a second planned, with a context of 32768 tokens"
+                "on the graphics card, with part of its experts in the computer's memory, about 41 tokens a second planned, with a context of 32,768 tokens"
             );
         }
         let mut slow = plan("", json!([{"kind": "experts_in_ram", "confirm": true, "cost_percent": 80.0}]));
@@ -1332,7 +1340,7 @@ mod tests {
         let cpu = json!({"level": "penguin", "context": 8192, "parameters": 3.7e9, "placement": {"kind": "cpu"}, "tokens_per_second": null, "degrade": null});
         let f = Fits::of(Chat, "fam:3b", &cpu).unwrap();
         assert_eq!((f.place, f.grade()), (Processor, 0));
-        assert_eq!(f.where_it_runs(), "on this computer's processor, which is slow, with a context of 8192 tokens");
+        assert_eq!(f.where_it_runs(), "on this computer's processor, which is slow, with a context of 8,192 tokens");
         // nothing loads
         assert_eq!(Fits::of(Agent, "fam:8b", &json!({"plan": null, "degrade": {"loads": false}})), None);
         // a chat is well served with less room than an agent's history needs
@@ -1476,7 +1484,7 @@ mod tests {
         let all = ["penguin", "kestrel", "linnet", "wren"];
         let (large, small, quick) = (look("large:27b", 27e9, &all), look("small:3b", 3.7e9, &all), look("small:3b", 3.7e9, &all[..2]));
         assert_eq!((quick.name.as_str(), quick.grade(), quick.place), ("small:3b:linnet", WELL, Card));
-        assert_eq!(quick.where_it_runs(), "on the graphics card, with a context of 8192 tokens");
+        assert_eq!(quick.where_it_runs(), "on the graphics card, with a context of 8,192 tokens");
         // (the least slow of a slow one's levels; one that the name gives stays)
         assert_eq!((large.name.as_str(), large.grade(), small.name.as_str(), small.grade()), ("large:27b:wren", 0, "small:3b:wren", 0));
         assert_eq!(look("small:3b:kestrel", 3.7e9, &all).name, "small:3b:kestrel");
@@ -1622,7 +1630,7 @@ mod tests {
         let o = |context, bytes, beside| offered("new:8b:linnet", context, bytes, None, beside);
         let words =
             "The largest recent model of Glyd's catalog that this computer runs well and has room for, with a download of 45.0 GB at most, is new:8b:linnet \
-                     (org/8b, released 2026-08-07, license apache-2.0): on the graphics card, with a context of 65536 tokens.\nIt is a download of 6.4 GB into \
+                     (org/8b, released 2026-08-07, license apache-2.0): on the graphics card, with a context of 65,536 tokens.\nIt is a download of 6.4 GB into \
                      ~/.cache/huggingface/hub, which takes about 9 minutes at 100 Mbit/s.";
         assert_eq!(o(65_536, 6_400_000_000, Beside::Nothing).words(), words);
         let mut larger = o(65_536, 6_400_000_000, Beside::Larger("huge:56b:kestrel".into(), 113_700_000_000));
@@ -1647,8 +1655,8 @@ mod tests {
             two.words(),
             "Two recent models of Glyd's catalog that this computer runs well and has room for, in ~/.cache/huggingface/hub:\n  \
              1  big:30b:wren: the larger one, a download of 18.0 GB, about 12 minutes on this connection.\n     org/8b, released 2026-08-07, license apache-2.0. \
-             It runs on the graphics card, with a context of 65536 tokens.\n  2  small:3b: a small one that is ready sooner, a download of 3.0 GB, about 2 minutes on \
-             this connection.\n     org/8b, released 2026-08-07, license apache-2.0. It runs on the graphics card, with a context of 65536 tokens."
+             It runs on the graphics card, with a context of 65,536 tokens.\n  2  small:3b: a small one that is ready sooner, a download of 3.0 GB, about 2 minutes on \
+             this connection.\n     org/8b, released 2026-08-07, license apache-2.0. It runs on the graphics card, with a context of 65,536 tokens."
         );
         assert_eq!(two.question(), "Which one is downloaded? 1, 2, or n for neither [1] ");
         let takes = |o: &Offer, said: &str| o.taken(Some(said)).map(|n| n.unwrap_or_default());

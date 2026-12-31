@@ -1,0 +1,59 @@
+A title without thinking: a model of this computer may think aloud in its answer though it was asked for a title alone; what it thinks is no part of the title.
+
+diff --git a/packages/core/src/session/title.ts b/packages/core/src/session/title.ts
+index 2f1a1282..26f0790b 100644
+--- a/packages/core/src/session/title.ts
++++ b/packages/core/src/session/title.ts
+@@ -10,6 +10,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { isExactRootFallback } from "@opencode/util/session-title-fallback"
+ import { TextBoundary } from "@opencode/util/text-boundary"
+ import { aiClient } from "../effect/app-node-platform.js"
++import { GlydTitle } from "../glyd-title.js"
+ import { SessionContext } from "./context.js"
+ import { SessionEvent } from "./event.js"
+ import { SessionHistory } from "./history.js"
+@@ -123,10 +124,11 @@ export const layer = Layer.effect(
+       )
+       yield* recordUsage
+       if (failed) return
+-      return chunks
++      const said = chunks
+         .filter((chunk) => !commentary.has(chunk.id))
+         .map((chunk) => chunk.text)
+         .join("")
++      return GlydTitle.said(said)
+         .split("\n")
+         .map((line) => line.trim())
+         .find((line) => line.length > 0)
+diff --git a/packages/core/test/session-title.test.ts b/packages/core/test/session-title.test.ts
+index 4d59adc3..76d2ff54 100644
+--- a/packages/core/test/session-title.test.ts
++++ b/packages/core/test/session-title.test.ts
+@@ -228,6 +228,27 @@ it.effect("generates a title from the sole user message and renames the session"
+   }),
+ )
+ 
++// (Glyd Code: some models of this computer think aloud in the title itself)
++for (const [name, text, title] of [
++  ["ends its thinking", ["Hello greeting in ten words</thi", "nk>Hello greeting in ten words"], "Hello greeting in ten words"],
++  ["thinks over several lines", ["<think>\nA title, then.\nShort.\n</think>\n\nA short title\n"], "A short title"],
++  ["thinks after it", ["A short title <think>or is it?"], "A short title"],
++  ["only thinks", ["<think>What could the title be"], undefined],
++] as const)
++  it.effect(`leaves out what a title's model thinks: it ${name}`, () =>
++    Effect.gen(function* () {
++      yield* enableTitleAgent
++      const sessionID = Session.ID.make(`ses_title_${name.replaceAll(" ", "_")}`)
++      yield* insertSession(sessionID)
++      yield* prompt(sessionID, "Say hello in ten words")
++      titleStream = () => Stream.make(...text.map((part) => StreamEvent.textDelta({ id: "title", text: part })), StreamEvent.finish({ reason: "stop" }))
++      const store = yield* SessionStore.Service
++      yield* (yield* SessionTitle.Service).generate(sessionID)
++      if (title === undefined) expect((yield* store.get(sessionID))?.title ?? "").not.toContain("think")
++      else expect((yield* store.get(sessionID))?.title).toBe(title)
++    }),
++  )
++
+ for (const timing of ["start", "end"] as const)
+   it.effect(`excludes commentary from titles when the response phase arrives at ${timing}`, () =>
+     Effect.gen(function* () {

@@ -4576,7 +4576,7 @@ impl Planned {
             "the model is spread over several GPUs".into()
         } else {
             let users = if lp.users == 1 { "one request at a time".to_string() } else { format!("{} requests at once", lp.users) };
-            format!("it would save no memory with {} tokens of context and {users}", lp.context)
+            format!("with a chat length of {} tokens and {users} it saves no memory", crate::term::grouped(lp.context))
         })
     }
 
