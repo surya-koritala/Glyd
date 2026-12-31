@@ -1,4 +1,4 @@
-// Settings > Glyd > Other apps, and Tool servers: the apps of this computer that can use Glyd's models, and what gives the model more tools, as Glyd says them
+// Settings > Glyd > Connect your apps, and Tool servers: the apps of this computer that can use Glyd's models, and what gives the model more tools, as Glyd says them
 // (service/connecting.rs and code/tool_servers.rs in its code). The words are Glyd's own. Nothing changes before the person has seen the lines, or the whole command, and said
 // yes; the yes carries back what was shown.
 

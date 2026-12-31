@@ -116,7 +116,7 @@
   "health.records.text": "The latest lines from Glyd's log. Your messages and the answers are left out.",
   "health.empty": "The log is empty.",
   "health.left": "{{count}} lines are left out because they may contain messages.",
-  "apps.title": "Other apps",
+  "apps.title": "Connect your apps",
   "apps.text": "Use your models in Codex CLI, Continue, Goose, and other apps on this computer.",
   "apps.looks": "Looking for your apps",
   "apps.start": "Start it with: {{command}}",

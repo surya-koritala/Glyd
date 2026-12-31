@@ -124,6 +124,19 @@ test("an app is connected after the yes to the lines that were shown", async () 
   await it.sees("On this computer")
 })
 
+test("the answers stay in sight below a file of many lines, in a small window too", async () => {
+  const words = ["Connect Codex CLI to org/m? Glyd adds these lines to ~/f. Everything else in it stays as it is, and a copy of the file is kept next to it.", "This window has its own copy of the model in memory. If there isn't room for two, Codex CLI can use it once you close Glyd Code."]
+  for (const height of [28, 40, 60]) {
+    await using it = await screen(tools, (body) => (body.do === "tools" ? list : { ask: true, words, label: "Connect it", change: Array.from({ length: 45 }, (_, at) => `+ line ${at}`), shown: {} }), height)
+    await it.sees("Codex CLI")
+    it.down(1)
+    it.enter()
+    await it.sees("Not connected.")
+    it.enter()
+    await it.sees("Connect Codex CLI to org/m?", "+ line 0", "page up and page down", "Connect it", "Not now")
+  }
+})
+
 test("where Glyd has to run in the background first, one way leads on to the lines", async () => {
   let runs = false
   let looks = 0

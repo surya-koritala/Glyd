@@ -4,19 +4,29 @@ import { For, Show } from "solid-js"
 import { useConfig } from "../config"
 import { useTheme } from "../context/theme"
 import { getScrollAcceleration } from "../util/scroll"
+import { dialogWidth, useDialog } from "../ui/dialog"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
+
+/** The rows of the dialog that are neither the words nor the lines: its title, the answers, and what is empty between them. */
+const REST = 17
 
 /** Words, and under them the lines that they are about, whole: more of them than there is room for are scrolled through (page up and page down), for the answers have the arrows. */
 export function GlydLines(props: { words: readonly string[]; lines?: readonly string[]; after?: readonly string[] }) {
   const theme = useTheme().surface("dialog")
   const config = useConfig().data
   const dimensions = useTerminalDimensions()
+  const dialog = useDialog()
   let scroll: ScrollBoxRenderable | undefined
   useKeyboard((event) => {
     if (event.name === "pageup") return scroll?.scrollBy(-8)
     if (event.name === "pagedown") return scroll?.scrollBy(8)
   })
-  const room = () => Math.max(4, Math.min(20, dimensions().height - 18))
+  // (the answers stay in sight whatever the lines are: what the words take is left to them)
+  const room = () => {
+    const wide = Math.max(20, Math.min(dialogWidth(dialog.size), dimensions().width - 2) - 8)
+    const words = [...props.words, ...(props.after ?? [])].reduce((sum, one) => sum + Math.ceil(one.length / wide) + 1, 0)
+    return Math.max(3, Math.min(20, dimensions().height - REST - words))
+  }
   return (
     <box gap={1}>
       <text fg={theme.text.base} wrapMode="word">
