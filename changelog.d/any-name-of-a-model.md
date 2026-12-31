@@ -1,0 +1,1 @@
+- `glyd tune NAME --undo` knows a model by any of its names, and `glyd fit NAME` what was measured with a ready-made download of it.

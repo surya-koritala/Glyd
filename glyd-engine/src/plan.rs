@@ -3830,8 +3830,13 @@ pub(crate) fn choose(options: &[Candidate], max_ctx: usize) -> Option<Candidate>
 
 // ---- the plan that loaded, remembered -----------------------------------------------------------------------------------------------------------------------------------------------------
 
+/// Where it is kept. (A ready-made download is its release at its level here too, whichever of the two names was given.)
 fn memo_file(root: &std::path::Path, model: &str, level: &str, gpu: &str) -> std::path::PathBuf {
-    let slug: String = format!("{}-{level}-{gpu}", crate::cli::short_name(crate::levels::split_tag(model).0))
+    memo_under(root, &crate::config::ident(crate::levels::split_tag(model).0).0, level, gpu)
+}
+
+fn memo_under(root: &std::path::Path, repo: &str, level: &str, gpu: &str) -> std::path::PathBuf {
+    let slug: String = format!("{}-{level}-{gpu}", crate::cli::short_name(repo))
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
         .collect();
@@ -3855,7 +3860,10 @@ pub fn remember_in(root: &std::path::Path, model: &str, plan: &LoadPlan, weights
 
 /// The plan that loaded `model` at `level` on `gpu` before (`remember_in`'s), if one did.
 pub fn recall_in(root: &std::path::Path, model: &str, level: &str, gpu: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(memo_file(root, model, level, gpu)).ok()?).ok()
+    // (before 0.50.0 a ready-made download's was under its own name)
+    let kept = std::fs::read_to_string(memo_file(root, model, level, gpu));
+    let kept = kept.or_else(|_| std::fs::read_to_string(memo_under(root, crate::levels::split_tag(model).0, level, gpu)));
+    serde_json::from_str(&kept.ok()?).ok()
 }
 
 /// How long the start took that has just ended, kept with the plan that loaded (`watch_in`'s), for `glyd tune` to say how long its starts will take.

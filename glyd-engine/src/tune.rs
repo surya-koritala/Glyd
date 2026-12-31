@@ -642,14 +642,30 @@ struct Record {
 }
 
 impl Record {
+    /// Where the one of `model` is.
     fn path(model: &str) -> std::path::PathBuf {
+        Record::path_in(&crate::service::state_dir().join("tuned"), model)
+    }
+
+    /// Under the model's name; or under another name that it was tuned by, where that is the only one there is.
+    fn path_in(dir: &std::path::Path, model: &str) -> std::path::PathBuf {
         let slug: String = model.chars().map(|c| if c.is_ascii_alphanumeric() || ".-".contains(c) { c } else { '_' }).collect();
-        crate::service::state_dir().join("tuned").join(format!("{slug}.json"))
+        let own = dir.join(format!("{slug}.json"));
+        if own.exists() {
+            return own;
+        }
+        let of = crate::config::ident(model);
+        let same = |at: &std::path::PathBuf| Record::read(at).is_some_and(|r| crate::config::ident(&r.model) == of);
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).find(same).unwrap_or(own)
+    }
+
+    fn read(at: &std::path::Path) -> Option<Record> {
+        serde_json::from_str(&std::fs::read_to_string(at).ok()?).ok()
     }
 
     /// Keeps it. What an older one of the same section has from before stays, as that is the file before the first of several.
     fn keep(mut self) -> Result<Record, String> {
-        let older = std::fs::read_to_string(Record::path(&self.model)).ok().and_then(|t| serde_json::from_str::<Record>(&t).ok());
+        let older = Record::read(&Record::path(&self.model));
         if let Some(older) = older.filter(|o| o.file == self.file && o.section == self.section) {
             self.before.retain(|(k, _)| older.before.iter().all(|(o, _)| o != k));
             self.before.extend(older.before);
@@ -682,7 +698,7 @@ pub(crate) fn started(a: &crate::args::Args, dir: &std::path::Path, gpu: &str) -
     let model = a.pos.get(1).map(|m| crate::plan::given_for(m).unwrap_or_else(|| m.clone()))?;
     let of = crate::config::ident(&model).0;
     let records = std::fs::read_dir(crate::service::state_dir().join("tuned")).ok()?;
-    let mut records = records.flatten().filter_map(|f| serde_json::from_str::<Record>(&std::fs::read_to_string(f.path()).ok()?).ok());
+    let mut records = records.flatten().filter_map(|f| Record::read(&f.path()));
     let mut r = records.find(|r| crate::config::ident(&r.model).0 == of)?;
     let file = crate::config::File::load(a, &|k| std::env::var(k).ok()).ok().filter(|_| crate::config::path_of(a.flag("config")).as_ref() == Some(&r.file))?;
     let here = Place::here(gpu, &files);
@@ -1524,6 +1540,31 @@ mod tests {
             let r = tune(&crate::args::Args::from(words), Some("the person's to change".into())).unwrap_err();
             assert_eq!(r.what, "the person's to change", "{more:?}");
         }
+    }
+
+    /// What was written under one name of a model is found by another, and what is kept again goes where it was; the other of two is not taken for it.
+    #[test]
+    fn a_record_is_found_by_any_name_of_the_model() {
+        let d = std::env::temp_dir().join(format!("glyd-tuned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (short, repo, pack) =
+            ("nemotron3.5:30b-a3b:wren", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:wren", "glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren");
+        let of = |model: &str| serde_json::json!({"model": model, "file": "/c/config.toml", "section": model, "before": []}).to_string();
+        let own = |model: &str| Record::path_in(&d, model);
+        assert_ne!(own(short), own(repo), "none is there: each would be under its name");
+        let at = own(short);
+        std::fs::write(&at, of(short)).unwrap();
+        std::fs::write(d.join("no-record.json"), "{").unwrap();
+        assert_eq!([own(short), own(repo), own(pack)], [at.clone(), at.clone(), at.clone()]);
+        for other in ["nemotron3.5:30b-a3b", "nemotron3.5:30b-a3b:kestrel", "org/model"] {
+            assert!(!own(other).exists(), "{other}");
+        }
+        // (two that an earlier version kept apart: each by its name)
+        let second = d.join("glyd_NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren.json");
+        std::fs::write(&second, of(pack)).unwrap();
+        assert_eq!([own(short), own(pack)], [at, second]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `--undo` puts back the keys that `glyd tune` writes and no other that a record names, in the model's own section of the file that is read.
