@@ -273,7 +273,7 @@ impl Here {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::hub::{self, tests::mock_with};
+    use crate::hub::{self, tests::mock_in};
 
     /// A safetensors file of the tensors `t` (name, bytes), its bytes made by a generator.
     pub(crate) fn file(t: &[(&str, usize)]) -> Vec<u8> {
@@ -395,6 +395,7 @@ pub(crate) mod tests {
     /// for too; and the file is the repo's by its SHA-256 either way.
     #[test]
     fn a_download_takes_what_packs_here_hold() {
+        const RANGE: u64 = 1 << 20;
         let n = PIECE as usize;
         // (two packs that have `b` and `c` alike, at other places: `file` makes a file's bytes by their place, so they are put in here)
         let with = |t: &[(&str, usize)], same: &[(&str, u8)]| {
@@ -416,7 +417,7 @@ pub(crate) mod tests {
         for (case, owner, changed) in [("whole", "org", false), ("changed", "org", true), ("another's", "else", false)] {
             let mut files = vec![("config.json".to_string(), b"{}".to_vec()), ("model.safetensors".to_string(), wanted.clone())];
             files.push((FILE.into(), listed(&files).text().into_bytes()));
-            let (mock, hub, root) = mock_with(files);
+            let (mock, hub, root) = mock_in(files, RANGE);
             let other = root.join(format!("models--{owner}--other/snapshots/aaaa"));
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("model.safetensors"), &held).unwrap();
@@ -435,7 +436,7 @@ pub(crate) mod tests {
             });
             assert!(std::fs::read(snap.unwrap().join("model.safetensors")).unwrap() == wanted, "{case}");
             assert_eq!(seen.load(Ordering::Relaxed), 0, "{case}: the progress ends at the whole");
-            let asked: u64 = mock
+            let asked: Vec<(u64, u64)> = mock
                 .log
                 .lock()
                 .unwrap()
@@ -444,8 +445,12 @@ pub(crate) mod tests {
                 .filter_map(|(_, range, _)| {
                     range.as_deref()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()))
                 })
-                .map(|(a, b)| b + 1 - a)
-                .sum();
+                .collect();
+            // (the ranges and the pieces do not line up: where a piece here holds one end of a range, the rest of it is asked for, before the piece and after it)
+            assert!(asked.iter().all(|(a, b)| a <= b && a / RANGE == b / RANGE), "{case}: {asked:?}");
+            let in_part = (asked.iter().any(|r| r.0 % RANGE != 0), asked.iter().any(|r| (r.1 + 1) % RANGE != 0 && r.1 + 1 != wanted.len() as u64));
+            assert_eq!(in_part, (owner == "org", owner == "org"), "{case}: {asked:?}");
+            let asked: u64 = asked.iter().map(|(a, b)| b + 1 - a).sum();
             let alike = match owner {
                 "org" => 3 * PIECE + 40 - if changed { PIECE } else { 0 },
                 _ => 0,
