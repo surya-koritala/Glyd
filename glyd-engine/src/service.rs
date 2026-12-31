@@ -4643,7 +4643,7 @@ pub(crate) struct Behind {
     own: Option<(u16, Moves)>,
     gate: Gate,
     /// The downloads on their way: they end with the service that has them.
-    pulls: AtomicUsize,
+    pulls: std::sync::atomic::AtomicUsize,
 }
 
 /// Moves the model from the window's own service to the background service: the port and the hold of that one, where the model is there now. Err: why not, for the person; the window's own
@@ -4680,10 +4680,10 @@ impl Gate {
 }
 
 /// One more, for as long as this is there.
-struct Counted<'a>(&'a AtomicUsize);
+struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl<'a> Counted<'a> {
-    fn of(n: &'a AtomicUsize) -> Counted<'a> {
+    fn of(n: &'a std::sync::atomic::AtomicUsize) -> Counted<'a> {
         n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Counted(n)
     }
