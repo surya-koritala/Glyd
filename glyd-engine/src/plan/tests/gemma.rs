@@ -103,7 +103,9 @@ fn the_smallest_gemma4_sizes_fit_small_cards() {
 fn the_attention_and_the_embedding_are_at_six_bits_where_there_is_room() {
     let (config, table) = recorded_release("gemma-4-E4B-it");
     let dir = model_dir("gemma-e4b-parts", "gemma-4-E4B-it", &config);
-    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    // (the release's files by their headers, which say what a pack takes on the disk)
+    let tensors: serde_json::Map<String, serde_json::Value> = table.rows.iter().map(|r| (r.name.clone(), serde_json::json!([r.dtype, r.shape]))).collect();
+    header_only_checkpoint(&dir, &serde_json::json!({ "tensors": tensors }).to_string());
     let (c, at) = (mc(&config), dir.to_str().unwrap());
     let a = args(&["serve", at]);
     let plan = |gib: u64| sizing::lossy_plan_over(&a, at, Layout::Int4, &c, None, gib << 30, "g", None, None, &[]);
@@ -124,9 +126,10 @@ fn the_attention_and_the_embedding_are_at_six_bits_where_there_is_room() {
         }
     }
     assert!(six > 10, "{six} at six bits, {four} at four");
-    // (`fit` says which parts)
+    // (`fit` says which parts, and the pack it names is of the same)
     let f = fit_report(&crate::args::Args::from(["fit".to_string(), format!("{at}:wren"), "--machine".into(), "rtx4080s".into()]))
         .unwrap_or_else(|r| panic!("{}", r.what));
     assert!(f.text.contains("note: at this level the attention and the embedding in six bits, everything else in four bits"), "{}", f.text);
+    assert!(f.text.contains(" OUT --level wren --parts attention=kestrel,embedding=kestrel,rest=wren)"), "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
