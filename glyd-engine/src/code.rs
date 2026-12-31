@@ -1419,9 +1419,8 @@ pub(crate) struct ForAgent {
 type Chosen = (String, Vec<(String, Option<String>)>);
 
 impl ForAgent {
-    /// `held`: its models end with the service in whatever way that ends.
-    pub(crate) fn new(stop: Duration, held: bool) -> ForAgent {
-        ForAgent { inner: service::Processes { stop, held, degrade: None }, chosen: Default::default() }
+    pub(crate) fn new(stop: Duration) -> ForAgent {
+        ForAgent { inner: service::Processes { stop, held: true, degrade: None }, chosen: Default::default() }
     }
 
     /// What `spec` is started with, planned for `room` bytes of the GPU (none: what is free), and what the plan of it takes. A context that `spec` names is kept.
@@ -1570,15 +1569,21 @@ fn own_service(model: &Model, context: Option<usize>, asker: &Asker, note: &mut 
     Ok(Some((own, up)))
 }
 
+/// That a background service of the version `has` is this Glyd's too: another one may not know what a window asks of it. Err: that it is not, for the person.
+fn this_version(has: &str) -> Result<(), String> {
+    let own = env!("CARGO_PKG_VERSION");
+    match has == own {
+        true => Ok(()),
+        false => Err(format!(
+            "the background service is Glyd {has}, and this is Glyd {own}: this window has a service of its own until that one is started again (glyd service restart)"
+        )),
+    }
+}
+
 /// The background service on `port`, held by this window from here on: it keeps the models that the window works on. Err: why it is not used, for the person.
 fn on_the_background(asker: &Asker, port: u16) -> Result<std::net::TcpStream, String> {
-    let has = asker.ask(Role::Service, port, "/version", None, ANSWER)?["version"].as_str().unwrap_or_default().to_string();
-    let own = env!("CARGO_PKG_VERSION");
-    if has != own {
-        return Err(format!(
-            "the background service is Glyd {has}, and this is Glyd {own}: this window has a service of its own until that one is started again (glyd service restart)"
-        ));
-    }
+    let has = asker.ask(Role::Service, port, "/version", None, ANSWER)?;
+    this_version(has["version"].as_str().unwrap_or("of another version"))?;
     service::held_for_a_window(port, &asker.secret, asker.key.as_deref()).map_err(|e| e.words("the background service", port))
 }
 
@@ -2854,7 +2859,7 @@ mod tests {
         assert_eq!(given(0, 0, 0), start(None, false));
         // and the service's model is started so
         let spec = service::Spec { arg: "org/m".into(), ..Default::default() };
-        let agent = ForAgent::new(Duration::from_secs(1), true);
+        let agent = ForAgent::new(Duration::from_secs(1));
         assert_eq!(
             agent.with(&spec, start(Some(TIGHT), true)).own.flags,
             [("context".to_string(), Some("32768".to_string())), ("users".to_string(), Some("1".to_string()))]
@@ -2901,7 +2906,7 @@ mod tests {
     fn a_model_s_server_is_told_to_take_what_was_said_and_never_more() {
         let said = Start { context: Some(32_768), experts: Some(64.6), slow: false, alone: false };
         let spec = service::Spec { arg: "org/moe:kestrel".into(), ..Default::default() };
-        let agent = ForAgent::new(Duration::from_secs(1), true);
+        let agent = ForAgent::new(Duration::from_secs(1));
         // (the person's own word, a no or a yes, reaches the server as it is: it is in the environment that the server has from this process)
         for (start, word, told) in [(said, None, Some("experts")), (said, Some("no"), None), (said, Some("yes"), None), (Start::default(), None, None)] {
             let c = to_serve(Path::new("glyd"), &spec.arg, start, word, Path::new("log"));
@@ -3229,6 +3234,15 @@ mod tests {
         let asker = Asker { secret: "mine".into(), key: None };
         let all = in_memory(&asker, &[port], &[]);
         assert_eq!(all.iter().map(|(r, u)| (*r, u.name.as_str(), u.held)).collect::<Vec<_>>(), [(Role::Serve, NAME, 13_400_000_000)]);
+    }
+
+    #[test]
+    fn a_background_service_of_another_version_is_not_used() {
+        assert!(this_version(env!("CARGO_PKG_VERSION")).is_ok());
+        for other in ["0.1.0", "", "of another version"] {
+            let why = this_version(other).unwrap_err();
+            assert!(why.contains(&format!("is Glyd {other},")) && why.contains("glyd service restart"), "{why}");
+        }
     }
 
     /// A stand-in for a `glyd serve` of the account that has `secret`: it proves the secret, and says what it serves; with no `name`, it asks for a key that is

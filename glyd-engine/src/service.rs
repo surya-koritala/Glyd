@@ -1318,7 +1318,7 @@ pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
 /// on its own (it drains on SIGTERM) before it is killed (`--stop-timeout`, llama.cpp's router's; zero: killed at once).
 pub struct Processes {
     pub stop: Duration,
-    /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`): `glyd code`'s own.
+    /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`).
     pub held: bool,
     /// The value of GLYD_DEGRADE that they are started with. None: this service's own.
     pub degrade: Option<&'static str>,
@@ -5624,10 +5624,11 @@ pub fn run(a: &Args) -> i32 {
     };
     let agents: Arc<for_agents::Agents> = Arc::default();
     let launcher: Box<dyn Launcher> = match for_agent {
-        true => Box::new(crate::code::ForAgent::new(stop_grace, true)),
+        true => Box::new(crate::code::ForAgent::new(stop_grace)),
         false => {
-            let plain = Processes { stop: stop_grace, held: false, degrade: None };
-            Box::new(for_agents::ByWho { plain: Box::new(plain), agent: Box::new(crate::code::ForAgent::new(stop_grace, false)), agents: agents.clone() })
+            // (they end with this service however it ends: one that was killed left them behind, with the memory of the graphics card)
+            let plain = Processes { stop: stop_grace, held: true, degrade: None };
+            Box::new(for_agents::ByWho { plain: Box::new(plain), agent: Box::new(crate::code::ForAgent::new(stop_grace)), agents: agents.clone() })
         }
     };
     let pool = Pool::new(launcher, Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout })
