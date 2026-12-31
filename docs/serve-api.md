@@ -150,7 +150,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 - `--share-weights` (`glyd serve`) gives the model's files to other computers that load the same model, so that ten new servers read them from one that runs and not
   from the Hub or a bucket ten times. `GET /v1/glyd/weights/FILE` answers ranges of the model's own files and of nothing else on the computer: what the GPU
   holds as the file has it (a pack's matrices) is read back from the GPU's memory, the rest (headers, small tensors, whatever this server holds elsewhere or
-  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. A new server
+  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. Only a server
+  on an NVIDIA GPU shares: one on the processor or a Mac's GPU refuses the flag at its start (one on the processor can read from a server that shares). A new server
   reads them two ways, both with `--load-mode stream`:
   - by a broker: `glyd broker` keeps which servers have which model and no weights. The servers say it with `--share-weights --weights-broker
     http://HOST:11435`, and say it again every 30 seconds (one that is silent for 90 is forgotten); where a server listens on every address, `--weights-address
