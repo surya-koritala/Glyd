@@ -20,6 +20,19 @@ index 0cbb943a..099a043a 100644
          }
      }
      fn picker_open_unpaid(&mut self, tx: &mut Tx) -> bool {
+diff --git a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+index 3181d0b9..f6007129 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+@@ -104,7 +104,7 @@ impl ToolbarModelMeta {
+                 let effort: Cow<'static, str> = if model::is_default_effort(&model.variant) {
+                     Cow::Borrowed(t!("common.default"))
+                 } else {
+-                    Cow::Owned(model::effort_label(&model.variant))
++                    Cow::Owned(model::thinks_label(&model.variant))
+                 };
+                 narrow::text_w(effort.as_ref(), UI)
+             });
 diff --git a/packages/desktop/apps/desktop/src/shell/view/draft.rs b/packages/desktop/apps/desktop/src/shell/view/draft.rs
 index 26812ae4..a346bbfc 100644
 --- a/packages/desktop/apps/desktop/src/shell/view/draft.rs
@@ -150,6 +163,26 @@ index b82870c8..f9fea0fb 100644
    "settings.workspaces.empty": "No worktrees yet",
    "settings.workspaces.empty.description": "Worktrees created in OpenCode will appear here",
    "settings.workspaces.filter.all": "All projects",
+diff --git a/packages/desktop/crates/opencode-kit/src/model/mod.rs b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+index e9ff7d52..f1089892 100644
+--- a/packages/desktop/crates/opencode-kit/src/model/mod.rs
++++ b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+@@ -220,6 +220,15 @@ pub fn effort_label(s: &str) -> String {
+     s.split(['-', '_']).filter(|w| !w.is_empty()).map(capitalize).collect::<Vec<_>>().join(" ")
+ }
+ 
++/// Glyd Code: how much a model thinks, as it stands beside its name, where a bare "Medium" reads like a size.
++pub fn thinks_label(s: &str) -> String {
++    match s {
++        "none" => "thinking off".into(),
++        "thinking" => "thinking on".into(),
++        _ => format!("thinks: {}", effort_label(s).to_lowercase()),
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum ToolStatus {
+     Pending,
 diff --git a/packages/desktop/crates/opencode-pickers/src/lib.rs b/packages/desktop/crates/opencode-pickers/src/lib.rs
 index 2ca51a71..e1a48c8e 100644
 --- a/packages/desktop/crates/opencode-pickers/src/lib.rs
@@ -226,9 +259,27 @@ index 73668c62..37629549 100644
  
  pub(super) fn tune_bar<S: PickerHost>(s: &S, p: &Pal, row_item: &Row<'_>, offered: &[Speed], menu_w: f32) -> El {
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view.rs b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
-index 4a8f4f1e..d5495055 100644
+index 4a8f4f1e..d94df72b 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/view.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
+@@ -5,7 +5,7 @@ mod details;
+ mod rows;
+ mod sections;
+ 
+-use opencode_kit::model::{Model, ModelRef, effort_label};
++use opencode_kit::model::{Model, ModelRef, thinks_label};
+ use opencode_ui::palette::{Elevate as _, Pal};
+ use opencode_ui::popover as pop;
+ use opencode_ui::style::UI;
+@@ -150,7 +150,7 @@ fn trigger_label<'a>(pk: &'a Pickers, sel: &'a ModelRef) -> TriggerLabel<'a> {
+         provider: full.and_then(|name| visible_provider(pk, sel, name)),
+         full,
+         go: crate::go_badge::is_go(&sel.provider),
+-        effort: (item.is_some() && !variant.is_empty()).then(|| effort_label(variant)),
++        effort: (item.is_some() && !variant.is_empty()).then(|| thinks_label(variant)),
+         speed,
+     }
+ }
 @@ -283,6 +283,7 @@ mod layer_ops {
          fn search_header(&self, p: &Pal, active_desc: String) -> El;
          fn list_section(&self, p: &Pal, args: ListSectionArgs<'_, '_>) -> El;
@@ -278,9 +329,18 @@ index 4a8f4f1e..d5495055 100644
  
      let surface = ops
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
-index 2e8740b4..36d31dd4 100644
+index 2e8740b4..deea9620 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
+@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
+ use std::ops::Range;
+ use std::rc::Rc;
+ 
+-use opencode_kit::model::effort_label;
++use opencode_kit::model::thinks_label;
+ use opencode_search::case_fold::{contains_fold, lower_query};
+ use opencode_ui::palette::Pal;
+ use opencode_ui::virtual_key::{with_prefixed_key, with_u64_key};
 @@ -38,6 +38,16 @@ pub(super) struct PresetRowData<'a> {
      pub(super) total: usize,
  }
@@ -298,7 +358,14 @@ index 2e8740b4..36d31dd4 100644
  #[inline(never)]
  fn preset_row_hash(
      type_id: TypeId,
-@@ -135,14 +145,16 @@ fn preset_row_inner(
+@@ -129,20 +139,22 @@ fn preset_row_inner(
+         .shrink()
+         .child(name_el);
+     if let Some(variant) = d.r.preset.variant.as_deref() {
+-        let eff = effort_label(variant);
++        let eff = thinks_label(variant);
+         name_group = name_group.child(text(eff).font(ROW_TEXT).color(super::effort_ink(p)));
+     }
      if let Some(sp) = d.r.preset.speed.as_deref() {
          name_group = name_group.child(speed_mark(p, sp, bolts_of(sp, d.offered)));
      }
@@ -317,7 +384,13 @@ index 2e8740b4..36d31dd4 100644
                  .help_when_truncated(provider)
                  .help_above(),
          );
-@@ -260,7 +272,7 @@ fn preset_row_inner(
+@@ -255,12 +267,12 @@ fn preset_row_inner(
+     }
+     let mut row_label = offer_name(&d.r.model.name, d.offer).to_owned();
+     if let Some(variant) = d.r.preset.variant.as_deref() {
+-        crate::view::push_label_part(&mut row_label, &effort_label(variant));
++        crate::view::push_label_part(&mut row_label, &thinks_label(variant));
+     }
      if let Some(sp) = d.r.preset.speed.as_deref() {
          crate::view::push_label_part(&mut row_label, &speed_name(Some(sp)));
      }
@@ -325,6 +398,49 @@ index 2e8740b4..36d31dd4 100644
 +    if let Some(provider) = beside(d) {
          row_label.push_str(", ");
          row_label.push_str(provider);
+     }
+diff --git a/packages/desktop/crates/opencode-pickers/src/view.rs b/packages/desktop/crates/opencode-pickers/src/view.rs
+index f2c08025..0c875826 100644
+--- a/packages/desktop/crates/opencode-pickers/src/view.rs
++++ b/packages/desktop/crates/opencode-pickers/src/view.rs
+@@ -4,7 +4,7 @@
+ use std::borrow::Cow;
+ use std::rc::Rc;
+ 
+-use opencode_kit::model::{ModelRef, capitalize, effort_label, is_default_effort};
++use opencode_kit::model::{ModelRef, capitalize, is_default_effort, thinks_label};
+ use opencode_ui::focus::FocusExt;
+ use opencode_ui::palette::Pal;
+ use opencode_ui::popover::{self as pop, MENU, Opt};
+@@ -570,7 +570,7 @@ pub fn effort_trigger<S: PickerHost>(s: &S, p: &Pal, variant: &str, chevron: boo
+     let label = if default {
+         Cow::Borrowed(opencode_i18n::t!("common.default"))
+     } else {
+-        Cow::Owned(effort_label(variant))
++        Cow::Owned(thinks_label(variant))
+     };
+     let button = trigger(s, p, Kind::Effort, &label, p.muted, chevron);
+     let shown = opencode_ui::style::hover_none()
+diff --git a/packages/desktop/crates/opencode-pickers/src/view/embedded.rs b/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
+index 80eab91f..5795a5d3 100644
+--- a/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
++++ b/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
+@@ -1,6 +1,6 @@
+ //! Picker triggers anchored to a secondary (embedded) composer such as a `/btw` side thread.
+ 
+-use opencode_kit::model::effort_label;
++use opencode_kit::model::thinks_label;
+ use opencode_ui::palette::Pal;
+ use opencode_ui::popover as pop;
+ use rune::{El, Tx};
+@@ -42,7 +42,7 @@ pub fn embedded<S: PickerHost>(s: &S, p: &Pal, scope: &str, selection: &Selectio
+         let label = if is_default_effort(&m.variant) {
+             opencode_i18n::t!("common.default").to_owned()
+         } else {
+-            effort_label(&m.variant)
++            thinks_label(&m.variant)
+         };
+         items.push(bind(trigger(s, p, Kind::Effort, &label, p.muted, true), Kind::Effort));
      }
 diff --git a/packages/desktop/crates/opencode-ui/src/palette.rs b/packages/desktop/crates/opencode-ui/src/palette.rs
 index b2663a29..020369d8 100644
@@ -341,6 +457,19 @@ index b2663a29..020369d8 100644
      let c = &mut k.c;
      (c.page, c.bg_base, c.bg_deep, c.layer_01, c.layer_02, c.layer_03, c.layer_04) = (p.bg_deep, p.bg_base, p.bg_deep, p.layer1, p.layer2, p.layer3, p.q.layer4);
      (c.bg_contrast, c.bg_accent, c.bg_button_neutral, c.bg_icon_button_contrast) = (p.contrast, p.bg_accent, p.q.neutral, p.q.submit);
+diff --git a/packages/desktop/crates/session-view/src/turn_errors.rs b/packages/desktop/crates/session-view/src/turn_errors.rs
+index 67700104..794a07b8 100644
+--- a/packages/desktop/crates/session-view/src/turn_errors.rs
++++ b/packages/desktop/crates/session-view/src/turn_errors.rs
+@@ -760,7 +760,7 @@ fn switched_divider_inner(
+     }
+     words = words.child(faint(p, "label", label));
+     if let Some(v) = variant {
+-        words = words.child(dot("dot")).child(text(effort_label(v)).key("variant").font(UI).color(p.faint));
++        words = words.child(dot("dot")).child(text(opencode_kit::model::thinks_label(v)).key("variant").font(UI).color(p.faint));
+     }
+     crate::compaction::divider_of_inner(p, words, run)
+ }
 diff --git a/packages/desktop/features/settings/src/pages/providers/view.rs b/packages/desktop/features/settings/src/pages/providers/view.rs
 index 46e1d79b..c4d5a094 100644
 --- a/packages/desktop/features/settings/src/pages/providers/view.rs
@@ -411,3 +540,91 @@ index fe625faf..f5197292 100644
    "category.mcp": "MCP instructions",
    "category.mcpShort": "MCP",
    "category.toolCatalog": "Tool catalog",
+diff --git a/packages/tui/src/component/dialog-variant.tsx b/packages/tui/src/component/dialog-variant.tsx
+index b2811fb6..04ed1828 100644
+--- a/packages/tui/src/component/dialog-variant.tsx
++++ b/packages/tui/src/component/dialog-variant.tsx
+@@ -23,7 +23,8 @@ export function DialogVariant() {
+       .filter((variant) => variant !== "default")
+       .map((variant) => ({
+         value: variant,
+-        title: variant,
++        // (a model that thinks or does not: "thinking" and "none")
++        title: variant === "none" ? "off" : variant === "thinking" ? "on" : variant,
+         onSelect: () => {
+           dialog.clear()
+           local.model.variant.set(variant)
+@@ -34,7 +35,7 @@ export function DialogVariant() {
+   return (
+     <DialogSelect<string>
+       options={options()}
+-      title={"Select variant"}
++      title={"How much the model thinks"}
+       renderFilter={!newDesigns()}
+       current={local.model.variant.current() ?? "default"}
+       flat={true}
+diff --git a/packages/tui/src/component/prompt/metadata.tsx b/packages/tui/src/component/prompt/metadata.tsx
+index c835e0bf..05599d10 100644
+--- a/packages/tui/src/component/prompt/metadata.tsx
++++ b/packages/tui/src/component/prompt/metadata.tsx
+@@ -1,6 +1,7 @@
+ import { RGBA, TextAttributes, type BoxRenderable } from "@opentui/core"
+ import { useTerminalDimensions } from "../../util/terminal-dimensions"
+ import { createMemo, createSignal, Show } from "solid-js"
++import { GlydName } from "@opencode/util/glyd-name"
+ import { useTheme } from "../../context/theme"
+ import { Locale } from "../../util/locale"
+ import { stringWidth } from "../../util/string-width"
+@@ -33,7 +34,7 @@ export function PromptMetadataRow(props: {
+       auto: props.auto,
+       model: props.model,
+       provider: props.provider,
+-      variant: props.variant,
++      variant: props.variant && GlydName.thinks(props.variant),
+       limit: props.limit?.text,
+     })
+   })
+diff --git a/packages/tui/test/command-selection.test.tsx b/packages/tui/test/command-selection.test.tsx
+index 7f3084ef..c260715d 100644
+--- a/packages/tui/test/command-selection.test.tsx
++++ b/packages/tui/test/command-selection.test.tsx
+@@ -75,7 +75,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     // DialogSelect focuses its filter on a timer; typing earlier is dropped and Enter picks "Default".
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Select variant") &&
++        frame.includes("How much the model thinks") &&
+         frame.includes("low") &&
+         setup.renderer.currentFocusedRenderable instanceof InputRenderable,
+     )
+@@ -84,7 +84,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     setup.mockInput.pressEnter()
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Plan · second model Demo · low") &&
++        frame.includes("Plan · second model Demo · thinks: low") &&
+         setup.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+     )
+     await setup.mockInput.typeText("/review selected input")
+@@ -94,7 +94,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     expect(mutations).toEqual([{ type: "agent", body: { agent: "plan" } }])
+ 
+     // A later local edit must not change the in-flight command's selection.
+-    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · low"))
++    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · thinks: low"))
+     setup.mockInput.pressKey("F7")
+     await waitForFrame(setup, (frame) => frame.includes("high"))
+     agent.resolve(new Response(null, { status: 204 }))
+diff --git a/packages/tui/test/component/dialog-variant.test.tsx b/packages/tui/test/component/dialog-variant.test.tsx
+index fdc46c78..5c9883ac 100644
+--- a/packages/tui/test/component/dialog-variant.test.tsx
++++ b/packages/tui/test/component/dialog-variant.test.tsx
+@@ -11,7 +11,7 @@ test("variant picker can explicitly reset an agent variant", async () => {
+   })
+   expect(setup.local.model.variant.current()).toBe("high")
+   setup.dialog.replace(() => <DialogVariant />)
+-  await setup.waitForFrame((frame) => frame.includes("Select variant") && frame.includes("Default"))
++  await setup.waitForFrame((frame) => frame.includes("How much the model thinks") && frame.includes("Default"))
+   // The dialog paints before its deferred filter focus is ready for typing.
+   if (!(setup.renderer.currentFocusedRenderable instanceof InputRenderable))
+     await once(setup.renderer, CliRenderEvents.FOCUSED_RENDERABLE)

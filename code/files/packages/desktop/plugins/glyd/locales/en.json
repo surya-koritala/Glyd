@@ -42,7 +42,7 @@
   "more.ask": "Download {{model}}?",
   "more.yes": "Download",
   "more.begins": "The download begins",
-  "more.come": "{{here}} of {{all}} GB ({{part}}%)",
+  "more.come": "{{here}} of {{all}} ({{part}}%)",
   "more.stopped": "Stopped. What came is kept.",
   "more.done": "It is on this computer.",
   "more.here": "{{model}} is on this computer",

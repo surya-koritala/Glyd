@@ -304,11 +304,11 @@ exports.add = (ctx, current, moved, plain) => {
 
     // The model that came is loaded, and the conversation goes on with it where the person says so.
     async function use(model) {
-        Toast.Success(I18n.T("more.here", { model }));
-        if (!(await Dialog.ConfirmAsync({ title: I18n.T("more.here", { model }), body: I18n.T("more.use"), confirmLabel: I18n.T("more.take"), cancelLabel: I18n.T("settings.no") }))) {
+        Toast.Success(I18n.T("more.here", { model: called(model) }));
+        if (!(await Dialog.ConfirmAsync({ title: I18n.T("more.here", { model: called(model) }), body: I18n.T("more.use"), confirmLabel: I18n.T("more.take"), cancelLabel: I18n.T("settings.no") }))) {
             return;
         }
-        Toast.Info(I18n.T("line.loading", { model }));
+        Toast.Info(I18n.T("line.loading", { model: called(model) }));
         const loaded = await ask("load", { model });
         if (loaded.trouble) {
             await Dialog.AlertAsync({ title: model, body: loaded.trouble });
@@ -318,7 +318,7 @@ exports.add = (ctx, current, moved, plain) => {
         for (let n = 0; n < 30 && !ended; n++) {
             if (ctx.GetService("Models").List().some((one) => one.providerId === "glyd" && one.modelId === model)) {
                 Composer.SetModel("glyd", model);
-                Toast.Success(I18n.T("more.now", { model }));
+                Toast.Success(I18n.T("more.now", { model: called(model) }));
                 return;
             }
             await task.wait(1);
@@ -451,7 +451,7 @@ exports.add = (ctx, current, moved, plain) => {
     // How far a download is, where there is one.
     function way(mine) {
         const words = {
-            running: () => (mine.all ? I18n.T("more.come", { here: gigabytes(mine.here), all: gigabytes(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
+            running: () => (mine.all ? I18n.T("more.come", { here: amount(mine.here), all: amount(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
             stopped: () => I18n.T("more.stopped"),
             failed: () => mine.trouble,
             done: () => I18n.T("more.done"),
@@ -492,7 +492,13 @@ exports.add = (ctx, current, moved, plain) => {
         }
         return rows;
     }
-    const gigabytes = (bytes) => (bytes / 1e9).toFixed(1);
+    // (as `GlydMore.size` has it)
+    const amount = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
+    // A model that was offered here, in plain words: the program's own list has it only some seconds after it came.
+    const called = (model) => {
+        const one = offered == null ? null : offered.models.find((item) => item.id === model);
+        return one != null && one.title ? one.title : plain({ id: model });
+    };
 
     const anchor = (part, row) => `glyd-${part.id}-${row.key}`;
 
@@ -591,7 +597,7 @@ exports.add = (ctx, current, moved, plain) => {
         rows.push(ui.settingsList({ key: "glyd-first", title: few.title }, first().concat(lines(few), [speed()])));
         rows.push(mine());
         const coming = offered != null && offered.download != null && offered.download.state !== "done" ? offered.download : null;
-        const more = { id: "get", anchor: "glyd-get", title: I18n.T("more.title"), text: coming != null ? `${coming.model}: ${way(coming)}` : I18n.T("more.text"), rows: downloads };
+        const more = { id: "get", anchor: "glyd-get", title: I18n.T("more.title"), text: coming != null ? `${called(coming.model)}: ${way(coming)}` : I18n.T("more.text"), rows: downloads };
         rows.push(group(more, target, target === "glyd-get"));
         rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));
         const groups = now.parts
