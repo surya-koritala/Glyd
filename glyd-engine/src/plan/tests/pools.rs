@@ -430,7 +430,7 @@ fn the_kv_flag_is_the_variable_and_the_plan_says_why_not() {
     assert!(v["launch"]["serve"].as_str().unwrap().contains(" --kv lossless") && v["launch"]["helm"].as_str().unwrap().contains(r#""--kv","lossless""#), "{v}");
     let v = said(&words("1", &["--kv", "lossless", "--context", "32768"]));
     let why = v["kv_lossless"]["why"].as_str().unwrap();
-    assert_eq!((&v["kv_format"], why), (&"bf16".into(), "it would save no memory with 32768 tokens of context and one request at a time"));
+    assert_eq!((&v["kv_format"], why), (&"bf16".into(), "with a chat length of 32,768 tokens and one request at a time it saves no memory"));
     assert!(said(&words("8", &[]))["kv_lossless"].is_null() && !said(&words("8", &[]))["launch"]["serve"].as_str().unwrap().contains("--kv"));
 }
 

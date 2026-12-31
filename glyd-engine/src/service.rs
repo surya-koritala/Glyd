@@ -4563,10 +4563,17 @@ impl Towards {
             o.insert("of".into(), kept.path().display().to_string().into());
         }
         // (until its answer is here, and the change with it known; no longer than the program waits for it)
-        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save");
+        // (a choice of what `glyd tune` found is written by that, as long as it takes; a look at how far it is changes nothing)
+        let chosen = v["do"] == "try" && v["answer"].as_str().is_some_and(|a| a != "stop");
+        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save" || chosen);
         let _made = asker.map(|c| {
             let mut c = Stream::Plain(c);
-            kept.changing(move || client_left(&mut c))
+            let left = move || client_left(&mut c);
+            if chosen {
+                kept.choosing(left)
+            } else {
+                kept.changing(left)
+            }
         });
         let body = v.to_string();
         let auth = control_auth(&self.secret, self.port, "POST", SETTINGS, &body, now_secs());
@@ -7286,7 +7293,8 @@ pub(crate) mod tests {
             // (compressed, a token of the chats takes three quarters; for two requests hardly less than it did, and for one alone not less)
             let asked = spec.own.flags.iter().any(|(f, v)| f == "kv" && v.as_deref() == Some("lossless"));
             let packs = asked && users > 1;
-            let why = (!packs).then(|| format!("it would save no memory with {context} tokens of context and one request at a time"));
+            let why = (!packs)
+                .then(|| format!("with a chat length of {} tokens and one request at a time it saves no memory", crate::term::grouped(context as usize)));
             Some(serde_json::json!({
                 "model_context": 65_536, "degrade": {"loads": context >= 512, "context": context, "steps": []}, "context": context, "level": "wren",
                 "kv_bytes": context * users * match (packs, users) { (true, 2) => 9_800, (true, _) => 7_500, _ => 10_000 }, "kv_lossless": asked.then(|| serde_json::json!({"taken": packs, "why": why})),
@@ -10747,6 +10755,16 @@ mod way_tests {
     /// in the meantime is asked about after it. Where the service breaks off, or the program that asked has gone while it hangs, the file is looked at again.
     #[test]
     fn a_saved_change_is_not_asked_about_while_it_is_made() {
+        silent_while_it_is_made(serde_json::json!({"do": "save"}));
+    }
+
+    /// The same of the button that finds the best settings: `glyd tune` writes what the person chose, and it is theirs once the answer is here.
+    #[test]
+    fn a_choice_of_what_was_tried_is_not_asked_about_while_it_is_made() {
+        silent_while_it_is_made(serde_json::json!({"do": "try", "model": "a/x", "answer": "1"}));
+    }
+
+    fn silent_while_it_is_made(asked: serde_json::Value) {
         let d = std::env::temp_dir().join(format!("glyd-way-{}-{}", std::process::id(), random_hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         let (file, l) = (d.join("config.toml"), TcpListener::bind("127.0.0.1:0").unwrap());
@@ -10787,7 +10805,11 @@ mod way_tests {
         };
         let said = |s: TcpStream| serde_json::from_str::<serde_json::Value>(text_of(s).rsplit("\r\n\r\n").next().unwrap()).unwrap_or_default();
         let key = said(send(SCREEN, "", "{}"))["key"].as_str().unwrap().to_string();
-        let save = |text: &str| send(SETTINGS, &key, &serde_json::json!({"do": "save", "value": text}).to_string());
+        let save = |text: &str| {
+            let mut v = asked.clone();
+            v["value"] = text.into();
+            send(SETTINGS, &key, &v.to_string())
+        };
         let look = || {
             let v = said(send(SETTINGS, &key, "{\"do\":\"file\"}"));
             (v["changed"].as_bool().unwrap(), v["lines"].clone())

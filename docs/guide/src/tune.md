@@ -16,7 +16,8 @@ shows what it found, and writes only what you choose. You can stop it at any tim
 
 - Guessing words ahead (drafting) and not guessing.
 - The chat lengths that change where the model's parts are kept: a shorter chat can leave room for more of the model on the graphics card.
-- Four places for people where your settings have fewer, as some models guess nothing on a server of one place.
+- Four places for people where your settings have fewer, as some models guess nothing on a server of one place. Models with short convolutions and no experts guess
+  ahead on one place too.
 - The memory of the chats compressed (`--kv lossless`), where the plan says that the chat is longer for it. The answers are the same, and nothing is guessed ahead with it.
 - With `--for many`, how many people are answered at once.
 

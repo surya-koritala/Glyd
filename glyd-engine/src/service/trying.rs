@@ -97,7 +97,8 @@ impl Trying {
         let to = self.answers.take().filter(|_| there).ok_or("there is no such choice")?;
         let sent = { to }.write_all(format!("{n}\n").as_bytes());
         sent.map_err(|e| format!("glyd tune does not take the answer: {e}"))?;
-        let until = Instant::now() + Duration::from_secs(60);
+        // (it has only the file to write; the request that brought the answer waits longer than this)
+        let until = Instant::now() + Duration::from_secs(600);
         while !self.over() {
             if Instant::now() > until {
                 return Err("glyd tune took the answer and did not end".into());

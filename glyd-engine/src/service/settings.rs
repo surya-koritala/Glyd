@@ -805,7 +805,7 @@ impl Server {
                 _ if thinks_not => Some("This model does not think.".to_string()),
                 _ if undrafted => Some("The model does not draft while its chat memory is compressed.".to_string()),
                 // (one that is on may be turned off)
-                _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("Not with this model: {why}.")),
+                _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("It cannot be turned on: {why}.")),
                 _ if models.place.is_none() => Some("Glyd was started without a settings file (--config none): nothing can be kept.".to_string()),
                 _ if copies(spec.as_ref()) && r.of_the_model() => Some("Several copies of this model run (replicas in the file): change it there.".to_string()),
                 _ => None,
@@ -823,7 +823,7 @@ impl Server {
             let words = r.words_of();
             let text = match packed.as_ref().filter(|_| r.key == "kv") {
                 Some(Ok(saves)) => format!("{} {saves}", r.text),
-                Some(Err(why)) if packs => format!("{} It is not used with this model: {why}.", r.text),
+                Some(Err(why)) if packs => format!("{} It does nothing now: {why}.", r.text),
                 _ => r.text.to_string(),
             };
             Some(json!({
@@ -921,7 +921,7 @@ impl Server {
         let mut more = String::new();
         if let ("kv", Some("lossless")) = (row.key, value) {
             match self.packed(new) {
-                Some(Err(why)) => return Err(format!("Chat memory is not compressed with this model: {why}.").into()),
+                Some(Err(why)) => return Err(format!("Chat memory cannot be compressed: {why}.").into()),
                 Some(Ok(saves)) => more = format!(" {saves}"),
                 None => {}
             }
@@ -1166,16 +1166,17 @@ impl Server {
         json!({"context": context, "users": users})
     }
 
-    /// The settings file as `glyd tune` wrote it at the person's word, whose words are `words`: it holds from the next load on. `wrote`: the text it was to write, of the one that the
-    /// person knows; where the file has another, nothing of it is taken, and their window shows them what is new. `held`: their window holds the file.
+    /// The settings file as `glyd tune` wrote it at the person's word, whose words are `words`: it holds from the next load on. `wrote`: that text, of the one that the person knows with
+    /// their choice in it. It is what is theirs and what is taken; where the file has another by now, what another program put there is not, and their window asks them about that alone.
+    /// `held`: their window holds the file.
     pub(super) fn read_again(&self, v: &Value, words: &str, wrote: &str, held: bool) -> Result<Value, No> {
         let old = self.models();
         let place = old.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
-        let text = std::fs::read_to_string(&place).map_err(|e| format!("{}: {e}", crate::os::tilde(&place)))?;
-        if text != wrote {
-            return Err(No::new(409, "Your settings file has another change beside your choice: say first whether to keep it. It holds once you have."));
+        let mut words = words.to_string();
+        if !held && std::fs::read_to_string(&place).is_ok_and(|now| now != wrote) {
+            words.push_str(" Another program changed the file meanwhile: that part holds once Glyd is started again.");
         }
-        let mut new = old.with_file(crate::config::File::parse(&text, &place)?);
+        let mut new = old.with_file(crate::config::File::parse(wrote, &place)?);
         if new.agent {
             new.for_an_agent();
         }
@@ -1185,7 +1186,7 @@ impl Server {
         self.pool.take_settings(&|key| models.own(key, &ident), None);
         let name = v["model"].as_str().unwrap_or("");
         self.pool.events.emit("settings", "tune", name, json!({}));
-        Ok(json!({"object": "glyd.settings.saved", "file": held.then_some(text), "again": true, "words": words}))
+        Ok(json!({"object": "glyd.settings.saved", "file": held.then_some(wrote), "again": true, "words": words}))
     }
 
     fn save_setting(&self, v: &Value) -> Result<Value, No> {
@@ -1543,10 +1544,10 @@ mod tests {
         let set = |key: &str, value: &str| ask(addr, json!({"do": "save", "model": "a/x", "key": key, "value": value}));
         // one request at a time: nothing is saved, and it cannot be turned on
         let r = shown("kv");
-        let why_not = "it would save no memory with 8192 tokens of context and one request at a time.";
-        assert_eq!((&r["shown"], &r["held"]), (&json!("Off"), &json!(format!("Not with this model: {why_not}"))), "{r}");
+        let why_not = "with a chat length of 8,192 tokens and one request at a time it saves no memory.";
+        assert_eq!((&r["shown"], &r["held"]), (&json!("Off"), &json!(format!("It cannot be turned on: {why_not}"))), "{r}");
         let (code, v) = set("kv", "lossless");
-        assert_eq!((code, why(&v).to_string(), kept.text().as_str()), (422, format!("Chat memory is not compressed with this model: {why_not}"), ""));
+        assert_eq!((code, why(&v).to_string(), kept.text().as_str()), (422, format!("Chat memory cannot be compressed: {why_not}"), ""));
         // two: next to nothing, said, and it may be turned on all the same
         assert_eq!(set("users", "2").0, 200);
         let r = shown("kv");
@@ -1568,7 +1569,7 @@ mod tests {
         // back to one request: it is on, is not used, and can be turned off
         assert_eq!(set("users", "1").0, 200);
         let r = shown("kv");
-        assert!(r["held"].is_null() && r["text"].as_str().unwrap().contains("It is not used with this model: it would save no memory"), "{r}");
+        assert!(r["held"].is_null() && r["text"].as_str().unwrap().contains("It does nothing now: with a chat length of"), "{r}");
         assert_eq!((shown("no_draft")["held"].clone(), set("kv", "bf16").0), (Value::Null, 200));
     }
 
@@ -1775,7 +1776,8 @@ mod tests {
         assert!(stand_in("temperature = 1.5\n").is_some());
         let known = crate::own_settings::sum_of(&kept.text());
         let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": known}));
-        assert!(code == 409 && why(&v).contains("another change beside your choice"), "{v}");
+        assert_eq!((code, v["words"].as_str()), (200, Some("Written for a/x")), "{v}");
+        assert_eq!(kept.text(), format!("{}temperature = 1.5\n", v["file"].as_str().unwrap()));
         let row = |key: &str| ROWS.iter().find(|r| r.key == key).unwrap();
         assert_eq!(stands(&sv.models(), "a/x", row("temperature"), None).0, None);
         // (stopped, nothing is there to answer)
