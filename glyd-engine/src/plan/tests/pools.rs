@@ -575,14 +575,14 @@ fn pools_hold(
     Some(blocks.iter().zip(&sr.covers).all(|(&b, &c)| b >= ctx.div_ceil(c)))
 }
 
-/// The same promise on the dynamic route (`size_dynamic`), which a lossless release and a GGUF as the file has it take: Qwen4's release for a server whose GPU has the weights and not every user's whole context.
-/// Where its users did not fit, one was planned as a run holds it, without the copies of its states that a server keeps, and `serve` refused after the load (its file on an L4 at 32,768 tokens, 2026-12-30).
+/// The same promise on the dynamic route (`size_dynamic`), which a lossless release takes: Qwen4's release for a server whose GPU has the weights and not every user's whole context.
+/// Where its users did not fit, one was planned as a run holds it, without the copies of its states that a server makes, and `serve` refused after the load (a file of the family on an L4 at 32,768 tokens, 2026-12-30).
 #[test]
 fn the_dynamic_routes_pools_hold_the_context_of_the_users_it_plans() {
     let (config, table) = recorded_release("Qwen4-35B-A3B");
     let c = mc(&config);
     let mut lows = std::collections::HashMap::new();
-    let (mut held, mut fewer, mut without) = (0, 0, 0);
+    let (mut held, mut fewer, mut without, mut less) = (0, 0, 0, 0);
     for users in ["1", "4"] {
         for context in ["16384", "32768"] {
             let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--users", users, "--context", context]);
@@ -599,10 +599,15 @@ fn the_dynamic_routes_pools_hold_the_context_of_the_users_it_plans() {
                 assert!(pools_hold(&mut lows, &c, p.users, p.kv, p.context, p.chunk).expect("no window"), "{what}");
                 held += 1;
                 fewer += usize::from(p.users.to_string() != users);
+                // (a context comes before the copies of states that save reading a prompt again: fewer of them only where all leave no user a whole one)
+                let sr = crate::dynamic::SeqRoom::of(&lows[&(p.context + p.chunk + 16)], p.context, p.chunk);
+                let (copies, most) = (sr.copies(p.users, p.kv), sr.copies(1, u64::MAX));
+                assert!(copies == most || copies < most && p.users == 1 && p.kv < sr.least_bytes(1), "{what}: {copies} copies of {most}");
+                less += usize::from(copies < most);
             }
         }
     }
-    assert!(held > 20 && fewer > 0 && without > 20, "{held} plans, {fewer} of them of fewer users, {without} without");
+    assert!(held > 20 && fewer > 0 && without > 20 && less > 0, "{held} plans, {fewer} of them of fewer users, {less} with fewer copies, {without} without");
 }
 
 /// #1076: a server's users share pools of one context (`Needs::fewer`), and the engine holds every user's states beside them. Qwen4's release on an L4

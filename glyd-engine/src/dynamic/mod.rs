@@ -2685,6 +2685,8 @@ pub struct Dyn {
     /// A served, paged model with recurrent states: the states kept at block boundaries by the names of the blocks ending there, for any request that begins the same
     /// way (src/dynamic/snaps.rs). `every` 0: none.
     named: snaps::Snaps,
+    /// How many it was made with room for (`Dyn::snap_room`); None before it was made.
+    pool_copies: Option<usize>,
     /// Where each sequence's states are while guessed tokens ride in the steps (src/dynamic/places.rs): none for a model without states, or whose drafts do not ride.
     places: places::Places,
     /// The rows each sequence holds beside its states, where those are written now and then (src/dynamic/held_rows.rs): none where they are written at every step.
@@ -4324,6 +4326,7 @@ impl Dyn {
             seq: 0,
             snaps: Vec::new(),
             named: snaps::Snaps::none(),
+            pool_copies: None,
             places: places::Places::default(),
             held: held_rows::Held::default(),
             follows: None,
