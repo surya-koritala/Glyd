@@ -268,8 +268,8 @@ The releases up to v0.43.0 do not have it.
   where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
   panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
 - **With the background service.** Glyd Code shares one copy of the model with your other apps. The model gets the same chat length as in a service of Glyd Code's own, and stays in memory
-  while a window is open. Where the background service stops in the meantime, your next message starts a service of the window's own and goes on there, which takes as long as the model needs
-  to load; an answer that was cut off is not finished. Glyd Code opens on a service of its own where the background service is another version of Glyd, and says so.
+  while a window is open. Where the background service stops in the meantime, the window starts a service of its own and goes on there, which takes as long as the model needs to load; Glyd Code
+  asks again for an answer that was cut off. Glyd Code opens on a service of its own where the background service is another version of Glyd, and says so.
 - **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
   an agent best first, and asks which. Where there is none, it offers the largest recent model of Glyd's catalog that runs well here and comes within an hour
   over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes on your connection. Where that is more than about
