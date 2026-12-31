@@ -1435,8 +1435,8 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
         Default::default()
     };
     // (the license a downloaded model's card states, #243: its name, null where the card states none; null for the whole where no card is here)
-    let endpoint = crate::hub::endpoint();
-    let license_json = |l: &Local| l.license.as_ref().map_or("null".to_string(), |x| x.json(&l.repo, &endpoint).to_string());
+    let address = crate::hub::Address::of_the_environment();
+    let license_json = |l: &Local| l.license.as_ref().map_or("null".to_string(), |x| x.json(&l.repo, &address).to_string());
     if a.has("json") {
         let mut items: Vec<String> = local
             .iter()
@@ -1650,7 +1650,7 @@ fn pull_decoded(arg: &str, repo: &str, cache: &Path, log: &dyn Fn(&str)) -> Resu
     let name = crate::gguf::split_quant(repo).0;
     if !said.get() {
         if let Some(l) = card_license(&cache.join(dir_of_repo(name))) {
-            log(&crate::license::line(name, &l, &crate::hub::endpoint()));
+            log(&crate::license::line(name, &l, &crate::hub::Address::of_the_environment()));
         }
     }
     Ok(Some(line))
@@ -2418,7 +2418,7 @@ mod tests {
         assert_eq!(said("org/other").as_deref(), Some("nvidia-open-model-license"));
         assert_eq!(said("org/none").as_deref(), Some(crate::license::NONE));
         assert_eq!(said("org/old"), None, "no card here: not known, and nothing made up");
-        let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", "https://huggingface.co");
+        let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", &"https://huggingface.co".into());
         assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("apache-2.0"), Some("https://huggingface.co/org/stated")));
         assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
         assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);

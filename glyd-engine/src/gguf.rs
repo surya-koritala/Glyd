@@ -1933,7 +1933,7 @@ fn resolve_in(
         })?;
     // (the snapshot is the repo's by name from here on: `Hub::pin`, which a lookup with no network finds it by)
     hub.pin(&remote).map_err(Refusal::from)?;
-    log(&crate::license::line(path, &remote.license, hub.endpoint()));
+    log(&crate::license::line(path, &remote.license, &hub.address()));
     made(&snap.join(pick), Some(path))
 }
 

@@ -5486,7 +5486,7 @@ pub fn fetch(a: &Args) -> i32 {
         store::download(&hub, &remote, &wanted, model, &ui)?;
         // (the model's license as the Hub states it, with its card's link: said by every pull, and by a download's end where it fetched something, #243)
         if !fetched {
-            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, &hub.address()));
         }
         Ok(())
     })();

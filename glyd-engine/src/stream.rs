@@ -729,7 +729,7 @@ fn open_repo(root: &Path, plan: (Hub, Remote, Vec<Entry>), name: &str, others: O
     let (hub, remote, wanted) = plan;
     let listed = |e: &Entry| Listed { path: e.path.clone(), size: e.size };
     let (weights, small): (Vec<_>, Vec<_>) = wanted.iter().map(listed).partition(|f| f.path.ends_with(".safetensors"));
-    let license = crate::license::line(&remote.repo, &remote.license, hub.endpoint());
+    let license = crate::license::line(&remote.repo, &remote.license, &hub.address());
     let stem = crate::levels::short_name(&remote.repo);
     let dir = open_in(root, Place::Hub { hub, remote, at: Mutex::new(HashMap::new()) }, name, &stem, small, weights, others)?;
     ui.borrow_mut().line(&license);

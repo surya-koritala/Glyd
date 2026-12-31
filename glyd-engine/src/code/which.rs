@@ -1234,8 +1234,8 @@ fn unread(manifest: &Manifest, command: &str) -> Option<String> {
         // (the catalog's models are there for everybody: what is refused is a token that the Hub does not accept)
         Err(crate::hub::HubError::Denied(401)) if hub.has_token() => Some(crate::hub::token_refused()),
         // (and a mirror, or a company's own Hub, that gives none of them)
-        Err(crate::hub::HubError::Denied(_)) if crate::hub::named(hub.endpoint()).contains("HF_ENDPOINT") => {
-            Some(format!("{} gives none. Check that address, or take HF_ENDPOINT out of the environment", crate::hub::named(hub.endpoint())))
+        Err(crate::hub::HubError::Denied(_)) if hub.address().is_another() => {
+            Some(format!("{} gives none. Check that address, or take HF_ENDPOINT out of the environment", hub.address().named()))
         }
         Ok(_) | Err(crate::hub::HubError::Denied(_)) => None,
         Err(crate::hub::HubError::Busy(s)) => again(s),

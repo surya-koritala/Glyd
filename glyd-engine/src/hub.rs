@@ -379,14 +379,6 @@ pub fn token_refused() -> String {
     format!("Hugging Face doesn't accept your token. {}", another_token())
 }
 
-/// The Hub that is asked, in words: a mirror, or a company's own, by its address.
-pub fn named(endpoint: &str) -> String {
-    match endpoint.trim_end_matches('/') {
-        THE_HUB => "the Hugging Face Hub".to_string(),
-        other => format!("the Hub at {} (HF_ENDPOINT)", crate::net::shown(other)),
-    }
-}
-
 /// Whether a variable is switched on the way the Hub's own tools read one.
 fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True" | "yes"))
@@ -399,6 +391,43 @@ pub fn offline() -> bool {
 }
 
 const THE_HUB: &str = "https://huggingface.co";
+
+/// A Hub's address as it goes into words, a log or an answer: without the name and the password that it may have before its host. What is said of a Hub takes this and not the address that
+/// is asked (`Hub::endpoint`), which has them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Address(String);
+
+impl From<&str> for Address {
+    fn from(endpoint: &str) -> Address {
+        Address(plain(endpoint).trim_end_matches('/').to_string())
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Address {
+    /// That of the Hub that the environment names.
+    pub fn of_the_environment() -> Address {
+        endpoint().as_str().into()
+    }
+
+    /// Whether it is a mirror, or a company's own, that HF_ENDPOINT names.
+    pub fn is_another(&self) -> bool {
+        self.0 != THE_HUB
+    }
+
+    /// The Hub in words.
+    pub fn named(&self) -> String {
+        match self.is_another() {
+            true => format!("the Hub at {self} (HF_ENDPOINT)"),
+            false => "the Hugging Face Hub".to_string(),
+        }
+    }
+}
 
 /// The Hub's address: HF_ENDPOINT (a mirror) where it is set, else huggingface.co.
 pub fn endpoint() -> String {
@@ -921,8 +950,8 @@ impl<S: Answers> Hub<S> {
     }
 
     fn json(&self, url: &str) -> Res<Value> {
-        let text = self.said(url, url, 64 << 20)?;
-        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+        let text = self.said(url, &plain(url), 64 << 20)?;
+        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{}: {e}", plain(url))))
     }
 
     /// The text at `url`, which an error calls `name`.
@@ -1013,8 +1042,14 @@ impl<S: Answers> Hub<S> {
         Ok(v.get("name").and_then(Value::as_str).unwrap_or("").to_string())
     }
 
+    /// The address that is asked, for requests alone: it may have a password in it (`address`).
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The address for words.
+    pub fn address(&self) -> Address {
+        self.endpoint.as_str().into()
     }
 
     /// Where the files of `remote` are in the cache.

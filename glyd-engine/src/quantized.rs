@@ -2591,7 +2591,7 @@ fn resolve_in(
     // (the snapshot named by its revision once every file is in, so that a later run, offline too, finds it)
     hub.pin(&remote).map_err(Refusal::from)?;
     if need > 0 {
-        log(&crate::license::line(path, &remote.license, hub.endpoint()));
+        log(&crate::license::line(path, &remote.license, &hub.address()));
     }
     local(&snap, path)
 }

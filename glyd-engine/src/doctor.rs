@@ -260,7 +260,7 @@ impl Facts {
         let (hub_dir, cache) = (hub::hub_cache(), store::cache_root());
         let (hub_models, packed_models) = cached_models(&hub_dir, &store::packed_root());
         let h = hub::Hub::from_env();
-        let endpoint = crate::net::shown(h.endpoint());
+        let endpoint = h.address().to_string();
         let hub_state = if let Some(by) = crate::net::offline() {
             HubState::Offline(by)
         } else {
@@ -1373,7 +1373,7 @@ mod tests {
         let env = |k: &str| (k == "HTTPS_PROXY").then(|| "http://alice:s3cr3t@proxy.corp:3128".to_string());
         f.network.proxy = crate::net::route_with("https://huggingface.co", &env).map(|v| v.map(|v| (v.var.to_string(), v.shown)));
         f.network.ca.push(("SSL_CERT_FILE /etc/corp/ca.pem".into(), 2));
-        f.hub = HubState::Reachable(crate::net::shown("https://bob:hunter2@mirror.corp/hf"));
+        f.hub = HubState::Reachable(hub::Address::from("https://bob:hunter2@mirror.corp/hf").to_string());
         let cs = checks(&f);
         let (words, code) = text(&cs);
         assert_eq!(code, 0, "{words}");

@@ -6,6 +6,7 @@
 //! states none, that is what is said: no name of Glyd's own is put in its place. The release's LICENSE, use policy and NOTICE files are downloaded with it
 //! and copied into every directory Glyd makes of it (a pack, a decoded copy, its saved experts, its hummingbird directory), which `glyd rm` takes out whole.
 
+use crate::hub::Address;
 use glyd_gpu::json::Value;
 use std::path::Path;
 
@@ -68,30 +69,30 @@ impl License {
         self.named().unwrap_or(NONE)
     }
 
-    /// Where the card says the text is, as a link: a link as it is, a file of the repo (`LICENSE`) as that file's page on the Hub at `endpoint`.
-    pub fn link_of(&self, repo: &str, endpoint: &str) -> Option<String> {
+    /// Where the card says the text is, as a link: a link as it is, a file of the repo (`LICENSE`) as that file's page on the Hub at `address`.
+    pub fn link_of(&self, repo: &str, address: &Address) -> Option<String> {
         let l = self.link.as_deref()?;
         if l.starts_with("http://") || l.starts_with("https://") {
             return Some(l.to_string());
         }
-        Some(format!("{}/blob/main/{}", card_url(repo, endpoint), l.trim_start_matches("./").trim_start_matches('/')))
+        Some(format!("{}/blob/main/{}", card_url(repo, address), l.trim_start_matches("./").trim_start_matches('/')))
     }
 
     /// The license as the service's answers and `glyd ls --json` give it: `name` (null where the Hub states none), the card's `license` as `id`, `link`
     /// and the model card's address, `card`.
-    pub fn json(&self, repo: &str, endpoint: &str) -> serde_json::Value {
-        serde_json::json!({"name": self.named(), "id": self.id, "link": self.link_of(repo, endpoint), "card": card_url(repo, endpoint)})
+    pub fn json(&self, repo: &str, address: &Address) -> serde_json::Value {
+        serde_json::json!({"name": self.named(), "id": self.id, "link": self.link_of(repo, address), "card": card_url(repo, address)})
     }
 }
 
-/// The model card's page of `repo` on the Hub at `endpoint`.
-pub fn card_url(repo: &str, endpoint: &str) -> String {
-    format!("{}/{repo}", endpoint.trim_end_matches('/'))
+/// The model card's page of `repo` on the Hub at `address`.
+pub fn card_url(repo: &str, address: &Address) -> String {
+    format!("{address}/{repo}")
 }
 
 /// The one line that says a model's license: its name as the Hub states it (or that it states none) and the model card's link.
-pub fn line(repo: &str, license: &License, endpoint: &str) -> String {
-    format!("License: {}. Model card: {}", license.said(), card_url(repo, endpoint))
+pub fn line(repo: &str, license: &License, address: &Address) -> String {
+    format!("License: {}. Model card: {}", license.said(), card_url(repo, address))
 }
 
 /// The front matter of a model card (`---` lines around YAML at its top): each top-level key with its value, a scalar as written without its quotes, a
@@ -199,12 +200,12 @@ mod tests {
             r#"{"cardData": {"license": "apache-2.0", "license_link": "https://huggingface.co/Qwen/Qwen3-8B/blob/main/LICENSE"}, "tags": ["license:apache-2.0"]}"#,
         );
         assert_eq!(qwen.named(), Some("apache-2.0"));
-        assert_eq!(line("Qwen/Qwen3-8B", &qwen, "https://huggingface.co"), "License: apache-2.0. Model card: https://huggingface.co/Qwen/Qwen3-8B");
+        assert_eq!(line("Qwen/Qwen3-8B", &qwen, &"https://huggingface.co".into()), "License: apache-2.0. Model card: https://huggingface.co/Qwen/Qwen3-8B");
         let nv = hub(
             r#"{"cardData": {"license": "other", "license_name": "nvidia-open-model-license", "license_link": "https://www.nvidia.com/x/"}, "tags": ["license:other"]}"#,
         );
         assert_eq!((nv.said(), nv.id.as_deref()), ("nvidia-open-model-license", Some("other")));
-        assert_eq!(nv.link_of("nvidia/m", "https://huggingface.co").as_deref(), Some("https://www.nvidia.com/x/"));
+        assert_eq!(nv.link_of("nvidia/m", &"https://huggingface.co".into()).as_deref(), Some("https://www.nvidia.com/x/"));
         // (an `other` license the card gives no name: what the Hub states, `other`)
         assert_eq!(hub(r#"{"cardData": {"license": "other"}}"#).said(), "other");
         // (no `license` on the card: the Hub's tag of it; a list of licenses, all of them)
@@ -214,17 +215,17 @@ mod tests {
         for none in [r#"{"cardData": {"language": ["en"]}, "tags": ["text-generation"]}"#, r#"{"id": "org/m"}"#, r#"{"cardData": {"license": ""}}"#] {
             let l = hub(none);
             assert_eq!((l.named(), l.said()), (None, NONE), "{none}");
-            assert_eq!(line("org/m", &l, "https://huggingface.co/"), "License: no license stated on the Hub. Model card: https://huggingface.co/org/m");
+            assert_eq!(line("org/m", &l, &"https://huggingface.co/".into()), "License: no license stated on the Hub. Model card: https://huggingface.co/org/m");
         }
         // (a file of the repo named as the link: its page on the Hub, a mirror's where the Hub is one)
         let rel = License { id: Some("llama3.2".into()), name: None, link: Some("LICENSE.txt".into()) };
         assert_eq!(
-            rel.link_of("meta-llama/Llama-3.2-1B", "https://hf-mirror.example").as_deref(),
+            rel.link_of("meta-llama/Llama-3.2-1B", &"https://hf-mirror.example".into()).as_deref(),
             Some("https://hf-mirror.example/meta-llama/Llama-3.2-1B/blob/main/LICENSE.txt")
         );
-        let j = rel.json("meta-llama/Llama-3.2-1B", "https://huggingface.co");
+        let j = rel.json("meta-llama/Llama-3.2-1B", &"https://huggingface.co".into());
         assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("llama3.2"), Some("https://huggingface.co/meta-llama/Llama-3.2-1B")));
-        assert!(License::default().json("a/b", "https://huggingface.co")["name"].is_null());
+        assert!(License::default().json("a/b", &"https://huggingface.co".into())["name"].is_null());
     }
 
     /// The card's front matter is what the Hub reads its `cardData` from: the same license read from a downloaded README.md, with quotes, lists, comments

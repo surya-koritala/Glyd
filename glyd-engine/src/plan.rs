@@ -3836,10 +3836,8 @@ fn memo_file(root: &std::path::Path, model: &str, level: &str, gpu: &str) -> std
 }
 
 fn memo_under(root: &std::path::Path, repo: &str, level: &str, gpu: &str) -> std::path::PathBuf {
-    let slug: String = format!("{}-{level}-{gpu}", crate::cli::short_name(repo))
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
-        .collect();
+    let slug: String =
+        format!("{}-{level}-{gpu}", crate::cli::short_name(repo)).chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' }).collect();
     root.join("plans").join(format!("{slug}.json"))
 }
 
