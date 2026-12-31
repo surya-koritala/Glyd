@@ -1,0 +1,3 @@
+- `glyd code` asks about a first model as soon as the one it offers is known to run well here, as `glyd` does. `m` shows the others, which are looked at meanwhile.
+- Where the Hugging Face Hub takes no more requests from a connection for a while, does not answer, or cannot be reached, `glyd` and `glyd code` offer what they know by then, or say what is wrong and when to try again. Before, they said that no model fits, or to check the network, or waited.
+- A model that is downloaded after the first question of `glyd` is the one that the Hub has at that moment. Before, it could be as it was up to ten minutes earlier.

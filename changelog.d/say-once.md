@@ -1,0 +1,1 @@
+- A chat at the terminal no longer has a line of the engine's start behind its prompt, for models that keep a state for each guess (LFM3).

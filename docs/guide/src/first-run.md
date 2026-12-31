@@ -29,9 +29,9 @@ On the CPU of an Apple M1 Max that model (its Q4_K_M file, decoded and held as b
 ## With no name
 
 `glyd run` by itself opens a chat with the model of the last time. The first time it takes the model that is on this computer already, and asks which where several run here.
-Where there is none, it offers the largest recent one of Glyd's catalog that runs well here, with its licence and size, and about how long the download takes on your
-connection. Where that is more than about five minutes, a small one that is ready sooner is offered beside it: Enter takes the first, `2` the small one, `n` neither. Nothing
-is downloaded before you say so, but for one thing: to see how fast the connection is, up to 64 MB of the model's file are read, for two seconds at most, and none of it is kept.
+Where there is none, it offers the largest recent one of Glyd's catalog that runs well here and comes within an hour over a line of 100 Mbit/s, with its licence and size, and
+about how long the download takes over such a line. It asks as soon as that one is known, and looks at the others meanwhile: `m` lists them, each with its size and how it runs here.
+Nothing is downloaded before you say so.
 
 When the model is ready, its page opens in your browser, and the same chat is in the terminal. `--no-open` leaves the browser alone; over SSH, and on a computer with no
 screen, no browser is opened. Where nobody is at the terminal (a script, a pipe) nothing is asked and nothing is downloaded, and the last line says what to type.

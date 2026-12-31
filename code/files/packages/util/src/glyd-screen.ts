@@ -59,7 +59,7 @@ export async function settings(asked: Readonly<Record<string, unknown>>): Promis
   try {
     // (what fits is planned anew, some seconds for each look)
     const answer = await ask(screen.url, screen.pass, apply(decode, decoder, [screen.key]), write(asked), 600_000)
-    const text = await apply(body, answer, [])
+    const text = (await apply(body, answer, [])) as string
     let said: any
     try {
       said = read(text)

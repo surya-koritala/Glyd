@@ -26,7 +26,7 @@ test("the server's own page alone asks for Glyd's settings", async () => {
     { "x-glyd-page": word, host },
     { "x-glyd-page": word, origin: page.origin },
   ])
-    expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+    expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Your browser showed an old copy of this page. Reload the page to see Glyd's settings." })
   expect(await GlydSettings.call(page, "shutdown", {}, ask)).toEqual({ trouble: "Glyd's settings have no shutdown." })
   expect(asked).toHaveLength(1)
 })
@@ -73,5 +73,5 @@ test("the page's download is one at a time, goes on by itself and says how far i
   expect((await listed()).download.state).toBe("done")
   expect(await GlydSettings.downloads(() => undefined, from)("pull", { model: one.id })).toEqual({ trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." })
   // (no plugin of the page begins one)
-  expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+  expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Your browser showed an old copy of this page. Reload the page to see Glyd's settings." })
 })

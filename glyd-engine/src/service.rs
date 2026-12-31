@@ -1135,14 +1135,21 @@ pub fn spec_of(name: &str, manifest: &Manifest, local: &[models::Local]) -> Resu
     }
     // downloaded: the repo itself (a level of it is packed here), or, where that is not here, its pre-packed repo at the level, which is then the model served (by its own name: it is what is here)
     let packed = level.as_deref().and_then(crate::levels::by_name).filter(|l| l.layout.is_some()).map(|l| crate::levels::packed_repo(&repo, l.name));
-    let here = |r: &str| local.iter().any(|m| m.repo == r);
+    let here = |r: &str| local.iter().any(|m| m.repo == r && m.part.is_none());
+    let part = |r: &str| local.iter().filter(|m| m.repo == r).find_map(|m| m.part.as_ref());
     let arg = if here(&repo) {
         match &level {
             Some(l) => format!("{repo}:{l}"),
             None => repo,
         }
-    } else if let Some(p) = packed.filter(|p| here(p)) {
+    } else if let Some(p) = packed.clone().filter(|p| here(p)) {
         p
+    } else if let Some(p) = part(&repo).or_else(|| packed.and_then(|p| part(&p))) {
+        // (a name that says which of a repo's files or which level is the command's as it is)
+        let said = level.is_some() || crate::gguf::split_quant(name).1.is_some();
+        let rest = if said { Some(name.to_string()) } else { p.rest.clone() };
+        let way = rest.map_or(crate::hub::AGAIN.to_string(), |n| format!("glyd pull {n}"));
+        return Err(not_found(format!("{name} isn't fully downloaded. To download the rest: {way}")));
     } else {
         return Err(not_found(format!("{name} is not downloaded: glyd pull {name}")));
     };
@@ -3328,7 +3335,7 @@ pub(crate) fn local_id(l: &models::Local) -> String {
 /// that was packed here is such a one: its name with the level, since the name alone is the download's. (`key_of`: the key a name is loaded under.)
 fn listed(local: &[models::Local], loaded: &[(String, String)], key_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for id in local.iter().map(local_id) {
+    for id in local.iter().filter(|l| l.part.is_none()).map(local_id) {
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -3562,7 +3569,8 @@ impl Server {
                 "variant": variant, "license": license,
             })
         };
-        let mut models: Vec<serde_json::Value> = (self.local)().iter().map(|l| entry(&local_id(l), l.bytes, "", false, local_license(l))).collect();
+        let mut models: Vec<serde_json::Value> =
+            (self.local)().iter().filter(|l| l.part.is_none()).map(|l| entry(&local_id(l), l.bytes, "", false, local_license(l))).collect();
         models.extend(self.variants().iter().map(|v| entry(&format!("{}:latest", v.name), 0, &v.from, true, serde_json::Value::Null)));
         serde_json::json!({ "models": models }).to_string()
     }
@@ -3845,8 +3853,8 @@ impl Server {
                         let r = store::refused(&hub, &remote.repo, Some(&remote));
                         (403, format!("{}. {}", r.what, r.fix))
                     }
-                    crate::hub::HubError::Network(m) => {
-                        (502, format!("the download of {} stopped ({m}): pull it again, and it goes on where it stopped", remote.repo))
+                    e @ (crate::hub::HubError::Network(_) | crate::hub::HubError::Busy(_)) => {
+                        (502, format!("the download of {} stopped ({e}): pull it again, and it goes on where it stopped", remote.repo))
                     }
                     crate::hub::HubError::Other(m) => (500, m),
                 })?;
@@ -7260,7 +7268,7 @@ pub(crate) mod tests {
     fn a_request_names_a_downloaded_model_or_is_refused_with_what_to_do() {
         let m = Manifest::load();
         let local = |repos: &[&str]| -> Vec<models::Local> {
-            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
+            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
@@ -7561,7 +7569,7 @@ pub(crate) mod tests {
         let context = x.flags.iter().find(|f| f.0 == "context").cloned();
         assert_eq!((context, x.keep_alive, x.pin), (Some(("context".to_string(), Some("4096".to_string()))), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
-        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
+        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
         let m = Manifest::load();
         assert_eq!(models.spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own.pin)), Ok(("a/x:wren".to_string(), true)));
         assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
@@ -8336,7 +8344,14 @@ pub(crate) mod tests {
     fn a_model_loaded_at_a_level_packed_here_is_in_the_list_by_the_name_it_was_asked_for() {
         let m = Manifest::load();
         let entry = |name: &str| models::resolve(name, &m).unwrap().unwrap();
-        let of = |repo: String, name: Option<&str>| models::Local { repo, bytes: 1, level: "penguin".into(), name: name.map(str::to_string), license: None };
+        let of = |repo: String, name: Option<&str>| models::Local {
+            repo,
+            bytes: 1,
+            level: "penguin".into(),
+            name: name.map(str::to_string),
+            license: None,
+            part: None,
+        };
         let local = [of(entry("qwen3.8:27b").repo, Some("qwen3.8:27b")), of("org/other".into(), None)];
         let key_of = |id: &str| spec_of(id, &m, &local).ok().map(|s| s.arg);
         let loaded = |names: &[&str]| -> Vec<(String, String)> { names.iter().map(|n| spec_of(n, &m, &local).unwrap()).map(|s| (s.name, s.arg)).collect() };
@@ -8477,7 +8492,10 @@ pub(crate) mod tests {
         conns: Arc<crate::server::conns::Conns>,
     ) -> (SocketAddr, Arc<Server>) {
         let have = || {
-            ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
+            ["a/x", "a/y", "a/z"]
+                .iter()
+                .map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None })
+                .collect()
         };
         let none = Store {
             cache: PathBuf::from("no-cache"),
@@ -8832,7 +8850,7 @@ pub(crate) mod tests {
         let (a, b) = (std::net::Ipv4Addr::new(127, 0, 0, 2), std::net::Ipv4Addr::new(127, 0, 0, 3));
         let conns = crate::server::conns::Conns::new(crate::server::conns::Limits { open: 64, per_address: 2, body_per_address: 0 });
         let fronts = Arc::new(Fronts { conns: conns.clone(), queues: Mutex::default() });
-        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
+        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
         let none = Store {
             cache: PathBuf::from("no-cache"),
             packed: PathBuf::from("no-packed"),

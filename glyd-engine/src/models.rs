@@ -668,6 +668,17 @@ pub struct Local {
     pub name: Option<String>,
     /// The license its model card states (`card_license`); None where no card of it is here.
     pub license: Option<crate::license::License>,
+    /// Of a part of a model, which a download that was stopped left (`hub::cut_off`): it takes its room and can be removed, and is on no list of the models that are here.
+    pub part: Option<Part>,
+}
+
+/// What is here of a model whose download was stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The bytes that the download goes on from (`hub::kept`), where they are known.
+    pub kept: Option<u64>,
+    /// What `glyd pull` takes for the rest (`hub::rest_of`), where the folder says it.
+    pub rest: Option<String>,
 }
 
 /// The license a repo of the Hub's cache states (`dir`: its directory), as its downloaded model card says it (`License::from_card`: what the Hub reads
@@ -685,10 +696,23 @@ fn dir_bytes(dir: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| taken(&e.path(), &m)),
             _ => 0,
         })
         .sum()
+}
+
+/// The bytes of the disk that the file `at` takes: its length, but for a download of Glyd's that is not whole. That is as long as the whole from its start, with what has not come a
+/// hole in it: where the system does not say what a file takes, the ranges that are noted beside it count.
+fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
+    if at.extension().is_none_or(|x| x != "incomplete") {
+        return m.len();
+    }
+    #[cfg(unix)]
+    let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
+    #[cfg(not(unix))]
+    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
+    had.min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.
@@ -760,7 +784,10 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
             let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
-            Some(Local { repo, bytes, level, name, license: card_license(&e.path()) })
+            let mut l = Local { repo, bytes, level, name, license: card_license(&e.path()), part: None };
+            l.part = crate::hub::cut_off(cache, &l.repo)
+                .map(|_| Part { kept: crate::hub::kept(cache, &l.repo), rest: crate::hub::rest_of(cache, &l.repo, &crate::service::local_id(&l)) });
+            Some(l)
         })
         .collect();
     out.sort_by(|a, b| a.repo.to_ascii_lowercase().cmp(&b.repo.to_ascii_lowercase()));
@@ -1296,6 +1323,21 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
     out
 }
 
+/// What `ls` says of the models that are here in part (`parts`): what a download goes on from, and the command that downloads the rest.
+fn part_rows(parts: &[Local]) -> Vec<String> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let w = parts.iter().map(|l| l.repo.len()).max().unwrap_or(0).max("NOT FULLY DOWNLOADED".len());
+    let mut out = vec![String::new(), format!("{:<w$}  {:>10}  TO DOWNLOAD THE REST", "NOT FULLY DOWNLOADED", "SO FAR")];
+    out.extend(parts.iter().map(|l| {
+        let (kept, rest) = l.part.as_ref().map_or((None, None), |p| (p.kept, p.rest.as_ref()));
+        let rest = rest.map_or(crate::hub::AGAIN.to_string(), |n| format!("glyd pull {n}"));
+        format!("{:<w$}  {:>10}  {rest}", l.repo, kept.map_or("-".to_string(), size))
+    }));
+    out
+}
+
 /// `ls` over the Hub's cache `cache`, the models of other programs `others` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
 /// the engine's cache: `store::cache_root`). What the engine's cache holds for a model that is not downloaded (its Hub files taken out by `huggingface-cli
 /// delete-cache`, another install or by hand) is listed apart, by the name `glyd rm` takes it out by.
@@ -1303,6 +1345,11 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     let (m, cache, packed) = (m, cache.to_path_buf(), packed.to_path_buf());
     let root = packed.parent().unwrap_or(&packed).to_path_buf();
     let Listing { local, copies, adapters, left: groups } = listing(m, &cache, &packed);
+    // (a part of a model, which a download that was stopped left, is no model that is here: apart, with the command that downloads the rest)
+    let ((local, copies), parts): ((Vec<Local>, Vec<_>), Vec<Local>) = {
+        let (whole, part): (Vec<_>, Vec<_>) = local.into_iter().zip(copies).partition(|(l, _)| l.part.is_none());
+        (whole.into_iter().unzip(), part.into_iter().map(|(l, _)| l).collect())
+    };
     let left: Vec<&Made> = groups.iter().flat_map(|g| &g.1).collect();
     let unclaimed: u64 = left.iter().filter(|x| x.decoded()).map(|x| x.bytes).sum();
     let variants = crate::variant::list_in(&crate::variant::dir(), m);
@@ -1313,7 +1360,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
             .iter()
             .filter(|f| !f.legacy)
             .flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e.repo.clone())))
-            .filter(|(_, r)| !local.iter().any(|l| &l.repo == r))
+            .filter(|(_, r)| !local.iter().chain(&parts).any(|l| &l.repo == r))
             .collect()
     } else {
         Vec::new()
@@ -1362,6 +1409,15 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
                 json_str(base),
                 l.bytes,
                 license_json(l)
+            )
+        }));
+        items.extend(parts.iter().map(|l| {
+            format!(
+                "{{\"name\":{},\"repo\":{},\"level\":{},\"bytes\":{},\"downloaded\":false,\"part\":true}}",
+                l.name.as_deref().map_or("null".into(), json_str),
+                json_str(&l.repo),
+                json_str(&l.level),
+                l.bytes
             )
         }));
         items.extend(missing.iter().map(|(n, r)| {
@@ -1418,6 +1474,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
             }
         }
     };
+    let part_lines = || part_rows(&parts).iter().for_each(|l| println!("{l}"));
     // (what other programs keep on this computer, by what to type for each)
     let other_lines = || crate::others::lines(others).iter().for_each(|l| println!("{l}"));
     // (what the engine's cache holds besides: the packed copies, and what was made for models that are not downloaded, each under the name glyd rm takes)
@@ -1449,6 +1506,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     };
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());
+        part_lines();
         adapter_lines();
         other_lines();
         rest();
@@ -1466,6 +1524,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     if license && local.iter().any(|l| l.license.is_none()) {
         println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
     }
+    part_lines();
     adapter_lines();
     other_lines();
     rest();
@@ -2507,6 +2566,28 @@ mod tests {
         std::fs::remove_dir_all(cache).ok();
     }
 
+    #[test]
+    fn a_part_of_a_model_is_listed_with_the_command_for_the_rest_where_it_is_known() {
+        let part = |repo: &str, kept, rest: Option<&str>| Local {
+            repo: repo.into(),
+            bytes: 3 << 30,
+            level: "penguin".into(),
+            name: None,
+            license: None,
+            part: Some(Part { kept, rest: rest.map(Into::into) }),
+        };
+        assert_eq!(part_rows(&[]), Vec::<String>::new());
+        assert_eq!(
+            part_rows(&[part("a/b-GGUF", Some(1 << 30), Some("a/b-GGUF:Q4_K_M")), part("c/d", None, None)]),
+            [
+                "",
+                "NOT FULLY DOWNLOADED      SO FAR  TO DOWNLOAD THE REST",
+                "a/b-GGUF                 1.0 GiB  glyd pull a/b-GGUF:Q4_K_M",
+                "c/d                            -  run the command that began it again",
+            ]
+        );
+    }
+
     /// The audit of 2026-12-10: `ls`'s level column was 11 wide, and `gguf q4_k_m, lossy` or `MLX affine INT4 (groups of 64), lossy` are wider, so the size and the
     /// repo of their lines were out of line with the others'. Every column of every line starts where the header's does.
     #[test]
@@ -2517,6 +2598,7 @@ mod tests {
             level: level.into(),
             name: name.map(Into::into),
             license: None,
+            part: None,
         };
         let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"), None);
         let wide = [

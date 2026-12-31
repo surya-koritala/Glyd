@@ -952,16 +952,22 @@ struct Own {
     shared: Option<Asker>,
 }
 
+/// The new file `at` for what a server says, this account's alone. Each line goes to its end, wherever another writer is: this process writes there too while an agent has the
+/// terminal (`os::Aside`).
+fn new_log(at: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.append(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(at)
+}
+
 impl Own {
     /// `c` (a `glyd serve`, or a `glyd service`: `role`) started with its output in the new file `log`, and waited for until it serves on a port and has proved
     /// `secret` there. What it prints meanwhile (the plan, a download's progress) goes to `show`, line by line.
     fn start(mut c: Command, role: Role, log: PathBuf, secret: &str, show: &mut dyn FnMut(&str)) -> Result<Own, Stop> {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let said = |e: std::io::Error| Stop::Why(format!("{}: {e}", log.display()));
-        let out = o.open(&log).map_err(said)?;
+        let out = new_log(&log).map_err(said)?;
         c.env(LIFELINE, "1").stdin(Stdio::piped()).stdout(out.try_clone().map_err(said)?).stderr(out);
         apart(&mut c);
         // (a service may outlive this window, for the others that joined it: on Windows it has no part in this one's console, whose closing ends all that is on it;
@@ -1527,6 +1533,12 @@ fn log_for(model: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("code-{}-{}-{}.log", short.trim_matches('-'), service::now_secs(), std::process::id())))
 }
 
+/// The name a service has for `model`, where the Hub's cache `cache` has all of it.
+fn listed_in(cache: &Path, model: &str, manifest: &crate::models::Manifest) -> Option<String> {
+    let here = crate::models::scan(cache, manifest);
+    service::spec_of(model, manifest, &here).ok().map(|s| listed_as(&s, manifest, &here).unwrap_or_else(|| model.to_string()))
+}
+
 /// The name a service has for the model that the person names `model`, which is downloaded first where it is not here. None: a service does not take it by its name
 /// (a variant made with `glyd create`).
 fn fetched(model: &str) -> Result<Option<String>, Stop> {
@@ -1539,21 +1551,22 @@ fn fetched(model: &str) -> Result<Option<String>, Stop> {
     let mut named = Args::from(vec!["serve".to_string(), model.to_string()]);
     crate::models::resolve_args(&mut named)?;
     let model = named.pos[1].clone();
-    let listed = || {
-        let here = crate::models::scan(&crate::hub::hub_cache(), &manifest);
-        service::spec_of(&model, &manifest, &here).ok().map(|s| listed_as(&s, &manifest, &here).unwrap_or_else(|| model.clone()))
-    };
-    if let Some(name) = listed() {
-        return Ok(Some(name));
+    let listed = || listed_in(&crate::hub::hub_cache(), &model, &manifest);
+    // (a part of it, which a download that was stopped left, is not it: `glyd pull` goes on from there. And one under no revision's name is there and does not load: that one is
+    // opened as it is where `glyd pull` cannot help)
+    let here = listed();
+    let unnamed = crate::hub::unnamed(&crate::hub::hub_cache(), crate::levels::split_tag(&model).0);
+    if here.is_some() && !unnamed {
+        return Ok(here);
     }
     let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
     if sig::asked() {
         return Err(Stop::CtrlC);
     }
-    if !got.success() {
+    if !got.success() && here.is_none() {
         return Err(Stop::Code(format!("{model} was not downloaded"), code_of(got)));
     }
-    Ok(listed())
+    Ok(listed().or(here))
 }
 
 /// The service started for Glyd Code with `model` loaded, downloaded first where it is not here, and what it says of itself. None: a model that a service does
@@ -1803,7 +1816,9 @@ fn processes() -> Vec<(u32, u32)> {
 }
 
 /// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the port of the model that it knows (`Guard`), where it has one.
-fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>) -> Result<i32, String> {
+/// `log`: `c` has the whole screen, and what this process or a program of its own says meanwhile goes to that file: a line of a download, of a look at the models or of a warning would
+/// stand across the screen.
+fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, String> {
     let mut guard = held.map(Guard::stand).transpose()?;
     let child = match held {
         Some(l) => crate::os::spawn_holding(&mut c, l),
@@ -1813,6 +1828,8 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
     if let Some(g) = &mut guard {
         g.watch(&child);
     }
+    // (after the start: the program itself has the terminal)
+    let aside = log.and_then(|at| crate::os::Aside::to(at).ok());
     let mut told = false;
     loop {
         match child.try_wait() {
@@ -1820,6 +1837,7 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
                 if let Some(g) = guard {
                     g.done();
                 }
+                drop(aside);
                 // (a program that was killed has not given the terminal back: the screen it had, the mouse, the cursor)
                 #[cfg(unix)]
                 if std::os::unix::process::ExitStatusExt::signal(&status).is_some() {
@@ -2305,7 +2323,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if plain && agent.ours {
         let mut c = agent.opened(&folder, Vec::new());
         c.args(&words);
-        return Ok(on_this_terminal(agent.name(), c, None)?);
+        return Ok(on_this_terminal(agent.name(), c, None, None)?);
     }
     let context = context_of(a)?;
     let key = ["GLYD_API_KEY", "VLLM_API_KEY"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
@@ -2397,7 +2415,17 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         true => on_a_page(agent.name(), c, &words, &way.held)?,
         false => {
             c.arg("--standalone").args(&words);
-            on_this_terminal(agent.name(), c, Some(&way.held))?
+            let log = match own.as_ref().filter(|_| screen) {
+                Some(o) => Some(o.log.clone()),
+                None if screen => log_for(&up.name).ok(),
+                None => None,
+            };
+            let code = on_this_terminal(agent.name(), c, Some(&way.held), log.as_deref());
+            // (nothing was said: no file of it stays)
+            if let Some(at) = log.filter(|l| l.metadata().is_ok_and(|m| m.len() == 0)) {
+                let _ = std::fs::remove_file(at);
+            }
+            code?
         }
     };
     // (Glyd Code's screen says itself how to go on, with these very words; its `run` does not)
@@ -3123,6 +3151,48 @@ mod tests {
         assert_eq!(calls, [false, false, true, false]);
     }
 
+    /// A download that was stopped, at its start, in the middle or with one shard to go, leaves no model that Glyd Code opens or that a list has: the next `glyd code` downloads the
+    /// rest. (Seen in 0.48.0: each start after a stopped download ended in an error of the model's server.)
+    #[test]
+    fn a_download_that_was_stopped_is_gone_on_with() {
+        let cache = std::env::temp_dir().join(format!("glyd-code-part-{}-{}", std::process::id(), service::random_hex(4)));
+        let manifest = crate::models::Manifest::load();
+        let dir = cache.join("models--org--m");
+        let put = |file: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        };
+        // (as `glyd code` goes on, as it and `glyd` look for a model with none named, and what `ls` and a service's lists go by)
+        let is_here = || {
+            let named = listed_in(&cache, "org/m", &manifest).is_some();
+            let agent = which::Whose::Agent.here(&cache) == ["org/m"];
+            let chat = which::Whose::Chat.here(&cache) == ["org/m"];
+            let listed = crate::models::scan(&cache, &manifest).iter().any(|l| l.repo == "org/m" && l.part.is_none());
+            assert!(named == agent && agent == chat && chat == listed, "{named} {agent} {chat} {listed}: one answer everywhere");
+            listed
+        };
+        put("snapshots/c1/chat_template.jinja", include_str!("../tests/fixtures/chat_glm53_tools.jinja"));
+        put("snapshots/c1/config.json", "{}");
+        put("blobs/w.incomplete", "");
+        put("blobs/w.ranges", "");
+        assert!(!is_here(), "stopped at its start");
+        put(
+            "snapshots/c1/model.safetensors.index.json",
+            r#"{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}"#,
+        );
+        put("snapshots/c1/model-00001-of-00002.safetensors", "x");
+        assert!(!is_here(), "in the middle");
+        // (another program writes the name of the revision first)
+        put("refs/main", "c1");
+        assert!(!is_here(), "one shard to go");
+        let why = service::spec_of("org/m", &manifest, &crate::models::scan(&cache, &manifest)).unwrap_err();
+        assert_eq!(why, (404, "org/m isn't fully downloaded. To download the rest: glyd pull org/m".to_string()));
+        put("snapshots/c1/model-00002-of-00002.safetensors", "x");
+        // (what the stopped download has left takes nothing away)
+        assert!(is_here(), "all of it");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
     #[test]
     fn the_service_model_is_the_loaded_one_then_the_default() {
         let m = |id: &str, status: &str, default: bool| json!({"id": id, "status": status, "default": default});
@@ -3417,7 +3487,7 @@ mod tests {
             let mut c = theirs(&p, "2.6.7").opened(&f.0.join("project"), environment(text.clone(), "sk-key-of-this-test", None));
             c.arg("--standalone");
             let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            assert_eq!(on_this_terminal("OpenCode", c, Some(&held)), Ok(7));
+            assert_eq!(on_this_terminal("OpenCode", c, Some(&held), None), Ok(7));
             assert_eq!((f.read("args").trim(), f.read("folder").trim()), ("--standalone", f.0.join("project").to_str().unwrap()));
             let env = f.read("env");
             assert!(env.contains(&format!("OPENCODE_CONFIG_CONTENT={text}\n")) && env.contains("OPENCODE_DISABLE_FREE_MODELS=1\n"), "{env}");
@@ -3425,8 +3495,50 @@ mod tests {
             assert_eq!(env.matches("sk-key-of-this-test").count(), 1, "{env}");
             // one that is killed: the code a shell gives it
             let killed = f.program("killed", "kill -9 $$");
-            assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held)), Ok(137));
-            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held)).unwrap_err().contains("OpenCode did not start"));
+            assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held), None), Ok(137));
+            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held), None).unwrap_err().contains("OpenCode did not start"));
+        }
+
+        /// While the agent has the screen, what this process and the programs that it starts say goes to the log: the agent's own words alone are on the terminal, and after its end
+        /// this process has it again.
+        #[test]
+        fn nothing_is_written_across_the_agents_screen() {
+            let f = Folder::new("across");
+            let agent = f.program("opencode", &format!("echo the agent >&2; while [ ! -e '{}' ]; do sleep 0.02; done", f.0.join("go").display()));
+            let (log, at) = (f.0.join("log"), f.0.clone());
+            // (the model's server has the same file for its own words, before and after)
+            let words = format!("echo the server, first; while [ ! -e '{0}/after' ]; do sleep 0.02; done; echo the server, last", f.0.display());
+            let mut server = Command::new("sh").args(["-c", &words]).stdout(new_log(&log).unwrap()).spawn().unwrap();
+            // (what a look at the models does meanwhile: a line of this process, and one of a program of its own)
+            let look = std::thread::spawn(move || {
+                let there = || std::fs::read_to_string(at.join("log")).unwrap_or_default();
+                // (until this process's words go there: what is said before is on the terminal)
+                for _ in 0..500 {
+                    let _ = std::io::stderr().write_all(b"\n");
+                    if there().contains("first\n\n") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut e = std::io::stderr();
+                e.write_all(b"looking at how m runs here\n").unwrap();
+                assert!(Command::new("sh").args(["-c", "echo a program of its own >&2"]).status().unwrap().success());
+                std::fs::write(at.join("after"), "").unwrap();
+                server.wait().unwrap();
+                let said = there();
+                std::fs::write(at.join("go"), "").unwrap();
+                said
+            });
+            assert_eq!(on_this_terminal("OpenCode", Command::new(agent), None, Some(&log)), Ok(0));
+            let said = look.join().unwrap();
+            let lines: Vec<&str> = said.lines().filter(|l| !l.is_empty()).collect();
+            assert_eq!(
+                lines,
+                ["the server, first", "looking at how m runs here", "a program of its own", "the server, last"],
+                "whole, in their order, and not the agent's"
+            );
+            std::io::stderr().write_all(b"on the terminal again\n").unwrap();
+            assert!(!std::fs::read_to_string(&log).unwrap().contains("on the terminal again"));
         }
 
         /// The model's server ends with the command, by its standard input: the script here ends on nothing else.

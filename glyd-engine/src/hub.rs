@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const RANGE: u64 = 32 << 20;
+pub(crate) const RANGE: u64 = 32 << 20;
 const TRIES: u32 = 5;
 
 /// Why the Hub did not give what was asked.
@@ -22,6 +22,8 @@ const TRIES: u32 = 5;
 pub enum HubError {
     /// 401, 403 or 404: no such repo, or a gated or private one (the Hub answers all three alike to a visitor).
     Denied(u16),
+    /// 429: the Hub gives an address so many answers in five minutes, and no more for these seconds.
+    Busy(u64),
     /// No answer: the network, the Hub's 5xx, a connection that broke.
     Network(String),
     /// Anything else: a disk that is full, a file that does not match its checksum, an answer that makes no sense.
@@ -32,12 +34,48 @@ impl std::fmt::Display for HubError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HubError::Denied(c) => write!(f, "the Hub answered {c}"),
+            HubError::Busy(s) => write!(f, "it {}", no_more(*s)),
             HubError::Network(m) | HubError::Other(m) => f.write_str(m),
         }
     }
 }
 
 impl std::error::Error for HubError {}
+
+impl HubError {
+    /// What a person does about it, where nothing of a download is there yet.
+    pub fn fix(&self) -> &'static str {
+        match self {
+            HubError::Busy(_) => "Run this again then",
+            _ => "Check the network connection and run this again",
+        }
+    }
+}
+
+/// What the Hub does for the next `s` seconds, after its name.
+pub fn no_more(s: u64) -> String {
+    let time = match s.div_ceil(60) {
+        0 | 1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    format!("takes no more requests from this connection for about {time}")
+}
+
+/// The Hub's answer `s` where it is a refusal of a kind of its own.
+fn refusal(s: u16, resp: &ureq::http::Response<ureq::Body>) -> Option<HubError> {
+    match s {
+        401 | 403 | 404 => Some(HubError::Denied(s)),
+        429 => {
+            // (`RateLimit: "api";r=0;t=171`: the seconds until it counts anew, which are never more than its five minutes)
+            let said = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+            let t = said("ratelimit").and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("t="))).or_else(|| said("retry-after"));
+            let s = t.and_then(|t| t.trim().parse().ok()).unwrap_or(LONGEST).clamp(1, LONGEST);
+            REFUSES.store(now() + s, Ordering::Relaxed);
+            Some(HubError::Busy(s))
+        }
+        _ => None,
+    }
+}
 
 impl From<HubError> for crate::ffi::Error {
     fn from(e: HubError) -> crate::ffi::Error {
@@ -108,10 +146,27 @@ pub struct Entry {
 static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LISTINGS: Listings = Listings::new();
 
-/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: a command that plans one model (`glyd fit`) or looks for a person's first asks for the same one many times, each
-/// a round trip that the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
+/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: `glyd fit`, which plans one model and downloads none, asks for the same one many times, each a round trip that
+/// the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
 pub fn keep_listings() {
     KEEPS.store(true, Ordering::Relaxed);
+}
+
+/// The same while a person's first model is looked for, until this is dropped: what comes after it, a download first of all, asks the Hub for the commit of now.
+pub struct Look(());
+
+impl Look {
+    pub fn begin() -> Look {
+        keep_listings();
+        Look(())
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        KEEPS.store(false, Ordering::Relaxed);
+        LISTINGS.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
 }
 
 /// A listing and when it was given; none while it is asked for the first time.
@@ -139,6 +194,24 @@ impl Listings {
         *held = Some((std::time::Instant::now(), r.clone()));
         Ok(r)
     }
+}
+
+/// How long an answer of the Hub's is waited for.
+const ANSWERS: Duration = Duration::from_secs(60);
+
+/// The longest that the Hub refuses, in seconds.
+const LONGEST: u64 = 300;
+
+/// Until when the Hub refuses, by its last refusal to this process, in seconds since 1970.
+static REFUSES: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The seconds that the Hub still takes no more requests from here, where it has said so to this process.
+pub fn busy() -> Option<u64> {
+    REFUSES.load(Ordering::Relaxed).checked_sub(now()).filter(|s| (1..=LONGEST).contains(s))
 }
 
 /// A repo at one commit.
@@ -233,6 +306,16 @@ pub fn token() -> Option<String> {
     pick_token(flag, &|k| std::env::var(k).ok(), std::fs::read_to_string(path).ok())
 }
 
+/// What is said of a token that the Hub does not accept: what helps turns on where it comes from, as one of the environment goes before a saved login (`pick_token`).
+pub fn token_refused() -> String {
+    let set = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    let what = match set {
+        Some(k) => format!("Take {k} out of the environment, or set a new one from https://huggingface.co/settings/tokens"),
+        None => "Run glyd login for a new one".to_string(),
+    };
+    format!("Hugging Face doesn't accept your token. {what}")
+}
+
 /// Whether a variable is switched on the way the Hub's own tools read one.
 fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True" | "yes"))
@@ -298,21 +381,167 @@ pub fn lacking(cache: &Path, repo: &str) -> Option<String> {
     Some(format!("{at}/{gone}"))
 }
 
+/// The file that a model in the Hub's cache `cache` surely lacks: its download was stopped, and a load would refuse it for that file. None: it is here, or this cannot tell. A cache is
+/// every program's: it holds models of kinds that Glyd does not load, adapters, a tokenizer alone, a model by a revision's name, and what a stopped download of something else has left
+/// (`*.incomplete`), and none of that says that a model is not whole.
+///
+/// Told by: a shard that the index names, or the numbers of those that are there; the config.json beside weights of the name that goes with one; and, in a download of Glyd's own, no
+/// weights at all. (That one is known by two things of Glyd's: it writes the revision's name last, so there is none yet, and beside a file that is coming it notes the file's ranges.)
+pub fn cut_off(cache: &Path, repo: &str) -> Option<String> {
+    let folder = repo_folder(cache, repo);
+    let snapshots = folder.join("snapshots");
+    let names =
+        |d: &Path| -> Vec<String> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect() };
+    if let Ok(main) = std::fs::read_to_string(folder.join("refs").join("main")) {
+        return cut_off_in(&snapshots.join(main.trim()));
+    }
+    let all: Vec<PathBuf> = names(&snapshots).iter().map(|s| snapshots.join(s)).collect();
+    // (a model that was downloaded by a revision: whole where one of its snapshots is)
+    if !names(&folder.join("refs")).is_empty() || all.iter().any(|s| has_weights(s)) {
+        let gone: Vec<Option<String>> = all.iter().map(|s| cut_off_in(s)).collect();
+        return gone.into_iter().collect::<Option<Vec<_>>>()?.into_iter().next();
+    }
+    let adapter = all.iter().any(|s| s.join("adapter_config.json").exists());
+    let glyds = names(&folder.join("blobs")).iter().any(|n| n.ends_with(".ranges"));
+    (glyds && !adapter).then(|| "the weights".to_string())
+}
+
+/// Whether the files of `repo` are in the Hub's cache `cache` under no revision's name that a load finds them by: Glyd's own download that was stopped at one of its last small files,
+/// or a model that another program downloaded by a revision. `glyd pull` gives it the name, and fetches what is still missing. (Of GGUF files it would choose one: not of those.)
+pub fn unnamed(cache: &Path, repo: &str) -> bool {
+    let folder = repo_folder(cache, repo);
+    let gguf = |s: &Path| std::fs::read_dir(s).into_iter().flatten().flatten().any(|f| f.path().extension().is_some_and(|x| x == "gguf"));
+    let snapshots = || std::fs::read_dir(folder.join("snapshots")).into_iter().flatten().flatten().map(|s| s.path());
+    !folder.join("refs").join("main").exists() && snapshots().any(|s| s.join("config.json").exists()) && !snapshots().any(|s| gguf(&s))
+}
+
+/// `cut_off` of one snapshot.
+fn cut_off_in(snap: &Path) -> Option<String> {
+    let names: Vec<String> = std::fs::read_dir(snap).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    let there = |n: &str| snap.join(n).metadata().is_ok();
+    let index = snap.join(glyd_gpu::safetensors::INDEX_NAMES[0]);
+    if !there("model.safetensors") {
+        // (a shard in a folder may be left out of a download on purpose: `wanted_reading`)
+        if let Some(gone) = shards_named(&index).and_then(|s| s.iter().find(|s| !there(s)).cloned()) {
+            return Some(gone);
+        }
+        if !index.exists() {
+            if let Some(gone) = part_gone(&names) {
+                return Some(gone);
+            }
+        }
+    }
+    let of_a_model = names.iter().any(|n| n == "model.safetensors" || n.starts_with("model-") && n.ends_with(".safetensors"));
+    (of_a_model && !there("config.json") && !there("adapter_config.json")).then(|| "config.json".to_string())
+}
+
+/// The end of the name of the file beside a download that says which file of the repo it is.
+const NOTE: &str = "of";
+
+/// What `glyd pull` takes for the rest of `repo`, whose download was stopped (`name`: the model's own): the name, with the quantization where one GGUF file of several was chosen.
+/// None where the folder does not say which file it was: the name alone would download another one.
+pub fn rest_of(cache: &Path, repo: &str, name: &str) -> Option<String> {
+    let folder = repo_folder(cache, repo);
+    let under = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect() };
+    let parts: Vec<PathBuf> = under(&folder.join("blobs")).into_iter().filter(|p| p.extension().is_some_and(|x| x == "incomplete")).collect();
+    let coming: Vec<String> = parts.iter().filter_map(|p| std::fs::read_to_string(p.with_extension(NOTE)).ok()).collect();
+    let here = under(&folder.join("snapshots")).into_iter().flat_map(|s| under(&s)).flat_map(|p| if p.is_dir() { under(&p) } else { vec![p] });
+    let here: Vec<String> = here.filter_map(|p| Some(p.file_name()?.to_str()?.to_string())).collect();
+    let models = |of: &[String]| -> Vec<String> { of.iter().filter(|n| n.ends_with(".gguf") && !crate::gguf::beside_a_model(n)).cloned().collect() };
+    let ggufs = Some(models(&coming)).filter(|m| !m.is_empty()).unwrap_or_else(|| models(&here));
+    if let Some(first) = ggufs.first() {
+        let tag = crate::gguf::tag_of(first, repo)?;
+        return ggufs.iter().all(|n| crate::gguf::tag_of(n, repo).as_ref() == Some(&tag)).then(|| format!("{repo}:{tag}"));
+    }
+    let of_a_model = |n: &String| n == "config.json" || n.ends_with(".safetensors") || n.ends_with(".safetensors.index.json");
+    (parts.is_empty() || coming.iter().chain(&here).any(of_a_model)).then(|| name.to_string())
+}
+
+/// The bytes of `repo` that a download goes on from: its whole files, and of one that is coming the ranges that are noted beside it. None: a part that another program left, of
+/// which this does not know what is kept.
+pub fn kept(cache: &Path, repo: &str) -> Option<u64> {
+    let blobs = std::fs::read_dir(repo_folder(cache, repo).join("blobs")).into_iter().flatten().flatten().map(|f| f.path());
+    blobs
+        .filter(|p| p.extension().is_none_or(|x| x != "ranges" && x != NOTE))
+        .map(|p| {
+            let all = p.metadata().ok()?.len();
+            if p.extension().is_none_or(|x| x != "incomplete") {
+                return Some(all);
+            }
+            let ranges = p.with_extension("ranges").metadata().ok().map(|m| m.len() / 4 * RANGE);
+            ranges.or(p.with_extension(NOTE).exists().then_some(0)).map(|r| r.min(all))
+        })
+        .sum()
+}
+
+/// Whether there is a file of weights, of whatever kind, in the snapshot or in a folder of it.
+fn has_weights(snap: &Path) -> bool {
+    const KINDS: [&str; 10] = ["safetensors", "gguf", "bin", "pt", "pth", "ckpt", "onnx", "npz", "h5", "msgpack"];
+    let files = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect() };
+    let is = |p: &PathBuf| p.extension().is_some_and(|x| KINDS.iter().any(|k| x == *k));
+    files(snap).iter().any(|p| is(p) || files(p).iter().any(is))
+}
+
+/// Of the numbered files among `names` (`model-00001-of-00004.safetensors`), the first that is not there; they count from 0 or from 1. Of GGUF files one whole set is enough: each is
+/// a model of its own.
+fn part_gone(names: &[String]) -> Option<String> {
+    let digits = |s: &str| !s.is_empty() && s.len() < 7 && s.bytes().all(|b| b.is_ascii_digit());
+    let mut gone = None;
+    for name in names {
+        let Some((stem, end)) = name.rsplit_once('.').filter(|(_, e)| matches!(*e, "safetensors" | "gguf")) else { continue };
+        let numbered =
+            stem.rsplit_once("-of-").and_then(|(left, all)| left.rsplit_once('-').map(|(of, n)| (of, n, all))).filter(|(_, n, all)| digits(n) && digits(all));
+        let missing = numbered.and_then(|(of, n, all)| {
+            let part = |k: usize| format!("{of}-{k:0w$}-of-{all}.{end}", w = n.len());
+            let first = usize::from(!names.contains(&part(0)));
+            (first..first + all.parse::<usize>().unwrap_or(0)).map(part).find(|p| !names.contains(p))
+        });
+        match missing {
+            Some(m) => gone = gone.or(Some(m)),
+            None if end == "gguf" && !crate::gguf::beside_a_model(name) => return None,
+            None => {}
+        }
+    }
+    gone
+}
+
+/// The shards that the checkpoint's index at `index` names beside it, by their names. None: it is no index. An index has a line for each tensor and a service asks at each
+/// request, so it is read once for each state of the file.
+fn shards_named(index: &Path) -> Option<Arc<Vec<String>>> {
+    type Read = std::collections::HashMap<PathBuf, (u64, Option<std::time::SystemTime>, Arc<Vec<String>>)>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let m = index.metadata().ok()?;
+    let state = (m.len(), m.modified().ok());
+    if let Some(r) = READ.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.get(index)).filter(|r| (r.0, r.1) == state) {
+        return Some(r.2.clone());
+    }
+    let shards: Vec<String> = index_shards(&std::fs::read_to_string(index).ok()?).ok()?.into_iter().map(|(s, _)| s).filter(|s| !s.contains('/')).collect();
+    let shards = Arc::new(shards);
+    READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(index.to_path_buf(), (state.0, state.1, shards.clone()));
+    Some(shards)
+}
+
 /// A model that is not on this computer, or whose folder in the Hub's cache lacks a file (`lacking`), offline: what asked for no network, the file, and the
 /// command that fetches it, with what to copy where.
 pub fn offline_refusal(model: &str) -> (String, String) {
     offline_refusal_in(&hub_cache(), model, crate::net::offline().unwrap_or("HF_HUB_OFFLINE"))
 }
 
+/// The way to the rest of a download where `rest_of` does not know the command.
+pub const AGAIN: &str = "run the command that began it again";
+
 /// `offline_refusal` with the Hub's cache `cache`, offline by `by`.
 fn offline_refusal_in(cache: &Path, model: &str, by: &str) -> (String, String) {
     let folder = repo_folder(cache, model);
     let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(gone) = lacking(cache, model) {
+        // (a service starts its models' servers with HF_HUB_OFFLINE: a person who did not set it is not told of it)
+        let kept_off = if by == "HF_HUB_OFFLINE" { String::new() } else { format!(" ({by} keeps this command off the network)") };
         return (
-            format!("{model} is not whole on this computer: {} has no {gone}, and nothing is downloaded offline ({by})", folder.display()),
+            format!("{model} isn't fully downloaded: {gone} is missing in {}", folder.display()),
             format!(
-                "With a connection run glyd pull {model}, which fetches what is missing; or run it on another computer and copy the folder {name} from its Hub cache into {} here",
+                "To download the rest: {}{kept_off}. Or run it on another computer and copy the folder {name} from its Hub cache into {} here",
+                rest_of(cache, model, model).map_or(AGAIN.to_string(), |n| format!("glyd pull {n}")),
                 cache.display()
             ),
         );
@@ -417,20 +646,34 @@ fn patient<T>(stopped: &dyn Fn() -> bool, nap: &dyn Fn(Duration), ask: impl Fn()
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
+        Hub::of_env(ANSWERS)
+    }
+
+    /// The same for small questions that a person waits for: one that has no answer after 10 seconds is given up.
+    pub fn for_a_look() -> Hub {
+        Hub::of_env(Duration::from_secs(10))
+    }
+
+    fn of_env(answers: Duration) -> Hub {
         let threads = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8usize);
-        let hub = Hub::new(&endpoint(), token(), hub_cache(), RANGE, threads);
+        let hub = Hub::that_answers(answers, &endpoint(), token(), hub_cache(), RANGE, threads);
         hub.v4.store(env_on("GLYD_IPV4"), Ordering::Relaxed);
         hub
     }
 
     pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
+        Hub::that_answers(ANSWERS, endpoint, token, cache, range, threads)
+    }
+
+    /// `new`, each request given up where its answer has not begun after `answers`.
+    fn that_answers(answers: Duration, endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
         let agent = |family| {
             crate::net::Client::new(move |b| {
                 b.ip_family(family)
                     .http_status_as_error(false)
                     .max_redirects(0)
-                    .timeout_connect(Some(Duration::from_secs(15)))
-                    .timeout_recv_response(Some(Duration::from_secs(60)))
+                    .timeout_connect(Some(answers.min(Duration::from_secs(15))))
+                    .timeout_recv_response(Some(answers))
                     .timeout_recv_body(Some(Duration::from_secs(60)))
             })
         };
@@ -544,16 +787,21 @@ impl Hub {
     }
 
     fn json(&self, url: &str) -> Res<Value> {
+        let text = self.said(url, url, 64 << 20)?;
+        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+    }
+
+    /// The text at `url`, which an error calls `name`.
+    fn said(&self, url: &str, name: &str, most: u64) -> Res<String> {
         let mut r = self.get(url, None)?;
         let s = r.status().as_u16();
-        if matches!(s, 401 | 403 | 404) {
-            return Err(HubError::Denied(s));
+        if let Some(e) = refusal(s, &r) {
+            return Err(e);
         }
         if s != 200 {
-            return Err(net(format!("{url}: {s}")));
+            return Err(net(format!("{name}: {s}")));
         }
-        let text = r.body_mut().with_config().limit(64 << 20).read_to_string().map_err(net)?;
-        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+        r.body_mut().with_config().limit(most).read_to_string().map_err(net)
     }
 
     /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for. Asked once for a while where this process
@@ -609,15 +857,7 @@ impl Hub {
 
     /// A small file of a repo as text (config.json of the model's main branch, to see what it is before anything is downloaded).
     pub fn text(&self, repo: &str, revision: &str, path: &str) -> Res<String> {
-        let mut r = self.get(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), None)?;
-        let s = r.status().as_u16();
-        if matches!(s, 401 | 403 | 404) {
-            return Err(HubError::Denied(s));
-        }
-        if s != 200 {
-            return Err(net(format!("{repo}/{path}: {s}")));
-        }
-        r.body_mut().with_config().limit(16 << 20).read_to_string().map_err(net)
+        self.said(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), &format!("{repo}/{path}"), 16 << 20)
     }
 
     /// The text of `remote`'s root index (`model.safetensors.index.json`) where its checkpoint may be sharded into folders of the repo: the index is at the
@@ -789,6 +1029,7 @@ impl Hub {
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
         let map_path = blobs.join(format!("{}.ranges", e.blob));
+        let note = blobs.join(format!("{}.{NOTE}", e.blob));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -812,6 +1053,8 @@ impl Hub {
             file.set_len(e.size).map_err(other)?;
             let _ = std::fs::remove_file(&map_path);
         }
+        // (which file it is: the blob's name is a hash, and of a repo's GGUF files somebody chose one: `rest_of`)
+        let _ = std::fs::write(&note, &e.path);
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
         self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
@@ -869,6 +1112,7 @@ impl Hub {
             if &got != want {
                 let _ = std::fs::remove_file(&part);
                 let _ = std::fs::remove_file(&map_path);
+                let _ = std::fs::remove_file(&note);
                 return Err(other(format!(
                     "{}: the download does not match the Hub's checksum (SHA-256 {got}, wanted {want}); it will be fetched again on the next run",
                     e.path
@@ -877,6 +1121,7 @@ impl Hub {
         }
         std::fs::rename(&part, &blob).map_err(other)?;
         let _ = std::fs::remove_file(&map_path);
+        let _ = std::fs::remove_file(&note);
         Ok(blob)
     }
 
@@ -899,8 +1144,7 @@ impl Hub {
             }
             return match s {
                 200 | 206 => Ok(url),
-                401 | 403 | 404 => Err(HubError::Denied(s)),
-                _ => Err(net(format!("{}: {s}", e.path))),
+                _ => Err(refusal(s, &resp).unwrap_or_else(|| net(format!("{}: {s}", e.path)))),
             };
         }
         Err(other("too many redirects"))
@@ -1651,6 +1895,8 @@ pub(crate) mod tests {
         pub(crate) about: Arc<Mutex<String>>,
         /// Whether the repo's files are refused (a gated repo the token has no access to): 403 to a request with a token, 401 to one without.
         pub(crate) closed: Arc<Mutex<bool>>,
+        /// What is answered to every request in the Hub's place: a status, and headers.
+        instead: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     }
 
     impl Mock {
@@ -1703,7 +1949,10 @@ pub(crate) mod tests {
         };
         let find = |name: &str| mock.files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
         let about = mock.about.lock().unwrap().clone();
-        if path == "/api/models/org/model" {
+        let instead = *mock.instead.lock().unwrap();
+        if let Some((code, headers)) = instead {
+            reply(&mut s, code, headers, b"{}");
+        } else if path == "/api/models/org/model" {
             let body = format!("{{\"id\":\"org/model\"{about}}}");
             reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
         } else if *mock.closed.lock().unwrap() && path.starts_with("/org/model/resolve/") {
@@ -1864,9 +2113,10 @@ pub(crate) mod tests {
             hold: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
             about: Arc::new(Mutex::new(String::new())),
             closed: Arc::new(Mutex::new(false)),
+            instead: Arc::new(Mutex::new(None)),
         };
         let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
-        let (about, closed) = (m.about.clone(), m.closed.clone());
+        let (about, closed, instead) = (m.about.clone(), m.closed.clone(), m.instead.clone());
         let (tx, came) = std::sync::mpsc::channel();
         for l in std::iter::once(listener).chain(six) {
             let tx = tx.clone();
@@ -1883,6 +2133,7 @@ pub(crate) mod tests {
                     hold: hold.clone(),
                     about: about.clone(),
                     closed: closed.clone(),
+                    instead: instead.clone(),
                 };
                 std::thread::spawn(move || serve(&mm, s));
             }
@@ -1890,6 +2141,45 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
         let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), range, 4);
         (m, hub, dir)
+    }
+
+    /// Where the Hub refuses for a while (429) it is said with its time, and so that a person knows what to do; the process knows it until that time is over.
+    #[test]
+    fn a_hub_that_takes_no_more_requests_says_for_how_long() {
+        let (m, hub, dir) = mock();
+        *m.instead.lock().unwrap() = Some(("429 Too Many Requests", "RateLimit: \"api\";r=0;t=171\r\n"));
+        let remote = Remote {
+            repo: "org/model".into(),
+            revision: "main".into(),
+            commit: "c".repeat(40),
+            files: Vec::new(),
+            dtypes: Vec::new(),
+            license: Default::default(),
+            gated: None,
+        };
+        let e = Entry { path: "model.safetensors".into(), size: 10_000, blob: "b".into(), sha256: None };
+        for e in
+            [hub.list("org/model", "main").unwrap_err(), hub.text("org/model", "main", "config.json").unwrap_err(), hub.prefix(&remote, &e, 8).unwrap_err()]
+        {
+            assert!(matches!(e, HubError::Busy(171)), "{e}");
+            assert_eq!((e.to_string().as_str(), e.fix()), ("it takes no more requests from this connection for about 3 minutes", "Run this again then"));
+        }
+        assert!(busy().is_some_and(|s| (100..=171).contains(&s)));
+        // (no time, one that makes no sense, and the older header)
+        for (headers, s) in [("", 300), ("RateLimit: \"api\";r=0;t=99999\r\n", 300), ("Retry-After: 20\r\n", 20)] {
+            *m.instead.lock().unwrap() = Some(("429 Too Many Requests", headers));
+            assert!(matches!(hub.list("org/model", "main"), Err(HubError::Busy(n)) if n == s), "{headers}");
+        }
+        assert_eq!(
+            (no_more(20), no_more(61)),
+            ("takes no more requests from this connection for about a minute".into(), "takes no more requests from this connection for about 2 minutes".into())
+        );
+        REFUSES.store(now() - 1, Ordering::Relaxed);
+        assert_eq!(busy(), None);
+        *m.instead.lock().unwrap() = None;
+        assert!(hub.list("org/model", "main").is_ok());
+        // (nothing was put there)
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked
@@ -2118,12 +2408,15 @@ pub(crate) mod tests {
         let blobs = dir.join("models--org--model").join("blobs");
         let kept = std::fs::metadata(blobs.join(format!("{}.ranges", big.blob))).unwrap().len() as usize / 4;
         assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && kept == 3, "{kept} ranges kept");
+        let note = blobs.join(format!("{}.{NOTE}", big.blob));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "model.safetensors", "which file it is");
         // the next download (not told to stop) asks for the ranges that are not kept, and the file is whole
         stop.store(false, Ordering::SeqCst);
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
         assert_eq!((ranges(), hub.here()), (100 - kept, kept as u64 * 1024));
+        assert!(!note.exists());
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);
@@ -2248,8 +2541,11 @@ pub(crate) mod tests {
         let said = |gone: &str| {
             assert_eq!(lacking(&d, REPO).as_deref(), Some(gone));
             let (what, fix) = offline_refusal_in(&d, REPO, "--offline");
-            assert!(what.contains(&format!("has no {gone}, and nothing is downloaded offline (--offline)")) && !what.contains("Hub"), "{what}");
-            assert!(fix.contains("glyd pull org/small, which fetches what is missing"), "{fix}");
+            assert!(what.starts_with(&format!("org/small isn't fully downloaded: {gone} is missing in ")), "{what}");
+            assert!(fix.starts_with("To download the rest: glyd pull org/small (--offline keeps this command off the network). Or"), "{fix}");
+            // (the server of a model that a service starts: nobody set that)
+            let (what, fix) = offline_refusal_in(&d, REPO, "HF_HUB_OFFLINE");
+            assert!(!format!("{what} {fix}").contains("OFFLINE") && fix.starts_with("To download the rest: glyd pull org/small. Or"), "{what} {fix}");
         };
         assert_eq!(lacking(&d, REPO), None);
         assert!(offline_refusal_in(&d, REPO, "--offline").0.contains("org/small is not on this computer"));
@@ -2280,6 +2576,173 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink("../../blobs/gone", snap.join("tokenizer.json")).unwrap();
             said("snapshots/abc/tokenizer.json");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The Hub's cache is every program's: a model of a kind that Glyd does not load, one by a revision, one with what a stopped download of something else has left beside it, are as they
+    /// were. A model is called cut off only for a file that a load would refuse it for.
+    #[test]
+    fn a_model_is_cut_off_only_where_a_file_surely_lacks() {
+        let d = std::env::temp_dir().join(format!("glyd-hub-cut-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |repo: &str, files: &[&str]| {
+            for file in files {
+                let (at, text) = file.split_once('=').unwrap_or((file, "x"));
+                let at = repo_folder(&d, repo).join(at);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, text).unwrap();
+            }
+        };
+        let gone = |repo: &str| cut_off(&d, repo);
+        const MAIN: &str = "refs/main=c1";
+        // (what a download that was stopped, of another file or another revision, leaves for good)
+        const LEFT: &str = "blobs/7f3a.incomplete";
+        let index = |shards: &str| format!("snapshots/c1/model.safetensors.index.json={{\"weight_map\": {{{shards}}}}}");
+        let two = index(r#""a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors", "c": "tower/model.safetensors""#);
+
+        // ---- here, as they were
+        assert_eq!(gone("org/none"), None);
+        for (what, files) in [
+            ("a whole one", &[MAIN, "snapshots/c1/config.json", "snapshots/c1/model.safetensors"][..]),
+            ("GGUF files in folders, and a stopped download of others", &[MAIN, LEFT, "snapshots/c1/Q8_0/m-Q8_0-00001-of-00002.gguf"]),
+            ("GGUF files, one set of them whole", &[MAIN, LEFT, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/m-Q4_K_M.gguf"]),
+            ("an adapter", &[MAIN, LEFT, "snapshots/c1/adapter_config.json", "snapshots/c1/adapter_model.safetensors"]),
+            ("an adapter by the other name", &[MAIN, "snapshots/c1/adapter_config.json", "snapshots/c1/model.safetensors"]),
+            ("weights of PyTorch's", &[MAIN, LEFT, "snapshots/c1/config.json", "snapshots/c1/pytorch_model.bin"]),
+            ("a tokenizer alone", &[MAIN, LEFT, "snapshots/c1/tokenizer.json", "snapshots/c1/tokenizer_config.json"]),
+            ("a tokenizer alone, by a commit", &[LEFT, "snapshots/c1/tokenizer.json"]),
+            ("a config alone", &[MAIN, "snapshots/c1/config.json"]),
+            ("one with its words by another name", &[MAIN, LEFT, "snapshots/c1/config.json", "snapshots/c1/model.safetensors", "snapshots/c1/tiktoken.model"]),
+            ("one by a tag", &["refs/v1.0=c1", "snapshots/c1/config.json", "snapshots/c1/model.safetensors"]),
+            ("one by a commit", &[LEFT, "snapshots/c1/config.json", "snapshots/c1/model.safetensors"]),
+            (
+                "two revisions, one of them whole",
+                &["snapshots/c0/config.json", "snapshots/c0/model-00001-of-00002.safetensors", "snapshots/c1/config.json", "snapshots/c1/model.safetensors"],
+            ),
+            (
+                "shards that count from 0",
+                &[MAIN, "snapshots/c1/config.json", "snapshots/c1/model-00000-of-00002.safetensors", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            ("weights of another program's name", &[MAIN, "snapshots/c1/pytorch_lora_weights.safetensors"]),
+            ("a published pack, with its files in folders", &[MAIN, LEFT, "snapshots/c1/model/config.json", "snapshots/c1/fast/experts.safetensors"]),
+        ] {
+            let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+            put("org/m", files);
+            assert_eq!(gone("org/m"), None, "{what}");
+        }
+
+        // ---- cut off
+        let shard = Some("model-00002-of-00002.safetensors".to_string());
+        for (what, lacks, files) in [
+            // (Glyd's own first download: the name of the revision comes last, and a note of its ranges is beside the file that is coming)
+            ("Glyd's, at its first file", Some("the weights".into()), vec!["blobs/a.incomplete", "blobs/a.ranges"]),
+            (
+                "Glyd's, at the weights",
+                Some("the weights".into()),
+                vec!["snapshots/c1/config.json", "snapshots/c1/LICENSE", "blobs/a.incomplete", "blobs/a.ranges"],
+            ),
+            (
+                "Glyd's, at the second shard",
+                shard.clone(),
+                vec![&two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors", "blobs/a.incomplete"],
+            ),
+            // (the hub client's: the name first)
+            (
+                "another program's, at the second shard",
+                shard.clone(),
+                vec![MAIN, &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            (
+                "... with nothing left behind, and no index yet",
+                shard.clone(),
+                vec![MAIN, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            (
+                "by a tag, at the second shard",
+                shard.clone(),
+                vec!["refs/v1.0=c1", &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"],
+            ),
+            ("a model with its config.json lost", Some("config.json".into()), vec![MAIN, "snapshots/c1/model.safetensors"]),
+            (
+                "GGUF files, no set of them whole",
+                Some("m-Q8_0-00002-of-00002.gguf".into()),
+                vec![MAIN, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/mmproj-f16.gguf"],
+            ),
+        ] {
+            let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+            put("org/m", &files);
+            assert_eq!(gone("org/m"), lacks, "{what}");
+        }
+
+        // the index as it is now is read, not the one of before; a shard in a folder may be left out
+        let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+        put("org/m", &[MAIN, &two, "snapshots/c1/config.json", "snapshots/c1/model-00001-of-00002.safetensors"]);
+        assert_eq!(gone("org/m"), shard);
+        put("org/m", &[&index(r#""a": "model-00001-of-00002.safetensors""#)]);
+        assert_eq!(gone("org/m"), None);
+
+        // what `glyd pull` finishes before Glyd Code opens it: no revision's name, and no GGUF file, of which it would choose one
+        let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
+        put("org/m", &["snapshots/c1/config.json", "snapshots/c1/LICENSE", "snapshots/c1/model.safetensors"]);
+        assert!(gone("org/m").is_none() && unnamed(&d, "org/m"));
+        put("org/m", &["snapshots/c1/m.gguf"]);
+        assert!(!unnamed(&d, "org/m") && !unnamed(&d, "org/none"));
+        std::fs::remove_file(repo_folder(&d, "org/m").join("snapshots/c1/m.gguf")).unwrap();
+        put("org/m", &[MAIN]);
+        assert!(!unnamed(&d, "org/m"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The command for the rest of a download names the file that somebody chose, and is left out where the folder does not say which it was: a repo's name alone takes the file that
+    /// Glyd would choose, from nothing. And what is said to be here is what the download goes on from.
+    #[test]
+    fn the_rest_of_a_download_is_the_file_that_was_chosen() {
+        let d = std::env::temp_dir().join(format!("glyd-hub-rest-{}", std::process::id()));
+        let rest = |repo: &str, files: &[(&str, &str)]| {
+            let _ = std::fs::remove_dir_all(&d);
+            for (at, text) in files {
+                let at = repo_folder(&d, repo).join(at);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, text).unwrap();
+            }
+            rest_of(&d, repo, "the-name:1b")
+        };
+        let of = |file: &'static str| [("blobs/a.incomplete", "xx"), ("blobs/a.of", file)];
+        for (file, takes) in [
+            ("m-Q4_K_M.gguf", Some("org/m-GGUF:Q4_K_M")),
+            ("m-UD-Q4_K_XL.gguf", Some("org/m-GGUF:UD-Q4_K_XL")),
+            ("Q8_0/M-Q8_0-00002-of-00003.gguf", Some("org/m-GGUF:Q8_0")),
+            ("another-name.q5_k_m.gguf", Some("org/m-GGUF:q5_k_m")),
+            ("m.gguf", None),
+            ("mmproj-f16.gguf", None),
+            ("config.json", Some("the-name:1b")),
+            ("model-00001-of-00002.safetensors", Some("the-name:1b")),
+        ] {
+            assert_eq!(rest("org/m-GGUF", &of(file)).as_deref(), takes, "{file}");
+        }
+        // (the picture reader is coming, and the model is here)
+        assert_eq!(rest("org/m", &[of("mmproj-f16.gguf").as_slice(), &[("snapshots/c1/m-Q4_K_M.gguf", "x")]].concat()).as_deref(), Some("org/m:Q4_K_M"));
+        // (two files at once, of which either may have been chosen; and a part from before there was a note)
+        assert_eq!(rest("org/m", &[of("m-Q4_K_M.gguf").as_slice(), &[("blobs/b.incomplete", "x"), ("blobs/b.of", "m-Q8_0.gguf")]].concat()), None);
+        assert_eq!(rest("org/m", &[("blobs/a.incomplete", "xx"), ("blobs/a.ranges", "")]), None);
+        assert_eq!(rest("org/m", &[("blobs/a.incomplete", "xx"), ("snapshots/c1/config.json", "{}")]).as_deref(), Some("the-name:1b"));
+        // (nothing is here by halves: a note whose download is no more says nothing)
+        assert_eq!(rest("org/m", &[("blobs/a.of", "m-Q4_K_M.gguf"), ("refs/main", "c1")]).as_deref(), Some("the-name:1b"));
+
+        // each of the files is the one that its name takes among all of the repo's
+        let names = ["m-Q4_K_M.gguf", "m-UD-Q4_K_M.gguf", "m-Q8_0.gguf"];
+        for n in names {
+            let tag = crate::gguf::tag_of(n, "org/m-GGUF").unwrap();
+            assert_eq!(names.iter().find(|o| crate::gguf::is_of(o, &tag)), Some(&n), "{tag}");
+        }
+
+        // what is kept: whole files, and whole ranges of one that is coming; of another program's part nobody knows
+        rest("org/m", &[("blobs/a", "12345"), ("blobs/b.incomplete", "123456789"), ("blobs/b.of", "m.gguf")]);
+        assert_eq!(kept(&d, "org/m"), Some(5));
+        std::fs::write(repo_folder(&d, "org/m").join("blobs/b.ranges"), [0; 4]).unwrap();
+        assert_eq!(kept(&d, "org/m"), Some(5 + 9));
+        rest("org/m", &[("blobs/a", "12345"), ("blobs/b.incomplete", "123456789")]);
+        assert_eq!(kept(&d, "org/m"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
