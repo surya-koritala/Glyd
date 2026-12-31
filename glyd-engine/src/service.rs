@@ -3184,6 +3184,7 @@ struct Server {
     saving: Mutex<()>,
     /// `glyd tune` at work for a screen (`trying`).
     trying: Mutex<Option<trying::Trying>>,
+    health: Mutex<health::Health>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3206,6 +3207,7 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod health;
 mod holdings;
 mod settings;
 mod trying;
@@ -4696,7 +4698,13 @@ impl Towards {
                 None => {}
             }
             if !matches!(self.role, Role::Service) {
-                let why = "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.";
+                let asked: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let why = match asked["do"].as_str() {
+                    Some("health" | "mend" | "logs") => {
+                        "This model runs in a server of its own (glyd serve), which does not look after the rest: glyd doctor says in a terminal how this computer stands."
+                    }
+                    _ => "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.",
+                };
                 return error(&mut client, 409, why);
             }
             if let Some(kept) = self.screen.as_ref().and_then(|s| s.kept.as_ref()) {
@@ -5176,6 +5184,7 @@ fn serve_with(
         models: std::sync::RwLock::new(Arc::new(models)),
         saving: Mutex::default(),
         trying: Mutex::default(),
+        health: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),
@@ -10937,7 +10946,9 @@ mod way_tests {
             assert!(again.starts_with("HTTP/1.1 403 ") && !again.contains(&key), "{again}");
         }
         for wrong in ["", &way.key, &key[1..]] {
-            assert!(to(&way, SETTINGS, wrong, "{}").starts_with("HTTP/1.1 403 "), "{wrong}");
+            for body in ["{}", "{\"do\":\"health\"}", "{\"do\":\"mend\",\"mend\":\"start\"}", "{\"do\":\"logs\"}"] {
+                assert!(to(&way, SETTINGS, wrong, body).starts_with("HTTP/1.1 403 "), "{wrong} {body}");
+            }
         }
         // (a server of one model has read its settings as it started)
         assert!(to(&way, SETTINGS, &key, "{}").starts_with("HTTP/1.1 409 "));

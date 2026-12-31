@@ -8,7 +8,7 @@ use crate::cmdtable::{self, Flag, Kind, Scope};
 use crate::config::{ident, Source};
 use serde_json::{json, Value};
 
-/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
+/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}` (and `"health"`, `"mend"`, `"logs"`: health.rs), and for a change `"key"`, `"value"` (null: back to the default) and, to
 /// save, `"when"` (`Moment`).
 pub(crate) const PATH: &str = "/v1/glyd/settings";
 
@@ -644,6 +644,10 @@ impl No {
     pub(super) fn new(code: u16, why: &str) -> No {
         No { code, why: why.into(), nearest: None }
     }
+
+    pub(super) fn why(&self) -> &str {
+        &self.why
+    }
 }
 
 impl std::convert::From<String> for No {
@@ -737,7 +741,14 @@ impl Server {
             Some("unload") => self.rest(&v),
             Some("own") => self.own_model(&v),
             Some("try") => self.try_settings(&v),
-            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults or try".into(), nearest: None }),
+            Some("health") => self.show_health(&v),
+            Some("mend") => self.mend(&v),
+            Some("logs") => self.last_logs(),
+            _ => Err(No {
+                code: 400,
+                why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, try, health, mend or logs".into(),
+                nearest: None,
+            }),
         };
         match answer {
             Ok(v) => respond(s, 200, "application/json", &v.to_string()),

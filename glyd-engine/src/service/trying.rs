@@ -42,7 +42,7 @@ fn all(lines: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 /// The words that name the settings file `place` to `glyd tune`. None where it is not there yet: a file that is named has to be, and the usual one is made by the first who writes to it.
-fn file_named(place: Option<&Path>) -> Vec<std::ffi::OsString> {
+pub(super) fn file_named(place: Option<&Path>) -> Vec<std::ffi::OsString> {
     place.filter(|p| p.exists()).map(|p| vec!["--config".into(), p.into()]).unwrap_or_default()
 }
 
