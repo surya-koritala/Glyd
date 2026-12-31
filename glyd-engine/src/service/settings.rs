@@ -814,10 +814,11 @@ impl Server {
             let flag = r.flag().map(|f| f.name).unwrap_or(r.key);
             let thinks_not =
                 r.key == "no_think" && info.as_ref().and_then(|i| i["capabilities"].as_array()).is_some_and(|c| !c.iter().any(|c| c == "thinking"));
+            // (`source` says where it is set, and stands beside this on both screens)
             let held = match &from {
-                Origin::Start(Source::Env(var)) => Some(format!("Set by the environment variable {var}, so it can't be changed here.")),
-                Origin::Start(_) => Some(format!("Set with --{flag} when Glyd was started, so it can't be changed here.")),
-                Origin::Name => Some("It's part of the model's name. To change it, pick the same model at another quality in the list of models.".to_string()),
+                Origin::Start(Source::Env(var)) => Some(format!("It can't be changed here while {var} is set.")),
+                Origin::Start(_) => Some(format!("It can't be changed here while Glyd runs with --{flag}.")),
+                Origin::Name => Some("To change it, pick the same model at another quality in the list of models.".to_string()),
                 _ if thinks_not => Some("This model doesn't think.".to_string()),
                 _ if undrafted => Some("Drafting is off while chat memory is compressed.".to_string()),
                 // (one that is on may be turned off)
@@ -1598,9 +1599,9 @@ mod tests {
         };
         let (addr, _sv) = live_with(&Fakes::new(), None, None, true, held);
         let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
-        assert_eq!(row(&shown, "people.own", "users")["held"], "Set by the environment variable GLYD_USERS, so it can't be changed here.");
+        assert_eq!(row(&shown, "people.own", "users")["held"], "It can't be changed here while GLYD_USERS is set.");
         assert_eq!(row(&shown, "people.own", "users")["shown"], "8");
-        assert_eq!(row(&shown, "model.own", "context")["held"], "Set with --context when Glyd was started, so it can't be changed here.");
+        assert_eq!(row(&shown, "model.own", "context")["held"], "It can't be changed here while Glyd runs with --context.");
         for (key, value) in [("users", json!("2")), ("context", json!("8192")), ("users", Value::Null)] {
             let (code, v) = ask(addr, json!({"do": "save", "model": "a/x", "key": key, "value": value}));
             assert_eq!(code, 409, "{v}");
@@ -1608,7 +1609,10 @@ mod tests {
         assert_eq!(kept.text(), "[model.\"a/x\"]\nusers = 3\n");
         // a level in the model's name is the name's
         let named = ask(addr, json!({"do": "show", "model": "a/x:penguin"})).1;
-        assert!(row(&named, "model.own", "level")["held"].as_str().unwrap().starts_with("It's part of the model's name."));
+        let level = row(&named, "model.own", "level");
+        // (each says its own half, so that nothing stands there twice)
+        assert_eq!(level["source"], "Part of the model's name");
+        assert!(level["held"].as_str().unwrap().starts_with("To change it, pick the same model at another quality"));
     }
 
     /// The account's own program on this computer alone: no API key's holder, no page of another origin, no other key's signature; and only the settings of the screen.

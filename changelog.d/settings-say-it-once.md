@@ -1,0 +1,1 @@
+- In Glyd Code's settings, a setting that can't be changed there, such as the quality that the model's name gives, says so once and not twice.
