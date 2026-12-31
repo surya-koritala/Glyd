@@ -730,7 +730,7 @@ fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
     #[cfg(unix)]
     let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
     #[cfg(not(unix))]
-    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
+    let had = crate::hub::come_of(at, m.len()).unwrap_or(m.len());
     had.min(m.len())
 }
 
@@ -871,9 +871,9 @@ fn gguf_level(dir: &Path) -> Option<String> {
         if snap.path().join("config.json").exists() {
             return None;
         }
-        for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
-            let name = f.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".gguf") && !crate::gguf::beside_a_model(&name) {
+        // (those in folders of their own too, as one in parts often is)
+        for name in crate::gguf::ggufs_in(&snap.path()) {
+            if !crate::gguf::beside_a_model(&name) {
                 any = true;
                 quants.extend(crate::gguf::quant_of(&name).filter(|q| !quants.contains(q)));
             }
@@ -2048,6 +2048,17 @@ mod tests {
     /// The catalog's rule (docs/guide/src/catalog.md, P15): every entry of the repository's manifest names its license, says whether the Hub gates it, and says where the engine
     /// was measured on it (a record in the repository that exists) or that it was not (null).
     #[test]
+    fn a_ready_made_download_is_looked_for_where_the_catalog_has_one_or_does_not_say() {
+        let of = |field: &str| {
+            let text = format!("{{\"version\":1,\"families\":[{{\"name\":\"x\",\"models\":[{{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true{field}}}]}}]}}");
+            let e = Manifest::parse(&text).unwrap().families[0].models[0].clone();
+            ["kestrel", "linnet", "wren"].map(|l| e.may_be_ready(l))
+        };
+        assert_eq!([of(""), of(",\"ready\":[]"), of(",\"ready\":[\"wren\"]")], [[true; 3], [false; 3], [false, false, true]]);
+    }
+
+    /// Of every entry the catalog says what the first start and the lists go by.
+    #[test]
     fn every_entry_says_its_license_whether_it_is_gated_and_where_it_was_measured() {
         let v: serde_json::Value = serde_json::from_str(EMBEDDED).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -2066,6 +2077,10 @@ mod tests {
                     e["gated"].is_boolean() || matches!(e["gated"].as_str(), Some("auto" | "manual")),
                     "{who}: no \"gated\" (true, false, \"auto\" or \"manual\")"
                 );
+                let ready = e["ready"].as_array().unwrap_or_else(|| panic!("{who}: no \"ready\" (the levels there is a ready-made download at, or none)"));
+                assert!(ready.iter().all(|l| l.as_str().and_then(levels::by_name).is_some_and(|l| l.layout.is_some())), "{who}: {ready:?}");
+                let packs = &e["packs"]["level"];
+                assert!(packs.is_null() || ready.contains(packs), "{who}: its packs are a ready-made download");
                 let measured = e.get("measured").unwrap_or_else(|| panic!("{who}: no \"measured\" (a record in the repository, or null where there is none)"));
                 if let Some(path) = measured.as_str() {
                     assert!(root.join(path).exists(), "{who}: \"measured\" {path} is not in the repository");
@@ -2086,6 +2101,7 @@ mod tests {
         assert!(bad("\"license\":\"\"").contains("license"));
         assert!(bad("\"gated\":\"yes\"").contains("gated"));
         assert!(bad("\"measured\":\"../x\"").contains("measured"));
+        assert!(["\"wren\"", "[\"small\"]", "[\"penguin\"]", "[4]"].iter().all(|v| bad(&format!("\"ready\":{v}")).contains("ready")));
         assert!(bad("\"bytes\":\"7 GB\"").contains("bytes") && bad("\"parameters\":0").contains("parameters"));
         assert!(Manifest::parse("{\"version\":1,\"families\":[{\"name\":\"x\",\"models\":[{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"license\":\"mit\",\"gated\":\"manual\",\"measured\":null}]}]}").is_ok());
     }

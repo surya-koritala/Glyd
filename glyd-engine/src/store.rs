@@ -72,8 +72,6 @@ fn put_back(dir: &Path) {
 
 // ---- the pieces of a first run, in the order `glyd run` takes them ------------------------------------------------------------------------------------------
 
-const HUB: &str = "https://huggingface.co";
-
 /// A Hub repo id: ORG/NAME, no more.
 pub fn looks_like_repo(model: &str) -> bool {
     let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
@@ -81,12 +79,25 @@ pub fn looks_like_repo(model: &str) -> bool {
     matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if ok(a) && ok(b))
 }
 
-/// The Hub's refusal in words.
-pub fn hub_refusal(model: &str) -> Refusal {
-    Refusal::new(
-        format!("the Hugging Face Hub would not show {model}: the name is wrong, or it is a gated or private model"),
-        format!("Check the name (ORG/NAME, as in google/gemma-4-12B-it). For a gated model, accept its licence at {HUB}/{model}, then run: glyd login   (it takes a token from {HUB}/settings/tokens)"),
-    )
+/// How the Hub at `endpoint` is given a token that it takes: by a login, or where a variable of the environment has one, which goes before a login, by that.
+fn with_a_token(endpoint: &str, whose: &str) -> String {
+    let from = format!("{}/settings/tokens", endpoint.trim_end_matches('/'));
+    match hub::token_variable() {
+        Some(k) => format!("set {k} to a token{whose}, from {from}   (it goes before the one of glyd login)"),
+        None => format!("run: glyd login   (it takes a token{whose} from {from})"),
+    }
+}
+
+/// The refusal of `hub` to say anything of `model`, in words. Where it does not accept the token that was sent, that is said too: it may be the reason, and with a wrong name it is not.
+pub fn hub_refusal<S: Answers>(hub: &Hub<S>, model: &str) -> Refusal {
+    let (named, at) = (hub::named(hub.endpoint()), hub.endpoint());
+    let what = format!("{named} would not show {model}: the name is wrong, or it is a gated or private model");
+    let name = "the name (ORG/NAME, as in google/gemma-4-12B-it)";
+    if hub.has_token() && matches!(hub.whoami(), Err(HubError::Denied(401))) {
+        return Refusal::new(format!("{what}. And it doesn't accept your token"), format!("{}. Then check {name}", hub::another_token()));
+    }
+    let mirror = if named.contains("HF_ENDPOINT") { ", and HF_ENDPOINT, the address that is asked in place of huggingface.co" } else { "" };
+    Refusal::new(what, format!("Check {name}{mirror}. For a gated model, accept its licence at {at}/{model}, then {}", with_a_token(at, "")))
 }
 
 /// The words that say a refusal is of a gated model the token cannot reach (`gated_refusal`): the service answers such a pull 403.
@@ -105,9 +116,9 @@ pub fn gated_refusal(model: &str, gate: &str, token: bool, endpoint: &str) -> Re
     Refusal::new(
         what,
         format!(
-            "Accept its terms on its page, {}, signed in to the Hub{wait}; then run: glyd login   (with a read token of that account, from {}/settings/tokens)",
+            "Accept its terms on its page, {}, signed in to the Hub{wait}; then {}",
             crate::license::card_url(model, endpoint),
-            endpoint.trim_end_matches('/')
+            with_a_token(endpoint, " of that account")
         ),
     )
 }
@@ -126,7 +137,7 @@ pub fn refused<S: Answers>(hub: &Hub<S>, model: &str, remote: Option<&Remote<S>>
     };
     match gate {
         Some(g) => gated_refusal(model, &g, hub.has_token(), hub.endpoint()),
-        None => hub_refusal(model),
+        None => hub_refusal(hub, model),
     }
 }
 
@@ -234,7 +245,7 @@ fn plan_at<S: Answers>(hub: Hub<S>, model: &str, revision: &str, exact: bool) ->
     }
     let remote = match hub.list(model, revision) {
         Ok(r) => r,
-        Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
+        Err(HubError::Denied(_)) => return Err(hub_refusal(&hub, model)),
         Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix())),
     };
     // (a gated repo lists its files to anyone and gives them to an account with access alone: one the token here cannot reach is refused now, in words,
@@ -1248,7 +1259,7 @@ mod tests {
         assert!(is_gated(&r) && r.what == format!("org/model {GATED}, and the Hugging Face token here has no access to it"), "{r}");
         assert!(
             r.fix.starts_with(&format!("Accept its terms on its page, {endpoint}/org/model, signed in to the Hub (its authors grant access by hand"))
-                && r.fix.contains("then run: glyd login"),
+                && r.fix.contains("glyd login"),
             "{r}"
         );
         let r = plan_on(fresh(None), "org/model", false).err().unwrap();
@@ -1261,7 +1272,17 @@ mod tests {
         // a model the Hub does not say is gated: the words as they were (a wrong name, or a private model)
         *m.about.lock().unwrap() = String::new();
         let r = refused(&fresh(None), "org/model", None);
-        assert!(!is_gated(&r) && r.what.contains("would not show org/model"), "{r}");
+        assert!(!is_gated(&r) && r.what.contains("would not show org/model") && !r.what.contains("token"), "{r}");
+        // (this Hub knows no token, and says so: that is said beside the name, as either may be wrong; and that it is no Hugging Face's)
+        assert!(r.what.contains("(HF_ENDPOINT)") && r.fix.contains("HF_ENDPOINT"), "{r}");
+        *m.instead.lock().unwrap() = Some(("401 Unauthorized", "Content-Type: application/json\r\n"));
+        let r = plan_on(fresh(Some("t")), "org/model", false).err().unwrap();
+        assert!(
+            r.what.ends_with("a gated or private model. And it doesn't accept your token")
+                && r.fix.ends_with("Then check the name (ORG/NAME, as in google/gemma-4-12B-it)"),
+            "{r}"
+        );
+        *m.instead.lock().unwrap() = None;
         // the gate open to the token: planned, downloaded with its card and license files, and the line of its license said at the end
         *m.about.lock().unwrap() = r#","gated":"auto","cardData":{"license":"llama3.2"}"#.into();
         *m.closed.lock().unwrap() = false;

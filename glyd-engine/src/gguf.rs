@@ -1614,7 +1614,7 @@ pub(crate) fn split_quant(model: &str) -> (&str, Option<&str>) {
 }
 
 /// The `.gguf` files of `dir` and of its folders (as their paths from `dir`).
-fn ggufs_in(dir: &Path) -> Vec<String> {
+pub(crate) fn ggufs_in(dir: &Path) -> Vec<String> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = e.file_name().into_string() else { continue };

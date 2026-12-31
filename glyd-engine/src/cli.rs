@@ -5116,7 +5116,7 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         });
     }
     // (offline the Hub was not asked: nothing is said of what it has, but which file is missing here)
-    if store::looks_like_repo(model) && crate::net::offline().is_some() {
+    if store::looks_like_repo(crate::gguf::split_quant(model).0) && crate::net::offline().is_some() {
         let (what, fix) = hub::offline_refusal(model);
         return Err(Refusal::new(what, fix));
     }
@@ -5658,6 +5658,9 @@ pub fn login(_a: &Args) -> i32 {
         Ok(who) => match hub::save_token(&token) {
             Ok(p) => {
                 println!("Logged in{}; the token is saved in {}.", if who.is_empty() { String::new() } else { format!(" as {who}") }, p.display());
+                if let Some(k) = hub::token_variable().filter(|k| std::env::var(k).is_ok_and(|v| v.trim() != token)) {
+                    println!("{k} is set in the environment and goes before it: take it out there for this login to be used.");
+                }
                 0
             }
             Err(e) => fail(&ui, &Refusal::new(format!("cannot save the token: {e}"), "Set HF_TOKEN=TOKEN in the environment instead")),
