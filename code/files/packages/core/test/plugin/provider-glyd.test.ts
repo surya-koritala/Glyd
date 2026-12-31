@@ -86,7 +86,7 @@ describe("GlydPlugin", () => {
       state.models = { "one:wren": { status: "loaded", window: 49_152, images: true }, "two:wren": { status: "unloaded", window: 1 }, other: { status: "unloaded", window: 5 } }
       const model = yield* start(http.url.origin)
       expect(yield* model("one:wren")).toMatchObject({
-        limit: { context: 49_152, output: 16_384 },
+        limit: { context: 49_152, output: 12_288 },
         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
       })
       expect(yield* model("two:wren")).toMatchObject({ limit: { context: 65_536 }, capabilities: { input: ["text"] } })
@@ -207,6 +207,6 @@ describe("GlydPlugin", () => {
   )
 
   it.live("the room of a reply is what Glyd's own command plans for", () =>
-    Effect.sync(() => expect([8_192, 32_767, 32_768, 131_071, 131_072].map(replyRoom)).toEqual([1_024, 4_095, 16_384, 16_384, 32_000])),
+    Effect.sync(() => expect([8_192, 32_767, 32_768, 65_536, 131_072].map(replyRoom)).toEqual([1_024, 4_095, 8_192, 16_384, 32_000])),
   )
 })
