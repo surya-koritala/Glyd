@@ -911,6 +911,11 @@ fn quantized_said(file: &str, types: &str) -> String {
     )
 }
 
+/// The same of a file whose blocks may be held as they are (`gguf_held::may`): the plan says which are, once it is made.
+fn as_lossy_said(file: &str, types: &str) -> String {
+    format!("glyd: {file} holds quantized weights: {types}. The model is as lossy as the file is, not the release's weights")
+}
+
 /// The quantized types of the GGUF file a directory was made from (`materialize` and `plan_dir` write them to its `gguf-source.json`); None for
 /// another directory or one made from a 16-bit file. `dir` may carry a level's tag (`DIR:kestrel`).
 pub fn quantized_of(dir: &str) -> Option<String> {
@@ -1349,6 +1354,11 @@ fn shown_name(name: &str) -> String {
 /// directory): config.json, generation_config.json, tokenizer.json, tokenizer_config.json and model.safetensors. A model of another architecture, or a quantized one, is refused before
 /// anything is written.
 pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf> {
+    materialize_for(path, root, false, log)
+}
+
+/// `materialize`, `own`: of a file whose blocks may be held as they are.
+fn materialize_for(path: &Path, root: &Path, own: bool, log: &dyn Fn(&str)) -> Done<PathBuf> {
     let f = File::open(path)?;
     let g = &f.gguf;
     let first = f.path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -1368,7 +1378,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let mut source = vec![("file".into(), J::String(recorded_file)), ("size".into(), J::Number(size.to_string())), ("files".into(), J::String(stamp))];
     if let Some(types) = &lossy {
         source.push(("quantized".into(), J::String(types.clone())));
-        log(&quantized_said(&file, types));
+        log(&if own { as_lossy_said(&file, types) } else { quantized_said(&file, types) });
     }
     // (a converter's merged form: kept, and said, as a quantized file's types are)
     if !row.merged.is_empty() {
@@ -1408,7 +1418,10 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let tmp = root.join(format!(".tmp-{}-{stem}-{key}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
-    log(&format!("glyd: {file}'s weights are {} as they are loaded, and no copy of them is written", if lossy.is_some() { "decoded" } else { "read from it" }));
+    log(&format!(
+        "glyd: {file}'s weights are {} as they are loaded, and no copy of them is written",
+        if lossy.is_some() && !own { "decoded" } else { "read from it" }
+    ));
     // (what is read back within an ulp and not bit for bit, said)
     for (how, stored) in [(Values::LogNeg, "-exp(A_log)"), (Values::Log, "exp(A_log)")] {
         let near: Vec<&str> = outs.iter().filter(|o| o.values == how).map(|o| o.name.as_str()).collect();
@@ -1726,7 +1739,13 @@ fn hub_headers(hub: &Hub, remote: &hub::Remote, parts: &[hub::Entry]) -> Done<(G
 /// is taken where none is named). Some(the directory, with MODEL's `:level` kept), or None where MODEL is not one of these. `plan`: for a
 /// planning command (`plan_dir`): the directory has the config alone, and a repo that is not downloaded is read by its files' headers, not downloaded.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
-    resolve_in(model, log, plan, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
+    resolve_in(model, log, plan, false, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
+}
+
+/// `resolve` for the command `a`, whose GGUF's blocks are held as they are where it may (`gguf_held::may`) and they can be.
+pub fn resolve_for(a: &Args, model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
+    let own = crate::gguf_held::may(a, false);
+    resolve_in(model, log, plan, own, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
 }
 
 /// What a run of the GGUF file `file` takes of the disk, for `glyd fit`: the bytes `need` still to download, against those `free` where downloads go.
@@ -1751,14 +1770,25 @@ fn pinned(cache: &Path, repo: &str) -> Option<PathBuf> {
 }
 
 /// `resolve` with the engine's cache `cache`, the Hub's cache `hub_cache` and the Hub `hub` (the environment's, or a test's: made only where it is asked);
-/// `offline`: nothing is asked of the network.
-fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
+/// `offline`: nothing is asked of the network. `own`: the file's blocks may be held as they are, where the model names no level.
+#[allow(clippy::too_many_arguments)]
+fn resolve_in(
+    model: &str,
+    log: &dyn Fn(&str),
+    plan: bool,
+    own: bool,
+    cache: &Path,
+    hub_cache: &Path,
+    hub: &dyn Fn() -> Hub,
+    offline: bool,
+) -> Done<Option<String>> {
     // (a model of Ollama's store, by its name there: the file its manifest names, read where it is)
     let blob = if crate::others::is_ollama(model) { Some(crate::others::ollama_model(model)?) } else { None };
     let (path, level) = blob.as_ref().map_or_else(|| split_level(model), |(p, level)| (p.as_str(), *level));
     if blob.is_some() {
         log(&format!("glyd: {model} is read from Ollama's folder ({}), which stays as it is", crate::os::tilde(Path::new(path))));
     }
+    let own = own && level.is_empty();
     let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
     let made = |p: &Path, repo: Option<&str>| -> Done<Option<String>> {
         let dir = if plan {
@@ -1766,18 +1796,19 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
             let label = f.path.file_name().map_or_else(|| "model".into(), |n| shown_name(&n.to_string_lossy()));
             let dir = plan_dir_of(&f.gguf, &label, repo, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
             if let Some(types) = quantized(&f.gguf) {
-                log(&quantized_said(&label, &types));
+                log(&if own { as_lossy_said(&label, &types) } else { quantized_said(&label, &types) });
             }
             sampling_said(&f.gguf).iter().for_each(|l| log(l));
             dir
         } else {
-            materialize(p, &cache.join("gguf"), log)?
+            materialize_for(p, &cache.join("gguf"), own, log)?
         };
-        // (its blocks held at their own size, where the run asks for it: noted for the directory, which the loader and the planner read by)
-        if crate::gguf_held::asked() {
+        // (its blocks as they are, where no level is named: noted for the directory, which the planner and the loader read by. The directory of a run that names one is read as any other)
+        crate::gguf_held::forget(&dir);
+        if own {
             let f = File::open(p)?;
             let (g, (_, _, outs)) = (f.gguf.clone(), read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?))?);
-            crate::gguf_held::note(&dir, Some(f), &g, &outs).iter().for_each(|l| log(l));
+            crate::gguf_held::note(&dir, Some(f), &g, &outs);
         }
         Ok(Some(format!("{}{level}", dir.display())))
     };
@@ -1853,13 +1884,14 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         };
         let dir = plan_dir_of(&g, &label, Some(path), &cache.join("gguf-plan"), &data)?;
         if let Some(types) = quantized(&g) {
-            log(&quantized_said(&label, &types));
+            log(&if own { as_lossy_said(&label, &types) } else { quantized_said(&label, &types) });
         }
         sampling_said(&g).iter().for_each(|l| log(l));
         let free = hub::disk_free(&crate::store::existing_ancestor(hub_cache));
         log(&disk_said(base(pick), hub.missing(&remote, &wanted), free));
-        if crate::gguf_held::asked() {
-            crate::gguf_held::note(&dir, None, &g, &read(&g, &data)?.2).iter().for_each(|l| log(l));
+        crate::gguf_held::forget(&dir);
+        if own {
+            crate::gguf_held::note(&dir, None, &g, &read(&g, &data)?.2);
         }
         return Ok(Some(format!("{}{level}", dir.display())));
     }
@@ -1898,7 +1930,7 @@ pub fn pull(model: &str, log: &dyn Fn(&str)) -> Done<Option<String>> {
 
 /// `pull` with the engine's cache `cache`, the Hub's cache `hub_cache` and the Hub `hub`; `offline`: nothing is asked of the network.
 fn pull_in(model: &str, log: &dyn Fn(&str), cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
-    let Some(dir) = resolve_in(model, log, false, cache, hub_cache, hub, offline)? else { return Ok(None) };
+    let Some(dir) = resolve_in(model, log, false, false, cache, hub_cache, hub, offline)? else { return Ok(None) };
     let dir = Path::new(split_level(&dir).0);
     let file = json::parse(&std::fs::read_to_string(dir.join(SOURCE)).unwrap_or_default())
         .ok()
@@ -1920,7 +1952,7 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
         _ => return None,
     };
     let model = a.pos.get(1)?.clone();
-    match resolve(&model, &|s| eprintln!("{s}"), plan) {
+    match resolve_for(a, &model, &|s| eprintln!("{s}"), plan) {
         Ok(Some(dir)) => {
             // (fit and serve name the model as it was given, not by the cache's folder)
             if plan {
@@ -2703,6 +2735,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// What of real files is held at their own size (the same headers): the matrices' bytes in bf16, in the file and on the GPU, and each tensor decoded.
+    #[test]
+    #[ignore = "needs GLYD_TEST_GGUF_HEADERS"]
+    fn what_of_real_headers_is_held() {
+        let dir = PathBuf::from(std::env::var_os("GLYD_TEST_GGUF_HEADERS").expect("set GLYD_TEST_GGUF_HEADERS"));
+        for p in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "head")) {
+            let len: u64 = std::fs::read_to_string(p.with_extension("size")).unwrap().trim().parse().unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            let mut g = Gguf::parse_header(&bytes, len).unwrap();
+            // (a file's second part: `NAME.head2`, `NAME.size2`)
+            if let Ok(more) = std::fs::read(p.with_extension("head2")) {
+                let len = std::fs::read_to_string(p.with_extension("size2")).unwrap().trim().parse().unwrap();
+                g = merge(vec![("1".into(), g), ("2".into(), Gguf::parse_header(&more, len).unwrap())]).unwrap();
+            }
+            // (a small tensor's values past the bytes at hand: ones, which no matrix's size depends on)
+            let data = |t: &Tensor| -> Option<Vec<f32>> {
+                let start = (g.data_offset + t.offset) as usize;
+                let own = bytes.get(start..start + t.bytes? as usize).filter(|_| t.part == 0).and_then(|b| floats(t.ty, b));
+                own.or_else(|| Some(vec![1.0; t.dims.iter().product::<u64>() as usize]))
+            };
+            let outs = read(&g, &data).unwrap_or_else(|e| panic!("{}: {e}", p.display())).2;
+            eprintln!("{}\n{}", p.display(), crate::gguf_held::report(&g, &outs));
+            // (and the matrices the loader packs of it: each held that the plan counts so, at the plan's bytes)
+            let tmp = temp("held-headers");
+            let made = plan_dir(&g, "held.gguf", &tmp, &data).unwrap();
+            assert!(crate::gguf_held::note(&made, None, &g, &outs));
+            let held = crate::gguf_held::of(&made).unwrap();
+            eprintln!("{}", held.account(false).lines().join("\n"));
+            let c = crate::runtime::config::ModelConfig::load(&made).unwrap();
+            let d = crate::runtime::describe::describe_config(&c).unwrap();
+            let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap(), 4096).unwrap();
+            let table = crate::sizes::Table::from_dir(&made).unwrap();
+            let items = crate::dynamic::packed_mats(&low, &table);
+            let (mut bytes, mut decoded) = (0, Vec::new());
+            for it in &items {
+                match held.item_bytes(&it.members, it.rows, it.cols) {
+                    Some(b) => bytes += b,
+                    None => decoded.push(format!("{} ({} x {})", it.members.join(" + "), it.rows, it.cols)),
+                }
+            }
+            let own = held.table(&table, &items, false);
+            let changed: Vec<_> = table.rows.iter().zip(&own.rows).filter(|(a, b)| a != b).map(|x| x.1).collect();
+            assert_eq!(changed.iter().map(|r| r.bytes).sum::<u64>(), bytes, "{}", p.display());
+            eprintln!("  the loader's {} matrices but the experts: {bytes} bytes held; decoded: {decoded:?}\n", items.len());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
     #[test]
     fn counts_past_what_the_file_holds_are_refused_before_anything_is_built_over_them() {
         // a small header that says 4 billion layers, or 4 billion experts: refused at once, naming the key (it made the description build every
@@ -2874,27 +2954,27 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A model whose matrices are Q4_K, Q6_K, Q4_0 and Q8_0 blocks (one mixed a product), held at the file's own size (src/gguf_held.rs): each matrix the loader
-    /// packs is, decoded, the decoded directory's bf16 words, and takes the bytes the plan counts; a matrix of another type beside one leaves its group decoded;
-    /// and a level that is not lossless packs the decoded words.
+    /// A model whose matrices are blocks of a real file's types (two a product), held at the file's own size (src/gguf_held.rs): each matrix the loader
+    /// packs is, decoded, the decoded directory's bf16 words, and takes the bytes the plan counts; a matrix of a type no kernel reads leaves those it may be
+    /// stacked with decoded; and a level that is not lossless packs the decoded words.
     #[test]
     fn a_model_held_at_the_files_size_is_the_decoded_one_and_what_the_plan_counts() {
         use crate::gguf_quant as q;
         use crate::weights::{pack_item_as, pack_item_map, Item, Layout};
         let dir = temp("held");
         // (four heads of 64 channels, a feed-forward of 512, 320 tokens: every matrix of 256 rows and columns or more)
-        let file = |ffn_down: u32| {
+        let file = |ffn_gate: u32, ffn_up: u32| {
             sized_model(1, 256, [4, 4, 64, 512, 59, 128], &|name, x| {
                 let ty = match name {
                     n if n.contains("norm") => return (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     "token_embd.weight" | "blk.0.attn_v.weight" => q::Q6_K,
-                    "blk.0.ffn_gate.weight" => q::Q4_0,
-                    "blk.0.ffn_up.weight" => q::Q8_0,
-                    "blk.0.ffn_down.weight" => ffn_down,
+                    "blk.0.ffn_gate.weight" => ffn_gate,
+                    "blk.0.ffn_up.weight" => ffn_up,
+                    "blk.0.ffn_down.weight" => q::IQ4_XS,
                     _ => q::Q4_K,
                 };
                 // (a type with no kernel: blocks of zero bytes)
-                if !matches!(ty, q::Q4_0 | q::Q8_0 | q::Q4_K | q::Q6_K) {
+                if ty == q::Q5_1 {
                     let (values, size) = q::block(ty).unwrap();
                     return (ty, vec![0; x.len() / values * size]);
                 }
@@ -2902,17 +2982,30 @@ pub(crate) mod tests {
             })
             .remove(0)
         };
-        for (name, down, whole) in [("held", q::Q6_K, true), ("part", q::Q5_K, false)] {
+        for (name, gate, up, whole) in
+            [("held", q::Q4_0, q::Q8_0, true), ("iq", q::IQ3_XXS, q::IQ3_S, true), ("k", q::Q5_K, q::Q3_K, true), ("part", q::Q4_K, q::Q5_1, false)]
+        {
             let path = dir.join(format!("{name}.gguf"));
-            std::fs::write(&path, file(down)).unwrap();
+            std::fs::write(&path, file(gate, up)).unwrap();
             let made = materialize(&path, &dir.join("cache"), &|_| {}).unwrap_or_else(|r| panic!("{}", r.what));
             let f = File::open(&path).unwrap();
             let (g, (_, _, outs)) = (f.gguf.clone(), read(&f.gguf, &|t| floats(t.ty, f.data(t).ok()?)).unwrap());
             let c = crate::runtime::config::ModelConfig::load(&made).unwrap();
             let before = crate::weights::Config::load(&made).unwrap();
-            let said = crate::gguf_held::note(&made, Some(f), &g, &outs).expect("some of it is held");
-            assert_eq!(said.contains("decoded to bf16: "), !whole, "{said}");
+            assert!(crate::gguf_held::note(&made, Some(f), &g, &outs), "some of it is held");
             let held = crate::gguf_held::of(&made).unwrap();
+            // (what is said: every type held with its memory, and the one no kernel reads with the matrix it is stacked with)
+            let (lines, a) = (held.account(false).lines(), held.account(false));
+            assert!(lines[0].starts_with("Held as the file has it: ") && lines[0].contains("Q6_K (2 matrices, "), "{lines:?}");
+            assert_eq!((lines.len(), a.unpacked.is_empty()), (if whole { 1 } else { 3 }, whole), "{lines:?}");
+            assert!(
+                whole
+                    || lines[1].contains("Q5_1 (1 matrix), a type that no product here reads yet")
+                        && lines[2].contains("Q4_K (1 matrix), stacked in one product"),
+                "{lines:?}"
+            );
+            assert!(a.held.values().all(|s| s.memory >= s.file && s.memory * 16 <= s.file * 17) && a.unpacked.values().all(|s| s.memory > s.file), "{a:?}");
+            assert_eq!(a.json()["held"].as_array().unwrap().len(), a.held.len());
             let sizes = crate::plan::sizing::dense_held(made.to_str().unwrap(), &c).unwrap();
             let d = crate::runtime::describe::describe_config(&c).unwrap();
             let low = crate::dynamic::split::lowered_described(&d, 1, 128).unwrap();
@@ -2920,10 +3013,10 @@ pub(crate) mod tests {
             let (mut bytes, mut n) = (0, 0);
             for p in crate::pack::described(&d, &low).unwrap().0 {
                 let it = Item { members: p.parts.iter().map(|x| x.0.clone()).collect(), rows: p.rows(), cols: p.cols };
-                let ffn = it.members[0].contains(".mlp.");
+                let stacked = it.members[0].contains(".gate_proj.");
                 let got = pack_item_as(&ck, &it, Layout::Tiered, &Default::default()).unwrap();
                 let words = |b: u32| matches!(got.words, crate::ffi::Words::Tiered { tiers, .. } if tiers[0] >> 24 == b);
-                assert_eq!(words(crate::fold::GGUF_TAG), whole || !ffn, "{:?}", it.members);
+                assert_eq!(words(crate::fold::GGUF_TAG), whole || !stacked, "{:?}", it.members);
                 if words(crate::fold::GGUF_TAG) {
                     let own = (got.data.len() + got.b1.len() + got.b2.len()) as u64;
                     assert_eq!(held.item_bytes(&it.members, it.rows, it.cols), Some(own), "{:?}", it.members);
@@ -2943,8 +3036,68 @@ pub(crate) mod tests {
             assert_eq!(crate::plan::sizing::weights(&with, Layout::Int6), crate::plan::sizing::weights(&before, Layout::Int6));
             // (and the dynamic route's table: each tensor held at its own bytes, the others as they were)
             let table = crate::sizes::Table::from_dir(&made).unwrap();
-            let own = held.table(&table, true);
-            assert!(table.rows.iter().zip(&own.rows).all(|(a, b)| a.name == b.name && (a == b || (b.bytes < a.bytes && b.dtype.starts_with('Q')))));
+            let own = held.table(&table, &crate::dynamic::packed_mats(&low, &table), true);
+            assert!(table.rows.iter().zip(&own.rows).all(|(a, b)| a.name == b.name && (a == b || (b.bytes < a.bytes && b.dtype.contains('Q')))));
+            // (as many as the packs' in all)
+            assert_eq!(table.rows.iter().zip(&own.rows).filter(|(a, b)| a != b).map(|(_, b)| b.bytes).sum::<u64>(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quantized file that is named with no level is planned as the file has it: `fit` counts it at the file's own size, says what is held and what is unpacked, and names no level in the command that runs the
+    /// plan. One that is named with a level, penguin too, is unpacked as at that level; so is one for a GPU of another maker, a cluster, `--lossy` and a server that takes new weights.
+    #[test]
+    fn a_file_named_with_no_level_is_planned_as_it_is() {
+        let args = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let on = |more: &[&str]| crate::gguf_held::may(&args(&[&["fit", "m.gguf", "--machine", "rtx4090"], more].concat()), false);
+        assert!(on(&[]) && !on(&["--lossy"]) && !on(&["--cluster"]) && !on(&["--weights-dir", "w"]));
+        assert!(!crate::gguf_held::may(&args(&["fit", "m.gguf", "--machine", "rtx4090"]), true));
+        assert!(!crate::gguf_held::may(&args(&["fit", "m.gguf", "--machine", "rx7900xtx"]), false));
+        let dir = temp("as-it-is");
+        let file = dir.join("small-Q4_K_M.gguf");
+        // (two heads of 128 channels, which a plan takes)
+        let model = sized_model(1, 256, [2, 2, 128, 512, 59, 65536], &|name, x| match name.contains("norm") {
+            true => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+            false => (gguf_quant::Q4_K, crate::gguf_held::blocks(gguf_quant::Q4_K, x.len(), &mut (name.len() as u64 * 977))),
+        });
+        std::fs::write(&file, &model[0]).unwrap();
+        let never = || -> Hub { panic!("nothing is asked of the Hub") };
+        let fit_with = |level: &str, own: bool, more: &[&str]| {
+            let (name, said) = (format!("{}{level}", file.display()), std::cell::RefCell::new(Vec::new()));
+            let made =
+                resolve_in(&name, &|l| said.borrow_mut().push(l.to_string()), true, own, &dir.join("cache"), &dir.join("hub"), &never, true).unwrap().unwrap();
+            let f = crate::plan::fit_report(&args(&[&["fit", &made, "--machine"], more].concat())).unwrap_or_else(|r| panic!("{}", r.what));
+            (f, said.into_inner().join("\n"))
+        };
+        let fit = |level: &str, own: bool| fit_with(level, own, &["rtx4090"]);
+        let (own, said) = fit("", true);
+        assert!(said.contains("holds quantized weights: Q4_K") && said.contains("as lossy as the file") && !said.contains("decoded"), "{said}");
+        assert!(own.text.contains("This GGUF runs as the file has it:\n  Held as the file has it: Q4_K (") && !own.text.contains("Unpacked"), "{}", own.text);
+        assert!(
+            own.text.contains(":kestrel, which rounds the file's values once more") && own.json["gguf"]["faster"].as_str().unwrap().ends_with(":kestrel"),
+            "{}",
+            own.text
+        );
+        let held = own.json["gguf"]["held"].as_array().unwrap_or_else(|| panic!("{}", own.text));
+        assert!(held.len() == 1 && held[0]["type"] == "Q4_K" && own.json["gguf"]["unpacked"].as_array().unwrap().is_empty(), "{:?}", own.json["gguf"]);
+        // (the longest context that is tried, not the 8,192 tokens of the family's row, which the unpacked file has)
+        assert_eq!(own.json["context"].as_u64(), Some(32768), "{}", own.text);
+        // (which takes no user's place: a shorter one where the longest does not hold all that are asked for)
+        let (many, _) = fit_with("", true, &["rtx4090", "--users", "1024"]);
+        let context = many.json["context"].as_u64().unwrap();
+        assert!((8192..32768).contains(&context) && !many.text.contains("of the 1024 users"), "{}", many.text);
+        // (on the GPU whose products of a few rows read these blocks: no other form is the faster one, and the figure is the packs' pace)
+        let (l4, _) = fit_with("", true, &["l4"]);
+        assert!(!l4.text.contains("Faster, and close") && l4.json["gguf"]["faster"].is_null(), "{}", l4.text);
+        let speed = |level: &str| fit_with(level, true, &["l4"]).0.json["tokens_per_second"].as_f64().unwrap();
+        assert!(speed("") > speed(":kestrel"), "{}", l4.text);
+        let serve = own.json["launch"]["serve"].as_str().unwrap();
+        assert!(!serve.contains(":penguin") && serve.contains(" --context "), "{serve}");
+        for (level, may) in [(":penguin", true), ("", false)] {
+            let (f, said) = fit(level, may);
+            assert!(f.json["gguf"].is_null() && said.contains("Each is decoded"), "{level}: {}", f.text);
+            assert!(f.json["launch"]["serve"].as_str().unwrap().contains(":penguin"), "{}", f.text);
+            assert!(f.json["weights_bytes"].as_u64() > own.json["weights_bytes"].as_u64(), "{} and {}", f.json["weights_bytes"], own.json["weights_bytes"]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3374,13 +3527,13 @@ pub(crate) mod tests {
         assert!(bare.starts_with(&format!("Pulled org/model: {here}")), "{bare}");
         // `run` and `serve` read the file through its directory, `fit` and the planning commands the headers' directory alone
         for name in ["org/model:Q8_0", "org/model"] {
-            let copy = resolve_in(name, &log, false, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
+            let copy = resolve_in(name, &log, false, false, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
             assert!(Path::new(&copy).join("model.safetensors").exists() && copy.contains("gguf"), "{name}: {copy}");
-            let planned = resolve_in(name, &log, true, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
+            let planned = resolve_in(name, &log, true, false, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
             assert!(Path::new(&planned).join("config.json").exists() && !Path::new(&planned).join("model.safetensors").exists(), "{name}: {planned}");
             // (the same where the network is not asked for and does not answer: a file of the quantization named is read with no word to the Hub, and with no
             // quantization named the Hub's listing is asked, and what is here is read where it gives none)
-            let live = resolve_in(name, &log, false, &cache, &hub_dir, &refused, false);
+            let live = resolve_in(name, &log, false, false, &cache, &hub_dir, &refused, false);
             assert_eq!(live.unwrap().as_deref(), Some(copy.as_str()), "{name}");
         }
         // a quantization that is not here is said so, in words, and nothing is downloaded
@@ -3388,11 +3541,11 @@ pub(crate) mod tests {
         assert!(e.what.contains("none of the GGUF files here is Q4_K_M"), "{}", e.what);
         // a network that does not answer, with no `--offline`: what is here is what is read, and a name that is not a GGUF repo is not one
         assert_eq!(pull_in("org/model", &log, &cache, &hub_dir, &refused, false).unwrap().unwrap(), bare);
-        assert_eq!(resolve_in("org/other", &log, false, &cache, &hub_dir, &never, true).unwrap(), None);
+        assert_eq!(resolve_in("org/other", &log, false, false, &cache, &hub_dir, &never, true).unwrap(), None);
         assert_eq!(m.log.lock().unwrap().len(), asked, "the Hub was not asked");
         // a repo downloaded by a glyd that pinned nothing is not found offline, and one pull with the network pins it
         std::fs::remove_file(&main).unwrap();
-        assert_eq!(resolve_in("org/model:Q8_0", &log, false, &cache, &hub_dir, &never, true).unwrap(), None);
+        assert_eq!(resolve_in("org/model:Q8_0", &log, false, false, &cache, &hub_dir, &never, true).unwrap(), None);
         assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &hub, false).unwrap().unwrap(), line);
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "c".repeat(40));
         assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &never, true).unwrap().unwrap(), line);

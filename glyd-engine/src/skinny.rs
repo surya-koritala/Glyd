@@ -4,7 +4,7 @@
 //! does; the result is deterministic, and the same as the library's to the sums' rounding (both round each weight, (code - bias) times its scale, to bf16 once and sum in fp32: their errors against the exact product
 //! are equal to the digit).
 //!
-//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--whole-rows] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
+//! `glyd-engine skinnybench [--errors] [--bits 4,5,6,13] [--prefill 2048,8192] [--shared-tile] [--whole-rows] [--gguf] [--m 1,2,4,8 (to 48)] [--shapes all|NAME,...] [--mb N (1024)]`, `skinnybench --chain` (`bench::chain`: when a product begins) (a development build's; 13 bits: the exact four-bit layout; --errors: at every shape the error against the exact product beside the library's, and no times): the kernels against the CPU decode of a packed random matrix and against the library's product, the forms
 //! of the kernels against each other (the same bits), then the time of all of them at the always-on shapes of several hidden sizes with the weights cycled through MB megabytes, so that they come from memory and not from the cache (several times the
 //! card's L2: a card of 96 MB of it gives rates that are too high with 256 MB of weights), and the bytes a second as a share of the card's 736 GB/s.
 
@@ -22,6 +22,22 @@ const INT5: u32 = 5;
 const INT4: u32 = 6;
 /// The exact four-bit layout (glyd-gpu's INT4H_TAG): Int4's steps and codes, a scale of its own form over the pack's base (tiers[1]).
 const INT4H: u32 = 13;
+
+/// A GGUF file's blocks held as the file has them (`fold::GGUF_TAG`; kernels/gguf_rows.cu): tiers[1] has a bit for each type of block in the matrix.
+const GGUF: u32 = crate::fold::GGUF_TAG;
+
+/// The GPUs that the products by those blocks were measured on (`skinnybench --gguf --mb 2048`, 2026-12-30): the compute capability, the processors, the rows of a matrix from which they are the faster ones at 1 to
+/// 8 rows, and whether a whole model was read too, without which a class keeps the product of every type (a development build's GLYD_ENGINE_GGUF_ROWS=1 takes them there, to read one).
+const GGUF_ON: [((i32, i32), i32, usize, bool); 2] = [
+    // (an L4, 300 GB/s for 58 processors: at every shape read, from 512 rows; Q4_K_M of two models whole)
+    ((8, 9), 58, 0, true),
+    // (an RTX A6000, 768 GB/s for 84: level at 1,024 rows, slower at 512; Q4_K_M of one model whole)
+    ((8, 6), 84, 2560, true),
+];
+
+/// The most rows of one launch of those, and up to which they are the engine's: at 1 to 16 rows they were the faster ones on the L4, 1.6 to 2.8 times on matrices of 2,560 rows and more; from 17, where they read the blocks a
+/// second time, the product of every type was level or faster on most shapes (`skinnybench --gguf --mb 2048`, 2026-12-30).
+const GGUF_ROWS: usize = 16;
 
 /// The most rows of a product here: six tiles of 8 (kernels/skinny.cu, `skinnyt6o4`), 16 users with two guessed tokens each.
 pub const MOST_ROWS: usize = 48;
@@ -161,6 +177,11 @@ struct Pairs {
     few: Option<[[By<crate::kt::fewpair1l4>; 4]; 2]>,
 }
 
+/// Whether `w` is of a GGUF file's blocks.
+fn of_gguf(w: &Pack) -> bool {
+    matches!(w.words, Words::Tiered { tiers, .. } if tiers[0] >> 24 == GGUF)
+}
+
 /// A matrix as `SkinnyKern::few` launches it: its data, its scales and their base, its rows and columns.
 type FewOf = (u64, u64, u32, i32, i32);
 
@@ -168,6 +189,10 @@ pub struct SkinnyKern {
     // [Loads, Asks][Int4, Int5, Int6]
     x: [[By<crate::kt::skinnyx4>; 3]; 2],
     x4h: [By<crate::kt::skinnyx4h>; 2],
+    /// Up to 8 rows and up to 16 by a GGUF file's blocks.
+    gguf: [By<crate::kt::ggufrows8>; 2],
+    /// `gguf_from` of this GPU.
+    gguf_from: Option<usize>,
     // [Int4, Int5, Int4H], with the sums of the two blocks of each row block and their count (`split_blocks` row blocks at most)
     split: [By<crate::kt::skinnys4>; 3],
     // [Int4, Int5, Int6, Int4H][`Tiles`]
@@ -395,11 +420,24 @@ fn wide_shape(rows: usize, cols: usize, sms: i32) -> bool {
 
 /// Whether the products of a few rows by such a matrix are these: by `faster` on a GPU class that was measured (`known`), else as they were (`before`: these from 2,048 rows, or the library's).
 pub(crate) fn ours(layout: u32, (rows, cols): (usize, usize), known: bool, sms: i32, before: bool) -> bool {
-    if known {
+    if layout == GGUF {
+        // (by classes of its own: `gguf_from`)
+        false
+    } else if known {
         faster(layout, rows, cols, sms)
     } else {
         before && rows >= 2048
     }
+}
+
+/// Whether the products of a few rows by a GGUF file's blocks are these on such a GPU: what a start and `glyd fit` say of the file's faster form goes by it.
+pub(crate) fn gguf_here(cc: (i32, i32), sms: i32) -> bool {
+    gguf_from(cc, sms, false).is_some()
+}
+
+/// The rows of a matrix of those blocks from which its products of a few rows are these on such a GPU; None where they are not (`asked`: also where no whole model was read).
+fn gguf_from(cc: (i32, i32), sms: i32, asked: bool) -> Option<usize> {
+    GGUF_ON.iter().find(|x| (x.0, x.1) == (cc, sms) && (x.3 || asked)).map(|x| x.2)
 }
 
 /// The kernel of a product of `m` rows, 17 to `MOST_ROWS`: the fewest tiles that hold them. Three read the weights as `form` has it for 9 to 16 rows (a product split there asks ahead here: splitting three tiles gained a step next
@@ -510,6 +548,8 @@ impl SkinnyKern {
                 [dev.by_args::<crate::kt::skinnya4>()?, dev.by_args::<crate::kt::skinnya5>()?, dev.by_args::<crate::kt::skinnya6>()?],
             ],
             x4h: [dev.by_args::<crate::kt::skinnyx4h>()?, dev.by_args::<crate::kt::skinnya4h>()?],
+            gguf: [dev.by_args::<crate::kt::ggufrows8>()?, dev.by_args::<crate::kt::ggufrows16>()?],
+            gguf_from: gguf_from(dev.cc, dev.sms, crate::tune!("GLYD_ENGINE_GGUF_ROWS").as_deref() == Some("1")),
             split: [dev.by_args::<crate::kt::skinnys4>()?, dev.by_args::<crate::kt::skinnys5>()?, dev.by_args::<crate::kt::skinnys4h>()?],
             tiles: [
                 tiles!(dev, skinnyt3l4, skinnyt3a4, skinnyt4l4, skinnyt4o4, skinnyt6o4),
@@ -864,11 +904,13 @@ impl SkinnyKern {
 
     /// Whether `w` is a matrix these products take: the Int4, Int5 or Int6 layout (tiered words), rows a multiple of 64, columns of 32.
     pub fn takes(w: &Pack) -> bool {
-        matches!(w.words, Words::Tiered { tiers, .. } if matches!(tiers[0] >> 24, INT4 | INT5 | INT6 | INT4H))
-            && w.rows > 0
-            && w.rows % 64 == 0
-            && w.cols > 0
-            && w.cols % 32 == 0
+        let layout = |tiers: [u32; 3]| match tiers[0] >> 24 {
+            INT4 | INT5 | INT6 | INT4H => true,
+            // (where every block's type is one these read)
+            GGUF => tiers[1] != 0 && tiers[1] & !crate::gguf_held::FEW_ROWS == 0,
+            _ => false,
+        };
+        matches!(w.words, Words::Tiered { tiers, .. } if layout(tiers)) && w.rows > 0 && w.rows % 64 == 0 && w.cols > 0 && w.cols % 32 == 0
     }
 
     /// The most rows the engine gives one of these products: `MOST_ROWS` on a GPU class that was measured, 16 on another (there too `MOST_ROWS` where a development build takes them for every matrix: how such a class is checked).
@@ -883,6 +925,14 @@ impl SkinnyKern {
     /// Whether the products of `m` rows by a matrix of `rows` rows and `cols` columns take longer than the library's though they are the engine's at 1 to 16 rows (`lone_wave`, `few_blocks`).
     pub fn lags(&self, rows: usize, cols: usize, m: usize) -> bool {
         lagging(rows, cols, m, self.sms)
+    }
+
+    /// `lags` of the products by `w`, `whole` the rows of the whole matrix: a GGUF file's blocks are read anew for each 16 rows, where the library's product reads them once.
+    pub fn lags_by(&self, w: &Pack, whole: usize, m: usize) -> bool {
+        if of_gguf(w) {
+            return m > GGUF_ROWS;
+        }
+        self.lags(whole, w.cols as usize, m)
     }
 
     /// Whether the products of 1 to 16 rows on Hopper begin before the launch before them has ended.
@@ -904,6 +954,7 @@ impl SkinnyKern {
             && match self.engine.as_deref() {
                 Some("0") => false,
                 Some("all") => true,
+                _ if of_gguf(w) => self.gguf_from.is_some_and(|from| whole >= from),
                 _ => ours(tiers[0] >> 24, (whole, w.cols as usize), self.known, self.sms, before),
             }
     }
@@ -934,6 +985,16 @@ impl SkinnyKern {
         let layout = tiers[0] >> 24;
         if !SkinnyKern::takes(w) || !(1..=MOST_ROWS).contains(&m) || x % 4 != 0 || r0 % 64 != 0 || r1 % 64 != 0 || r0 >= r1 || r1 > w.rows as usize {
             return err(format!("a skinny product of {m} rows over rows {r0} to {r1} of {} x {} of layout {layout}: the Int4, Int5 or Int6 layout (rows in 64s, columns in 32s), 1 to {MOST_ROWS} rows and 4-byte aligned x are wanted", w.rows, w.cols));
+        }
+        if layout == GGUF {
+            // (a row block's place in the data is in its word; more rows than a launch takes, a launch for each 16: a row's bits are its own)
+            let (table, n, own) = (blocks + 4 * (r0 / 64) as u64, ((r1 - r0) / 64) as u32, if wide { 4 } else { 2 });
+            for at in (0..m).step_by(GGUF_ROWS) {
+                let rows = GGUF_ROWS.min(m - at);
+                let (x, y) = (x + (at * w.cols as usize * 2) as u64, y + (own * (at * w.rows as usize + r0)) as u64);
+                launch!(self.gguf[(rows > 8) as usize], [n, 1, 1], [256, 1, 1], s; w.data, table, x, y, w.rows as i32, w.cols as i32, rows as i32, wide as i32)?;
+            }
+            return Ok(());
         }
         // (kernels/skinny.cu: a block of 64 rows is ks steps of SB bytes and ks / 2 words of 128 bytes)
         let (sb, ks, b0, n) = (step_bytes(layout), (w.cols / 16) as u64, (r0 / 64) as u64, (r1 - r0) / 64);
@@ -1061,6 +1122,11 @@ mod tests {
     /// Which products are the engine's: a matter of the layout, the whole matrix's shape and the GPU's generation and processors, never of the rows multiplied.
     #[test]
     fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
+        // (a GGUF file's blocks: on the class that a whole model was read on, and, where asked, from the rows that were the faster ones on another)
+        assert_eq!([false, true].map(|asked| gguf_from((8, 9), 58, asked)), [Some(0); 2]);
+        assert_eq!([false, true].map(|asked| gguf_from((8, 6), 84, asked)), [Some(2560); 2]);
+        assert_eq!([((8, 9), 80), ((8, 6), 82), ((9, 0), 58)].map(|(cc, sms)| gguf_from(cc, sms, true)), [None; 3]);
+        assert_eq!([((8, 9), 58), ((8, 6), 84), ((8, 9), 128), ((8, 9), 0)].map(|(cc, sms)| gguf_here(cc, sms)), [true, true, false, false]);
         let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
         for sms in [58, 80, 142] {
             assert_eq!([1984, 2560, 3840, 30720].map(|r| of(r, 4096, sms)), [[false; 4], [true; 4], [true; 4], [true; 4]]);
@@ -1287,6 +1353,71 @@ mod bench {
         ("h100 up", 10240, 2688),
         ("h100 down", 2688, 4096),
     ];
+
+    /// `skinnybench --gguf`: a GGUF file's blocks of each type that these take, 1 to 48 rows (`--m`) by a model's shapes (`--shapes ROWSxCOLS,...`): the time beside the product that takes every type, both
+    /// cycling through `--mb` of matrices so that they read the memory.
+    fn gguf(dev: &Dev, kern: &SkinnyKern, a: &Args) -> Result<()> {
+        const MODELS: &str = "2560x2560,16384x2560,8192x2560,2560x8192,512x2560,3840x3840,30720x3840,3840x15360,1024x3840";
+        let ms: Vec<usize> = a.flag("m").unwrap_or("1,4,8,16,17,24,32,33,48").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let (cycle, t, mut seed) = (a.num("mb", 1024usize)? << 20, Timer::new()?, 0x71CEu64);
+        println!("{:<6} {:>7} {:>7} {:>3} | {:>9} {:>6} | {:>9} {:>6} | {:>5}", "type", "rows", "cols", "M", "few us", "GB/s", "other us", "GB/s", "x");
+        for (_, rows, cols) in asked(a.flag("shapes").unwrap_or(MODELS)) {
+            for kind in (0..16).filter(|k| crate::gguf_held::FEW_ROWS >> k & 1 != 0) {
+                // (one row block's bytes for all of them: their time is no matter of the codes)
+                let (one, _) = crate::gguf_held::random_of(64, cols, &[kind], &mut seed);
+                let (blocks, size) = (rows / 64, one.data.len());
+                let made = || crate::weights::Packed {
+                    data: one.data.repeat(blocks),
+                    b1: (0..blocks).flat_map(|i| (((i * size / 128) as u32) << 5 | kind).to_le_bytes()).collect(),
+                    b2: one.b2.clone(),
+                    words: one.words,
+                    rows,
+                    cols,
+                    from: Default::default(),
+                };
+                let bytes = blocks * size;
+                let copies = (cycle / bytes).clamp(1, 1024);
+                let packs = (0..copies).map(|_| crate::weights::upload_packed(made())).collect::<Result<Vec<_>>>()?;
+                for &m in ms.iter().filter(|m| (1..=MOST_ROWS).contains(*m)) {
+                    let x = Buf::new(m * cols * 2)?;
+                    x.write(0, &(0..m * cols).map(|i| bf16((i * 7919 % 10007) as f32 / 10007.0 - 0.5)).collect::<Vec<u16>>())?;
+                    let y = Buf::zeroed(m * rows * 2)?;
+                    let need = crate::fold::gguf_need(rows, cols, m)?;
+                    let (ws, done) = (Buf::zeroed(need)?, Buf::zeroed(1 << 20)?);
+                    let reps = (copies * 4).max(40);
+                    let time = |few: bool| -> Result<f64> {
+                        let once = |i: usize| -> Result<()> {
+                            let w = &packs[i % copies].pack;
+                            // SAFETY: the pack, X [m, cols], Y [m, rows], the workspace of the product's own size and zeroed counters; one stream.
+                            unsafe {
+                                if few {
+                                    return kern.gemv(dev.stream, w, x.ptr, y.ptr, m);
+                                }
+                                match crate::fold::linear(w, x.ptr, m as i64, y.ptr, ws.ptr, need, done.ptr, dev.stream)? {
+                                    true => Ok(()),
+                                    false => err("no product of every type here"),
+                                }
+                            }
+                        };
+                        (0..copies).try_for_each(once)?;
+                        t.start(dev.stream)?;
+                        (0..reps).try_for_each(once)?;
+                        Ok(t.stop(dev.stream)? as f64 * 1e3 / reps as f64)
+                    };
+                    let (few, other) = (time(true)?, time(false)?);
+                    let rate = |us: f64| bytes as f64 / us / 1e3;
+                    println!(
+                        "{:<6} {rows:>7} {cols:>7} {m:>3} | {few:>9.1} {:>6.0} | {other:>9.1} {:>6.0} | {:>5.2}",
+                        crate::gguf_held::kind_name(kind),
+                        rate(few),
+                        rate(other),
+                        other / few
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// The matrices that `--shapes` asks for, a list of words: the ones of `SHAPES` whose names begin with a word, and any other by its size, as 39936x6656 (rows by columns). `all`: `SHAPES`.
     fn asked(list: &str) -> Vec<(&str, usize, usize)> {
@@ -2416,6 +2547,9 @@ mod bench {
         println!("{} (sm_{}{}), {}: the skinny products of the Int4 and Int5 layouts", dev.name, dev.cc.0, dev.cc.1, lib.path);
         if a.has("chain") {
             return chain(&dev, &mut kern, a);
+        }
+        if a.has("gguf") {
+            return gguf(&dev, &kern, a);
         }
         check(&dev, &lib, &kern)?;
         forms_agree(&dev, &mut kern)?;

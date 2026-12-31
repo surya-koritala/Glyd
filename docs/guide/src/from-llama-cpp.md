@@ -14,8 +14,8 @@ glyd ls                                     # what is on this computer
 - What `-hf` downloaded is found already: llama.cpp keeps it in the Hugging Face cache, which is Glyd's too. Files in the cache folder llama.cpp had before
   that (`~/.cache/llama.cpp`, on a Mac `~/Library/Caches/llama.cpp`, on Windows `%LOCALAPPDATA%\llama.cpp`), or in `$LLAMA_CACHE`, are listed by `glyd ls`
   with the path to type.
-- The file is only read, and has to stay where it is. It is decoded as it is loaded, with no second copy of it on the disk; a Q4_K_M file takes more GPU memory
-  than it does in llama.cpp. [Quantized GGUF files](first-run.md#quantized-gguf-files) says what is read, and `glyd rm ./model.gguf` takes out what Glyd keeps of it.
+- The file is only read, and has to stay where it is, with no second copy of it on the disk. Named with no level, it runs on an NVIDIA GPU as it is and takes about its own size
+  of the GPU's memory. [Quantized GGUF files](first-run.md#quantized-gguf-files) says what is read, and `glyd rm ./model.gguf` takes out what Glyd keeps of it.
 - [GGUF files](first-run.md#gguf-files) lists the families read from GGUF. A file of another one is refused with the reason.
 
 ## Commands
