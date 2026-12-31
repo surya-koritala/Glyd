@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The most lines of a change that a screen shows, and the most of one line.
 const SHOWN: usize = 24;
@@ -172,6 +173,27 @@ pub(crate) struct Kept {
     secret: String,
     /// The file as the person last had it (None: there was none). In this process alone, where no program that the agent starts has it.
     known: Mutex<Known>,
+    /// The changes from the person's screen that are on their way into the file (`changing`).
+    underway: Mutex<Vec<Underway>>,
+}
+
+/// The longest that a change on its way keeps a look silent, whatever became of it: the service writes the file at once, and has a model go at most between that and its answer.
+const QUIET: Duration = Duration::from_secs(60);
+
+struct Underway {
+    since: Instant,
+    /// Whether the program that asked for the change has gone.
+    left: Box<dyn FnMut() -> bool + Send>,
+    of: std::sync::Arc<()>,
+}
+
+/// A change from the person's own screen, for as long as it is made (`Kept::changing`).
+pub(crate) struct Changing<'a>(&'a Kept, std::sync::Arc<()>);
+
+impl Drop for Changing<'_> {
+    fn drop(&mut self) {
+        self.0.underway().retain(|u| !std::sync::Arc::ptr_eq(&u.of, &self.1));
+    }
 }
 
 #[derive(Debug)]
@@ -200,7 +222,7 @@ impl Kept {
                 Known { text: now.filter(|_| !first), first }
             }
         };
-        Ok(Kept { path, note, secret: secret.to_string(), known: Mutex::new(known) })
+        Ok(Kept { path, note, secret: secret.to_string(), known: Mutex::new(known), underway: Mutex::default() })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -211,11 +233,28 @@ impl Kept {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn underway(&self) -> std::sync::MutexGuard<'_, Vec<Underway>> {
+        self.underway.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// To be held while a change from the person's screen goes into the file: the file has it before `changed_here` says so, and until then a look would take it for
+    /// another program's. A look is silent no longer than that, nor once the program that asked for the change has `left`, nor for longer than `QUIET`.
+    pub(crate) fn changing(&self, left: impl FnMut() -> bool + Send + 'static) -> Changing<'_> {
+        let of = std::sync::Arc::new(());
+        self.underway().push(Underway { since: Instant::now(), left: Box::new(left), of: of.clone() });
+        Changing(self, of)
+    }
+
     /// The change that is in the file and not of the person's own making. None: there is none. (One that they made on another window's screen is noted, and is
-    /// known from then on. A file that cannot be read is one that has changed.)
+    /// known from then on. A file that cannot be read is one that has changed. While a change of their own is made nothing is told: the next look sees what is left.)
     pub(crate) fn look(&self) -> Option<Change> {
         let mut known = self.known();
-        let now = match read(&self.path) {
+        let now = read(&self.path);
+        // (asked after the file was read: a change that is in it already is one that is still being made, or `known` has it)
+        if self.underway().iter_mut().any(|u| u.since.elapsed() < QUIET && !(u.left)()) {
+            return None;
+        }
+        let now = match now {
             Ok(now) => now,
             Err(why) => return Some(Change { sum: why.clone(), lines: vec![format!("(it cannot be read) {why}")], first: known.first }),
         };
@@ -478,6 +517,53 @@ mod tests {
         assert_eq!((window.look(), d.open().look(), window.known_sum()), (None, None, sum_of(MINE)));
         // one that another program made before it is another state
         assert_ne!(window.known_sum(), sum_of(&MINE.replace("8192", "1")));
+    }
+
+    /// The file has a change of the person's own before their screen has the answer to it: a look in between does not tell them of it. Theirs is the text that was written for them, not
+    /// what the file has by then: a line that another program adds in the meantime is told at the next look.
+    #[test]
+    fn a_change_that_is_being_made_on_the_screen_is_not_told() {
+        let d = Dir::new();
+        std::fs::write(d.file(), MINE).unwrap();
+        let kept = d.open();
+        kept.keep(&kept.look().unwrap().sum).unwrap();
+        let theirs = MINE.replace("8192", "4096");
+        let made = kept.changing(|| false);
+        std::fs::write(d.file(), &theirs).unwrap();
+        assert_eq!(kept.look(), None, "on its way");
+        std::fs::write(d.file(), format!("{theirs}pin = true\n")).unwrap();
+        assert_eq!(kept.look(), None, "on its way");
+        kept.changed_here(theirs.clone());
+        drop(made);
+        assert_eq!(kept.look().unwrap().lines, ["+ pin = true"]);
+        kept.put_back().unwrap();
+        assert_eq!((d.text(), kept.look()), (theirs, None));
+    }
+
+    /// The silence ends with the change, with the program that asked for it, and by itself.
+    #[test]
+    fn a_change_on_its_way_is_no_silence_for_good() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let d = Dir::new();
+        std::fs::write(d.file(), MINE).unwrap();
+        let kept = d.open();
+        kept.keep(&kept.look().unwrap().sum).unwrap();
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let asker = gone.clone();
+        let (first, _second) = (kept.changing(move || asker.load(SeqCst)), kept.changing(|| false));
+        std::fs::write(d.file(), MINE.replace("8192", "1")).unwrap();
+        assert_eq!(kept.look(), None);
+        // (one of two that is through leaves the other's)
+        drop(first);
+        assert_eq!(kept.look(), None);
+        // (the longest there is)
+        kept.underway()[0].since = Instant::now().checked_sub(QUIET).unwrap();
+        assert!(kept.look().is_some());
+        let asker = gone.clone();
+        let _third = kept.changing(move || asker.load(SeqCst));
+        assert_eq!(kept.look(), None);
+        gone.store(true, SeqCst);
+        assert!(kept.look().is_some(), "whoever asked has gone");
     }
 
     #[test]

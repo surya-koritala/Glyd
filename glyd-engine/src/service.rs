@@ -4555,6 +4555,12 @@ impl Towards {
             o.insert("known".into(), kept.known_sum().into());
             o.insert("of".into(), kept.path().display().to_string().into());
         }
+        // (until its answer is here, and the change with it known; no longer than the program waits for it)
+        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save");
+        let _made = asker.map(|c| {
+            let mut c = Stream::Plain(c);
+            kept.changing(move || client_left(&mut c))
+        });
         let body = v.to_string();
         let auth = control_auth(&self.secret, self.port, "POST", SETTINGS, &body, now_secs());
         let to = ("127.0.0.1", self.port);
@@ -10721,6 +10727,88 @@ mod way_tests {
         assert!(to(&late, SCREEN, "", "{}").starts_with("HTTP/1.1 403 "));
         let none = Way::open(port, Role::Serve, "mine", None, None, None).unwrap();
         assert!(to(&none, SCREEN, "", "{}").starts_with("HTTP/1.1 403 ") && to(&none, SETTINGS, "", "{}").starts_with("HTTP/1.1 403 "));
+    }
+
+    /// A change that the person saves on their screen is in the file before the service answers: what looks at the file in between does not ask them about it, and what another program wrote
+    /// in the meantime is asked about after it. Where the service breaks off, or the program that asked has gone while it hangs, the file is looked at again.
+    #[test]
+    fn a_saved_change_is_not_asked_about_while_it_is_made() {
+        let d = std::env::temp_dir().join(format!("glyd-way-{}-{}", std::process::id(), random_hex(6)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (file, l) = (d.join("config.toml"), TcpListener::bind("127.0.0.1:0").unwrap());
+        let port = l.local_addr().unwrap().port();
+        // (a stand-in for the service: it writes what is asked for, and does then as it is told: the answer's body, or None: it breaks off)
+        let (wrote, written) = channel::<()>();
+        let (go, told) = channel::<Option<String>>();
+        let at = file.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = Stream::Plain(s);
+                while let Ok(req) = read_request(&mut s, &crate::server::Times::default()) {
+                    if let Some(c) = req.path.split_once('?').and_then(|(_, q)| challenge_of(q)) {
+                        let body = format!("{{\"proof\":\"{}\"}}", proof_of(Role::Service, "mine", "127.0.0.1".parse().unwrap(), port, c));
+                        s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+                        continue;
+                    }
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    std::fs::write(&at, v["value"].as_str().unwrap()).unwrap();
+                    wrote.send(()).unwrap();
+                    if let Ok(Some(body)) = told.recv() {
+                        s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+                    }
+                    let _ = s.tcp().shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        });
+        let kept = Arc::new(crate::own_settings::Kept::noted_at(file.clone(), d.join("note"), "mine").unwrap());
+        let way = Way::open(port, Role::Service, "mine", None, None, Some(Some(kept))).unwrap();
+        let (to, own) = (way.port, way.key.clone());
+        let send = move |path: &str, screen: &str, body: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {own}\r\nX-Glyd-Screen: {screen}\r\n");
+            s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            s
+        };
+        let said = |s: TcpStream| serde_json::from_str::<serde_json::Value>(text_of(s).rsplit("\r\n\r\n").next().unwrap()).unwrap_or_default();
+        let key = said(send(SCREEN, "", "{}"))["key"].as_str().unwrap().to_string();
+        let save = |text: &str| send(SETTINGS, &key, &serde_json::json!({"do": "save", "value": text}).to_string());
+        let look = || {
+            let v = said(send(SETTINGS, &key, "{\"do\":\"file\"}"));
+            (v["changed"].as_bool().unwrap(), v["lines"].clone())
+        };
+        let wait = || written.recv_timeout(Duration::from_secs(20)).unwrap();
+        let saved = |text: &str| Some(serde_json::json!({"object": "glyd.settings.saved", "file": text, "words": "Saved."}).to_string());
+        // saved: not asked about before the answer, nor after it; another program's line is
+        let s = save("a = 1\n");
+        wait();
+        assert_eq!(look(), (false, serde_json::Value::Null), "before the answer");
+        std::fs::write(&file, "a = 1\nb = 2\n").unwrap();
+        go.send(saved("a = 1\n")).unwrap();
+        assert_eq!(said(s)["words"], "Saved.");
+        assert_eq!(look(), (true, serde_json::json!(["+ b = 2"])));
+        std::fs::write(&file, "a = 1\n").unwrap();
+        assert!(!look().0);
+        // the service breaks off: what is in the file is nobody's
+        let s = save("a = 3\n");
+        wait();
+        go.send(None).unwrap();
+        assert!(text_of(s).starts_with("HTTP/1.1 502 "));
+        assert_eq!(look(), (true, serde_json::json!(["- a = 1", "+ a = 3"])));
+        std::fs::write(&file, "a = 1\n").unwrap();
+        // it hangs, and the program that asked goes
+        let s = save("a = 4\n");
+        wait();
+        assert!(!look().0);
+        drop(s);
+        let since = Instant::now();
+        while !look().0 {
+            assert!(since.elapsed() < Duration::from_secs(10), "it stays silent");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        go.send(None).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Where `glyd code` has ended, whatever is sent to its address has the one answer.
