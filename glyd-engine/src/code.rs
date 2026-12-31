@@ -42,7 +42,7 @@ const OLDEST: u32 = 2;
 pub(crate) const LIFELINE: &str = "GLYD_ENDS_WITH_STDIN";
 
 /// The variable with the key of this session's own address, which OpenCode sends (`service::Way`).
-pub(crate) const WAY_KEY: &str = "GLYD_CODE_KEY";
+pub(crate) const WAY_KEY: &str = crate::cmdtable::AGENTS_SHELL;
 
 /// The variable with the address where Glyd Code gets the key of its screen, once (`service::SCREEN`); set where it has a screen. Glyd Code takes it out of its own
 /// environment as it starts.

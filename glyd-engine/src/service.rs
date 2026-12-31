@@ -5270,8 +5270,20 @@ pub(crate) fn port_of(a: &Args) -> Result<u16, String> {
     }
 }
 
+/// Why the words `pos` of a `glyd service` are refused in a shell of the agent's, where `key` is what the environment has for it: they change what runs in the background, or
+/// what starts at login. None: they look at it alone, or this is no such shell.
+fn agents(pos: &[String], key: Option<std::ffi::OsString>) -> Option<String> {
+    let word = pos.get(1)?.as_str();
+    let changes = matches!(word, "install" | "uninstall" | "start" | "stop" | "restart") || word == "login" && pos.len() > 2;
+    changes.then(|| crate::cmdtable::for_the_person(&format!("glyd service {word}"), key)).flatten()
+}
+
 /// `glyd service [--port N] [--host H] [--keep-alive 5m|never] [--max-loaded N] [--context N] [--users N]`: the service, in the foreground (what the user unit runs).
 pub fn run(a: &Args) -> i32 {
+    if let Some(why) = agents(&a.pos, std::env::var_os(crate::code::WAY_KEY)) {
+        eprintln!("{why}");
+        return 1;
+    }
     // (an `install`, `uninstall`, `status` or `stop` is a word after the command)
     match a.pos.get(1).map(String::as_str) {
         Some("install") => return install(a),
@@ -11032,6 +11044,20 @@ mod way_tests {
         }
         go.send(None).unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// In a shell of Glyd Code's agent the service is looked at and not changed.
+    #[test]
+    fn the_agents_shell_does_not_change_the_service() {
+        let said = |words: &str, key: Option<&str>| agents(&words.split(' ').map(str::to_string).collect::<Vec<_>>(), key.map(Into::into));
+        for words in ["service install", "service uninstall", "service start", "service stop", "service restart", "service login on", "service login off"] {
+            let why = said(words, Some("sk-way")).unwrap();
+            assert!(why.starts_with("glyd service ") && why.contains("for the person to do") && why.contains("Health") && !why.contains("sk-way"), "{why}");
+            assert_eq!((said(words, None), said(words, Some(""))), (None, None));
+        }
+        for words in ["service", "service status", "service login", "service pin a/x"] {
+            assert_eq!(said(words, Some("sk-way")), None, "{words}");
+        }
     }
 
     /// Where `glyd code` has ended, whatever is sent to its address has the one answer.

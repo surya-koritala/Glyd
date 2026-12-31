@@ -248,7 +248,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "render", "service"]),
     Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "render", "service"]),
-    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench", "tune"]),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench", "tune", "update"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "render", "service"]),
@@ -690,7 +690,7 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check | --download | --glyd-code]",
+        args: "[VERSION] [--check [--json] | --download | --glyd-code]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
         detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
                  download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
@@ -1583,13 +1583,14 @@ pub fn completion(shell: &str) -> Option<String> {
 }
 
 /// A string as JSON writes it.
-fn json_str(t: &str) -> String {
+pub fn json_str(t: &str) -> String {
     let mut o = String::from("\"");
     for c in t.chars() {
         match c {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
+            c if c.is_control() => o.push_str(&format!("\\u{:04x}", c as u32)),
             c => o.push(c),
         }
     }
@@ -1924,6 +1925,17 @@ pub fn man() -> String {
     s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");
     s.push_str(".SH SEE ALSO\nhttps://github.com/surya-koritala/Glyd\n");
     s
+}
+
+/// The variable that a shell of Glyd Code's agent has in its environment: the key of the agent's way to the model (glyd-engine/src/code.rs).
+pub const AGENTS_SHELL: &str = "GLYD_CODE_KEY";
+
+/// Why the command `what` (`glyd service stop`) is not run where the environment has `key` for `AGENTS_SHELL`: what runs in the background and which release this is
+/// is the person's to change. None: it is no shell of the agent's.
+pub fn for_the_person(what: &str, key: Option<std::ffi::OsString>) -> Option<String> {
+    key.filter(|k| !k.is_empty()).map(|_| {
+        format!("{what}: this is a shell of Glyd Code's agent, and this is for the person to do: in Glyd Code under /settings, Glyd, Health, or in a terminal of their own")
+    })
 }
 
 #[cfg(test)]

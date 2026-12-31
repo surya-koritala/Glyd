@@ -647,6 +647,10 @@ mod online {
     pub trait Fetch {
         fn latest(&self, repo: &str) -> Result<String, String>;
         fn save(&self, url: &str, to: &Path) -> Result<(), String>;
+        /// How long the file at `url` is. None: it is not there, or nobody says.
+        fn size(&self, _url: &str) -> Option<u64> {
+            None
+        }
     }
 
     /// The network, by the repository's one set of rules (net.rs: the environment's proxies, the system's and a company's certificate authorities): https only
@@ -714,6 +718,13 @@ mod online {
                     if to.is_empty() { String::new() } else { format!(", to {to}") }
                 )),
             }
+        }
+
+        fn size(&self, url: &str) -> Option<u64> {
+            self.allowed(url).ok()?;
+            let via = self.files.route(url).ok()?;
+            let r = self.files.agent(via.as_ref()).get(url).header("Range", "bytes=0-0").call().ok()?;
+            r.headers().get("content-range")?.to_str().ok()?.rsplit('/').next()?.trim().parse().ok()
         }
 
         /// The file at `url` saved as `to`, through `NAME.part`: a download that is cut off leaves its part, and the next save of that file asks the server for
@@ -1482,15 +1493,75 @@ mod online {
         Ok((to, mode, offline))
     }
 
+    /// `glyd update --check --json`: what `--check` says, for a program to read. What is not known is null: a newest release that could not be asked (`why`), a size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn looked(
+        m: &Method,
+        installed: &Version,
+        to: Option<&Version>,
+        set: &Settings,
+        fetch: &dyn Fetch,
+        src: &Source,
+        (os, arch): (&str, &str),
+    ) -> String {
+        let text = |s: Option<&str>| s.map_or("null".to_string(), glyd::cmdtable::json_str);
+        let (dir, exe, engine) = match m {
+            Method::Script { dir, engine } => (Some(dir), "glyd", *engine),
+            Method::Windows { dir } => (Some(dir), "glyd.exe", true),
+            _ => (None, "glyd", true),
+        };
+        let newest = match (to, set.offline) {
+            (Some(v), _) => Ok(v.clone()),
+            (None, Some(why)) => Err(format!("{why} is set, so nothing is asked of the network")),
+            (None, None) if src.mirror.is_some() => Err("GLYD_RELEASE_URL names one release's files, not the latest".to_string()),
+            (None, None) => fetch.latest(&src.repo).and_then(|t| Version::parse(&t).ok_or_else(|| format!("the latest release's tag, {t}, is not a version"))),
+        };
+        let staged = dir.and_then(|d| staged(d, exe)).filter(|v| v != installed);
+        let later = newest.as_ref().ok().filter(|v| *v > installed);
+        // (what `--download` would get: the engine without its GPU kernels where the release has it so)
+        let bytes = later.filter(|v| dir.is_some() && staged.as_ref() != Some(v) && set.offline.is_none()).and_then(|v| {
+            let size = |a: &Asset| core_of(a).and_then(|c| fetch.size(&src.url(v, &c.name))).or_else(|| fetch.size(&src.url(v, &a.name)));
+            assets(v, os, arch, engine).ok()?.iter().map(size).sum::<Option<u64>>()
+        });
+        let (by, command) = instead(m, None).unzip();
+        format!(
+            "{{\"installed\":{},\"newest\":{},\"later\":{},\"staged\":{},\"bytes\":{},\"moves\":{},\"by\":{},\"command\":{},\"why\":{}}}",
+            text(Some(&installed.text)),
+            text(newest.as_ref().ok().map(|v| v.text.as_str())),
+            later.is_some(),
+            text(staged.as_ref().map(|v| v.text.as_str())),
+            bytes.map_or("null".to_string(), |b| b.to_string()),
+            dir.is_some(),
+            text(by),
+            text(command.as_deref()),
+            text(newest.as_ref().err().map(String::as_str)),
+        )
+    }
+
+    /// Why this is refused in a shell of Glyd Code's agent, where `key` is what the environment has for it: which release this is, is the person's to change. None: it
+    /// only looks (`--check`), or this is no such shell.
+    pub(crate) fn agents(mode: Mode, key: Option<std::ffi::OsString>) -> Option<String> {
+        (mode != Mode::Check).then(|| glyd::cmdtable::for_the_person("glyd update", key)).flatten()
+    }
+
     /// `glyd update ...` of this process: the exit status.
     pub fn main(args: &[String]) -> i32 {
-        let (to, mode, offline) = match parse_args(args) {
+        let (json, args): (Vec<String>, Vec<String>) = args.iter().cloned().partition(|a| a == "--json");
+        let (to, mode, offline) = match parse_args(&args) {
+            Ok((_, mode, _)) if !json.is_empty() && mode != Mode::Check => {
+                eprintln!("glyd update: --json says what --check found: give both");
+                return 1;
+            }
             Ok(x) => x,
             Err(e) => {
                 eprintln!("glyd update: {e}");
                 return 1;
             }
         };
+        if let Some(why) = agents(mode, std::env::var_os(glyd::cmdtable::AGENTS_SHELL)) {
+            eprintln!("{why}");
+            return 1;
+        }
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let set = Settings {
             skip_verify: var("GLYD_SKIP_VERIFY").as_deref() == Some("1"),
@@ -1534,6 +1605,10 @@ mod online {
             }
         };
         let m = detect(&exe);
+        if !json.is_empty() {
+            println!("{}", looked(&m, &installed, to.as_ref(), &set, &Web::new(false), &src, sys));
+            return 0;
+        }
         if let Some(code) = not_ours(&m, &installed, to.as_ref(), mode == Mode::Check) {
             return code;
         }
@@ -2064,6 +2139,67 @@ mod tests {
             assert!(e.starts_with("GLYD_OFFLINE is set, so nothing is asked of the network"), "{e}");
             let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Check, &set, &Web::new(false), &src, ("macos", "aarch64")).unwrap_err();
             assert!(e.contains("nothing is asked of the network"), "{e}");
+        }
+
+        /// A release page that names `.0` as the latest, and the lengths of its files.
+        struct Page(Result<&'static str, &'static str>, &'static [(&'static str, u64)]);
+
+        impl Fetch for Page {
+            fn latest(&self, _: &str) -> Result<String, String> {
+                self.0.map(str::to_string).map_err(str::to_string)
+            }
+            fn save(&self, url: &str, _: &Path) -> Result<(), String> {
+                panic!("--check downloads nothing: {url}")
+            }
+            fn size(&self, url: &str) -> Option<u64> {
+                self.1.iter().find(|(n, _)| url.ends_with(n)).map(|(_, b)| *b)
+            }
+        }
+
+        /// What `--check --json` says: the releases, what a download takes (the engine without its GPU kernels where there is one), and for a glyd that another
+        /// program installed, that program's command. A release page that does not answer is said, and is no later release.
+        #[test]
+        fn the_look_as_json_says_what_an_update_takes() {
+            let t = Tmp::new("look");
+            let dir = t.0.join("home/.local/share/glyd/cli");
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = Source { repo: "https://example.invalid".into(), mirror: None };
+            let (own, linux) = (Method::Script { dir: dir.clone(), engine: true }, ("linux", "x86_64"));
+            let look = |m: &Method, page: &Page, set: &Settings| looked(m, &v("0.48.0"), None, set, page, &src, linux);
+            const FILES: &[(&str, u64)] =
+                &[("glyd-v0.49.0-linux-x86_64.tar.gz", 5), ("glyd-core-v0.49.0-linux-x86_64.tar.gz", 100), ("glyd-engine-v0.49.0-linux-x86_64.tar.gz", 900)];
+            let set = Settings::default();
+            assert_eq!(
+                look(&own, &Page(Ok("0.49.0"), FILES), &set),
+                r#"{"installed":"0.48.0","newest":"0.49.0","later":true,"staged":null,"bytes":105,"moves":true,"by":null,"command":null,"why":null}"#
+            );
+            assert!(look(&own, &Page(Ok("0.49.0"), &FILES[..1]), &set).contains(r#""later":true,"staged":null,"bytes":null"#), "a size nobody says is none");
+            assert!(look(&own, &Page(Ok("0.48.0"), FILES), &set).contains(r#""later":false,"staged":null,"bytes":null"#));
+            let brew = look(&Method::Homebrew, &Page(Ok("0.49.0"), FILES), &set);
+            assert!(brew.contains(r#""later":true,"staged":null,"bytes":null,"moves":false,"by":"Homebrew","command":"brew upgrade glyd""#), "{brew}");
+            let none = look(&own, &Page(Err("no \"route\""), FILES), &set);
+            assert!(none.contains(r#""newest":null,"later":false"#) && none.ends_with(r#""why":"no \"route\""}"#), "{none}");
+            let off = look(&own, &Page(Ok("0.49.0"), FILES), &Settings { offline: Some("GLYD_OFFLINE"), ..Settings::default() });
+            assert!(off.contains(r#""newest":null,"later":false"#) && off.contains("GLYD_OFFLINE is set"), "{off}");
+            // (one that is downloaded already takes no more)
+            let new = staging_of(&dir).join("v0.49.0/new");
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(new.join("glyd"), "").unwrap();
+            std::fs::write(new.with_file_name("new.list"), "glyd\n").unwrap();
+            std::fs::write(staging_of(&dir).join("staged"), "0.49.0\n").unwrap();
+            assert!(look(&own, &Page(Ok("0.49.0"), FILES), &set).contains(r#""later":true,"staged":"0.49.0","bytes":null"#));
+        }
+
+        /// In a shell of Glyd Code's agent the look alone is done.
+        #[test]
+        fn an_agent_looks_and_does_not_update() {
+            let key = || Some(std::ffi::OsString::from("sk-way"));
+            for mode in [Mode::Install, Mode::Download, Mode::GlydCode] {
+                let why = agents(mode, key()).unwrap();
+                assert!(why.contains("for the person to do") && why.contains("Health") && !why.contains("sk-way"), "{why}");
+                assert_eq!((agents(mode, None), agents(mode, Some("".into()))), (None, None));
+            }
+            assert_eq!(agents(Mode::Check, key()), None);
         }
 
         /// An install of install.sh's moved to the latest release and back to the one named, each file checked against the release's SHA256SUMS; a file the list
