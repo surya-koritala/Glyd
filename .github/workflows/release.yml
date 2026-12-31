@@ -1152,11 +1152,12 @@ jobs:
 
   glyd-code-first:
     # The first use of Glyd Code as a person has it (code/first.ts), with this commit's Glyd on each system, by hand alone (-f task=glyd-code): Glyd asks, downloads
-    # the program the job above made from a release that is a server on the machine itself, checks and opens it. A build without optimization: nothing is timed.
+    # the program the job above made from a release that is a server on the machine itself, checks and opens it. Then the way of somebody who has just put Glyd on this
+    # computer (code/walk.ts), at the terminal and on the page, and over an update from the latest release. A build that is quick to make: nothing is timed.
     name: Glyd Code ${{ matrix.name }} (first use)
     needs: [plan, glyd-code]
     if: ${{ !cancelled() && needs.plan.outputs.task == 'glyd-code' }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -1191,18 +1192,42 @@ jobs:
           toolchain: stable
       - name: Glyd of the same version, in which a release has Glyd Code (in this run only)
         env:
-          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_CI_OPT_LEVEL: "2"
+          CARGO_PROFILE_CI_CODEGEN_UNITS: "256"
         run: |
           set -euo pipefail
           cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
           echo "yes $(date -u +%F) this-run-alone" > code/released.txt
-          cargo build -p glyd --bin glyd --features engine
+          cargo build --profile ci -p glyd --bin glyd --features engine
+          cargo run --profile ci -q -p glyd-engine -- logitsmodel qwen35 "$RUNNER_TEMP/small" --servable
       - name: Asked, downloaded, broken off, checked, opened, taken away
         run: |
           set -euo pipefail
           bash code/bun.sh "$TARGET" "$RUNNER_TEMP/bun"
-          case "$RUNNER_OS" in Windows) glyd=target/debug/glyd.exe made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.zip) ;; *) glyd=target/debug/glyd made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.tar.gz) ;; esac
+          case "$RUNNER_OS" in Windows) glyd=target/ci/glyd.exe made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.zip) ;; *) glyd=target/ci/glyd made=("$RUNNER_TEMP"/made/glyd-code-v"$VERSION"-*.tar.gz) ;; esac
           "$RUNNER_TEMP/bun/bun" code/first.ts "$glyd" "${made[0]}"
+          printf 'WALK_GLYD=%s\nWALK_MADE=%s\n' "$glyd" "${made[0]}" >> "$GITHUB_ENV"
+      - name: The release before, to update from (Linux on Arm has no Chrome to walk with)
+        if: matrix.name != 'linux-aarch64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName); v=${tag#v}
+          mkdir old; cd old
+          case "$RUNNER_OS" in Windows) files="glyd-engine-v$v-windows-x86_64.zip glyd-code-v$v-windows-x86_64.zip" by=install.ps1 ;; macOS) files="glyd-v$v-macos-arm64.tar.gz glyd-code-v$v-macos-arm64.tar.gz" by=install.sh ;; *) files="glyd-v$v-linux-x86_64.tar.gz glyd-engine-v$v-linux-x86_64.tar.gz glyd-code-v$v-linux-x86_64.tar.gz" by=install.sh ;; esac
+          for f in SHA256SUMS SHA256SUMS-engine $files; do gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$f" --pattern "$f.sha256"; done
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/$by?ref=$tag" -H "Accept: application/vnd.github.raw" > "$by"
+      - name: Asked, stopped, cut off, opened, set, reloaded, updated, closed
+        if: matrix.name != 'linux-aarch64'
+        run: '"$RUNNER_TEMP/bun/bun" code/walk.ts "$WALK_GLYD" "$WALK_MADE" "$RUNNER_TEMP/small" "$RUNNER_TEMP/seen" --old old'
+      - name: What a person would have seen, where a check failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seen-${{ matrix.name }}
+          path: ${{ runner.temp }}/seen
+          if-no-files-found: ignore
 
   sign:
     # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
