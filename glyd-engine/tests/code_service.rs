@@ -1,7 +1,7 @@
 //! `glyd code` beside a background service, with real processes: the service, its model's server and `glyd code` are this build's own, the model is a small random one on the CPU, and a stand-in
 //! for the agent (this very program) asks what it is told to ask. The model is shared and held, the service outlives the window; and where it is killed, in the middle of an answer too, the window
 //! goes on with a service of its own behind the same address.
-#![cfg(all(unix, feature = "dev"))]
+#![cfg(all(target_os = "linux", feature = "dev"))]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
