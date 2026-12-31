@@ -300,7 +300,7 @@ The releases up to v0.43.0 do not have it.
   one instead.
 - **A command that takes long.** While the agent waits for a command, Glyd Code says which one and for how long: "Running node visual.mjs, 2:10", at the foot of the conversation in the terminal
   and above the message box on the page. The model isn't writing during that time. In the terminal `ctrl+x k` stops that command, on the page a button does, and the agent goes on with what the
-  command had said. `ctrl+b` in the terminal leaves the command running and lets the agent go on beside it.
+  command had said. `ctrl+b` leaves the command running and lets the agent go on beside it.
 - **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
   again.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
