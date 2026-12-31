@@ -9693,7 +9693,9 @@ pub(crate) mod tests {
         let (addr, sv) = live_service(&Fakes::new(), None, None, true);
         let port = addr.port();
         let join = || held_for_a_window(port, SECRET, None);
-        assert!(matches!(join(), Err(NotSent::Failed(why)) if why.contains("glyd code")), "a service that glyd code did not start has no windows");
+        // (the background service is held for its models alone: it has no windows that it ends with)
+        assert_eq!((http(addr, "POST", WINDOW, &[], "{}").0, http(addr, "GET", WINDOW, &[], "").0), (403, 404));
+        drop(join().unwrap());
         let ends = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let windows = crate::code::Windows::new(ends.clone());
         let _ = sv.windows.set(windows.clone());

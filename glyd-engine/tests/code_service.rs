@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A home with one model downloaded and an agent in it.
-struct Home(PathBuf);
+/// A home with one model downloaded and an agent in it, and the model's name: each home has one of its own, for the tests run side by side and count the servers of theirs.
+struct Home(PathBuf, String);
 
 impl Drop for Home {
     fn drop(&mut self) {
@@ -29,6 +29,15 @@ impl Drop for Runs {
 }
 
 impl Runs {
+    /// It has ended by itself.
+    fn ends(&mut self) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it does not end: {}", self.said());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn said(&self) -> String {
         std::fs::read_to_string(&self.1).unwrap_or_default()
     }
@@ -53,9 +62,9 @@ fn whole(at: &Path) -> Option<String> {
 
 impl Home {
     fn new(name: &str) -> Home {
-        let home = Home(std::env::temp_dir().join(format!("glyd-code-service-{name}-{}", std::process::id())));
+        let home = Home(std::env::temp_dir().join(format!("glyd-code-service-{name}-{}", std::process::id())), format!("org/{name}"));
         let _ = std::fs::remove_dir_all(&home.0);
-        let model = home.0.join("hub/models--org--small");
+        let model = home.0.join(format!("hub/models--org--{name}"));
         let revision = "c".repeat(40);
         let snapshot = model.join("snapshots").join(&revision);
         for d in [snapshot.parent().unwrap(), &model.join("refs"), &home.0.join("bin"), &home.0.join("project")] {
@@ -77,7 +86,9 @@ impl Home {
         let mut c = Command::new(env!("CARGO_BIN_EXE_glyd-engine"));
         c.args(words).current_dir(&self.0).env("HOME", &self.0).env("XDG_STATE_HOME", self.0.join("state")).env("XDG_CONFIG_HOME", self.0.join("config"));
         c.env("HF_HUB_CACHE", self.0.join("hub")).env("HF_HUB_OFFLINE", "1").env("GLYD_CACHE", self.0.join("cache")).env("GLYD_NO_UPDATE_CHECK", "1");
-        c.env("GLYD_CODE_PROGRAM", self.0.join("bin/agent")).env("GLYD_DEVICE", "cpu").env("GLYD_HOST_MARGIN", "0");
+        c.env("GLYD_CODE_PROGRAM", self.0.join("bin/agent")).env("GLYD_HOST_MARGIN", "0");
+        // (on the CPU, whatever card this computer has: a service has no word for the device, and what it starts is to see none)
+        c.env("CUDA_VISIBLE_DEVICES", "").env("HIP_VISIBLE_DEVICES", "");
         for k in ["GLYD_API_KEY", "VLLM_API_KEY", "GLYD_CONFIG", "GLYD_SERVICE", "GLYD_SERVICE_PORT", "GLYD_DEGRADE", "GLYD_CONTEXT", "OPENCODE_CONFIG_CONTENT"]
         {
             c.env_remove(k);
@@ -106,7 +117,7 @@ impl Home {
 
     /// `glyd code` with the background service on `port`.
     fn code(&self, port: u16) -> Runs {
-        let mut c = self.glyd(&["code", "org/small", "--", "run", "x"]);
+        let mut c = self.glyd(&["code", &self.1, "--", "run", "x"]);
         c.current_dir(self.0.join("project")).env("GLYD_SERVICE_PORT", port.to_string());
         self.starts(c, "code.log")
     }
@@ -130,15 +141,11 @@ impl Home {
     }
 }
 
-/// The processes that run `glyd-engine serve` for the home `home`: a model's server each.
+/// The processes that serve the model of `home`.
 fn servers(home: &Home) -> usize {
     let said = Command::new("/bin/ps").args(["-axww", "-o", "state=,args="]).stdin(Stdio::null()).output().unwrap();
-    let text = String::from_utf8_lossy(&said.stdout).into_owned();
-    let here = home.0.join("hub");
-    text.lines()
-        .filter(|l| !l.starts_with('Z') && l.contains(" serve ") && (l.contains("org/small") || l.contains(here.to_str().unwrap())))
-        .filter(|l| l.contains(env!("CARGO_BIN_EXE_glyd-engine")))
-        .count()
+    let serves = format!("{} serve {} ", env!("CARGO_BIN_EXE_glyd-engine"), home.1);
+    String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.starts_with('Z') && l.contains(&serves)).count()
 }
 
 /// The agent's stand-in, started by the script of `Home`: it asks the address it was given what the files `askN` say, one after another, and writes down how each ended.
@@ -199,7 +206,7 @@ fn a_window_shares_the_background_services_model_and_leaves_it_running() {
     let m = home.model(port).unwrap_or_else(|| panic!("it was unloaded under the window: {}", service.said()));
     assert!(m["unload_in_secs"].is_null() && m["pinned"] == false, "{m}");
     std::fs::write(home.0.join("end"), "\n").unwrap();
-    until("glyd code ends", &|| code.said(), || code.0.try_wait().unwrap());
+    code.ends();
     // (at its own time, and not with the window)
     assert!(home.model(port).is_some(), "{}", service.said());
     until("the idle model goes", &|| service.said(), || home.model(port).is_none().then_some(()));
@@ -213,7 +220,7 @@ fn a_window_goes_on_where_the_background_service_was_killed() {
     let home = Home::new("killed");
     let (mut service, port) = home.service(0, "service.log");
     let mut code = home.code(port);
-    home.tell(1, 100_000);
+    home.tell(1, 50_000);
     until("the answer begins", &|| code.said(), || whole(&home.0.join("begun1")));
     service.0.kill().unwrap();
     service.0.wait().unwrap();
@@ -226,7 +233,7 @@ fn a_window_goes_on_where_the_background_service_was_killed() {
     home.tell(3, 3);
     assert_eq!(home.answer(3, &code), format!("ok at {address}"));
     std::fs::write(home.0.join("end"), "\n").unwrap();
-    until("glyd code ends", &|| code.said(), || code.0.try_wait().unwrap());
+    code.ends();
     assert!(code.said().contains("went on with one of its own"), "{}", code.said());
     until("its own service ends with it", &String::new, || (servers(&home) == 0).then_some(()));
 }
@@ -249,7 +256,7 @@ fn a_window_goes_on_with_a_background_service_that_was_started_again() {
     let m = home.model(port).unwrap_or_else(|| panic!("the window has no model there: {}", service.said()));
     assert!(m["unload_in_secs"].is_null() && servers(&home) == 1, "{m}");
     std::fs::write(home.0.join("end"), "\n").unwrap();
-    until("glyd code ends", &|| code.said(), || code.0.try_wait().unwrap());
+    code.ends();
     assert!(!code.said().contains("one of its own"), "{}", code.said());
 }
 
@@ -262,6 +269,6 @@ fn a_window_without_a_background_service_has_its_own() {
     assert!(home.answer(1, &code).starts_with("ok at "), "{}", code.said());
     assert_eq!(servers(&home), 1);
     std::fs::write(home.0.join("end"), "\n").unwrap();
-    until("glyd code ends", &|| code.said(), || code.0.try_wait().unwrap());
+    code.ends();
     until("its service ends with it", &String::new, || (servers(&home) == 0).then_some(()));
 }
