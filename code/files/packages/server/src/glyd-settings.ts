@@ -74,7 +74,7 @@ export function own(headers: Readonly<Record<string, string | undefined>>) {
 
 /** The answer to the page's `method`: what Glyd said, or what stands in the way. */
 export async function call(headers: Readonly<Record<string, string | undefined>>, method: string, input: unknown, ask = GlydScreen.settings) {
-  if (!own(headers)) return { trouble: "Glyd's settings are changed from Glyd Code's own page alone." }
+  if (!own(headers)) return { trouble: "Your browser showed an old copy of this page. Reload the page to see Glyd's settings." }
   if (method === "more" || method === "look" || method === "pull") return download(method, typeof input === "object" && input !== null ? input : {})
   if (!calls.includes(method)) return { trouble: `Glyd's settings have no ${method}.` }
   return ask({ ...(typeof input === "object" ? input : {}), do: method })

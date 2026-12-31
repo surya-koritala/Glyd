@@ -1,0 +1,1 @@
+- Glyd's settings on Glyd Code's page are there after a reload, in a second tab and in a tab that is opened again. The browser answered with a copy of the page that it had kept, from which Glyd takes no settings. It keeps none now, and a browser that has one from an earlier version lets it go the next time the page is opened.

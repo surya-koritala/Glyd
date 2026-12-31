@@ -49,10 +49,18 @@ index 27ca8c24..2d144a11 100644
  import { Effect, FileSystem } from "effect"
  import { HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http"
  import { createHash } from "node:crypto"
-@@ -62,6 +63,15 @@ function serveUI(
+@@ -62,6 +63,23 @@ function serveUI(
    if (request.method !== "GET" && request.method !== "HEAD")
      return Effect.succeed(HttpServerResponse.empty({ status: 405 }))
    const html = name === "index.html"
++  // (in place of the page's worker, which would answer with a copy of the page from the second time on)
++  if (name === "sw.js" && request.method === "GET")
++    return Effect.succeed(
++      HttpServerResponse.raw(GlydPage.worker, {
++        headers: { "cache-control": "no-cache", "content-security-policy": csp(), "x-content-type-options": "nosniff" },
++        contentType: contentType(name),
++      }),
++    )
 +  // (a page that is opened as one has this start's word for Glyd's settings in it: it is kept by no browser and is no other start's)
 +  const own = html ? GlydPage.given(typeof file === "string" ? file : Buffer.from(file).toString(), request.headers) : undefined
 +  if (own !== undefined && request.method === "GET")
