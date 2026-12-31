@@ -41,6 +41,11 @@ fn all(lines: &Mutex<Vec<String>>) -> Vec<String> {
     lines.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The words that name the settings file `place` to `glyd tune`. None where it is not there yet: a file that is named has to be, and the usual one is made by the first who writes to it.
+fn file_named(place: Option<&Path>) -> Vec<std::ffi::OsString> {
+    place.filter(|p| p.exists()).map(|p| vec!["--config".into(), p.into()]).unwrap_or_default()
+}
+
 impl Trying {
     /// Starts `command`, which is `glyd tune` for `model` (a test's stands in for it).
     pub(super) fn start(model: &str, mut command: Command) -> Result<Trying, String> {
@@ -161,7 +166,7 @@ impl Server {
         let usual = self.usual(&spec);
         let exe = std::env::current_exe().map_err(|e| No::new(500, &format!("glyd: {e}")))?;
         let mut c = Command::new(exe);
-        c.args(["tune", name, "--for", "code", "--json", "--minutes", "4", "--config"]).args(models.place.as_deref());
+        c.args(["tune", name, "--for", "code", "--json", "--minutes", "4"]).args(file_named(models.place.as_deref()));
         // (the person asks for it on their screen: this is not the agent's shell, whose key the service may have in its environment)
         c.env_remove(crate::code::WAY_KEY).env(crate::tune::ASKED, usual.to_string()).env("GLYD_SERVICE_PORT", self.port.to_string());
         Ok(c)
@@ -171,6 +176,16 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever has set nothing yet has no settings file: it is not named, and the command does not stop for want of it.
+    #[test]
+    fn a_settings_file_that_is_not_there_yet_is_not_named() {
+        let here = std::env::temp_dir().join(format!("glyd-tune-{}-{}.toml", std::process::id(), random_hex(6)));
+        assert!(file_named(Some(&here)).is_empty() && file_named(None).is_empty());
+        std::fs::write(&here, "").unwrap();
+        assert_eq!(file_named(Some(&here)), ["--config".into(), here.clone().into_os_string()]);
+        let _ = std::fs::remove_file(&here);
+    }
 
     /// A program that stands in for `glyd tune`: it says two lines, what it found, and what it was answered.
     #[cfg(unix)]

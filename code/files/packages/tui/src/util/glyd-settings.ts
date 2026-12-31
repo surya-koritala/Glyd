@@ -32,7 +32,7 @@ export type Settings = {
   readonly back?: string | null
   readonly last?: string | null
   /** whether other computers may use Glyd, where that can be set */
-  readonly share?: { readonly title: string; readonly text: string; readonly on: boolean; readonly label: string } | null
+  readonly share?: { readonly title: string; readonly text: string; readonly on: boolean; readonly door: boolean; readonly label: string | null } | null
   readonly try?: { readonly title: string; readonly text: string } | null
 }
 /** How far Glyd is with trying other settings: its words, and what there is to choose once it is done. */

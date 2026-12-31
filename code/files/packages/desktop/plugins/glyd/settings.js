@@ -199,7 +199,7 @@ exports.add = (ctx, current, moved, plain) => {
     // Letting other computers use Glyd: what it does is said, then the key is shown, this once.
     async function share() {
         const title = now.share.title;
-        const on = now.share.on;
+        const on = now.share.door;
         const asked = on ? { said: { words: now.share.text, label: now.share.label } } : await ask("share", {});
         if (asked.trouble) {
             await Dialog.AlertAsync({ title, body: asked.trouble });
@@ -225,7 +225,7 @@ exports.add = (ctx, current, moved, plain) => {
             : [
                   ui.settingsRow(
                       { key: "share", id: "glyd-share", title: now.share.title, description: now.share.text },
-                      ui.button({ key: "share-turn", text: now.share.label, variant: "neutral", size: "small", onPress: () => task.spawn(share) }),
+                      now.share.label ? ui.button({ key: "share-turn", text: now.share.label, variant: "neutral", size: "small", onPress: () => task.spawn(share) }) : null,
                   ),
               ];
 

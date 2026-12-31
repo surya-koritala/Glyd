@@ -4118,7 +4118,7 @@ impl Server {
     /// Whether a request with `auth` is let in: at the door for other computers, by the key that it has now.
     fn lets_in(&self, auth: Option<&str>) -> bool {
         match share::THROUGH.get() {
-            Some(way) => self.door.key(way).is_some_and(|k| self.needs_no_key() || key_ok(&Some(k), auth)),
+            Some(way) => self.door.key(way).is_some_and(|k| key_ok(&Some(k), auth)),
             None => key_ok(&self.key, auth),
         }
     }
@@ -4140,6 +4140,10 @@ impl Server {
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
         if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.at_home(), s.is_tls()) {
             return error_for(&mut s, &path, code, &why);
+        }
+        // (other computers have the chat and the models' answers, whatever they carry and whatever else is allowed)
+        if share::THROUGH.get().is_some() && !share::for_others(&req.method, &path) {
+            return error_for(&mut s, &path, 403, "other computers have the chat and the models' answers here, and nothing else");
         }
         // (a browser's question before a page's request: answered as `glyd serve` answers it)
         if let Some(asked) = req.header("access-control-request-method").filter(|_| req.method == "OPTIONS" && !origin.is_empty()) {
@@ -4386,6 +4390,9 @@ impl Server {
                 };
                 // (no prompt and a keep-alive of 0: Ollama's word to unload the model, which is not loaded for it; a pinned model stays)
                 if keep == Keep::For(Some(Duration::ZERO)) && no_prompt(p, &req.body) {
+                    if share::THROUGH.get().is_some() {
+                        return error_for(&mut s, p, 403, "a model is taken out of memory from its own computer alone");
+                    }
                     let reason = if self.pool.unload_now(&spec.arg) == Some(false) { "load" } else { "unload" };
                     let mut line =
                         serde_json::json!({"model": spec.name, "created_at": crate::server::rfc3339(now_secs()), "done": true, "done_reason": reason});

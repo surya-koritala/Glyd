@@ -119,10 +119,11 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
       if ("trouble" in done) return say(done.trouble, [], root)
       say(done.key ? `${done.key}\n\n${done.words}` : done.words, [], root)
     }
-    if (now.share!.on) return say(now.share!.text, [{ when: "off", label: now.share!.label }], () => void change(false))
+    if (!now.share!.label) return say(now.share!.text, [], root)
+    if (now.share!.door) return say(now.share!.text, [{ when: "off", label: now.share!.label }], () => void change(false))
     const asked = await share(model.name)
     if ("trouble" in asked) return say(asked.trouble, [], root)
-    say(asked.words, [{ when: "on", label: asked.label ?? now.share!.label }], () => void change(true))
+    say(asked.words, [{ when: "on", label: asked.label ?? now.share!.label! }], () => void change(true))
   }
   const open = (now: Settings, value: string) => {
     if (value === "share") return void opened(now)

@@ -42,12 +42,53 @@ thread_local! {
     pub(super) static THROUGH: Cell<Option<Way>> = const { Cell::new(None) };
 }
 
-/// This computer's address in its network, as another there would call it. (A datagram socket that is connected sends nothing.)
-fn address() -> Option<IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+/// This computer's address in its home or office network, as another there would call it. Err: it has none, or one that the whole internet reaches. (A datagram socket that is
+/// connected sends nothing.)
+fn address() -> Result<IpAddr, String> {
+    let own = || {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect("192.0.2.1:9").ok()?;
+        Some(s.local_addr().ok()?.ip())
+    };
+    match own() {
+        Some(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => Ok(ip.into()),
+        Some(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+            Err(format!("this computer's address, {ip}, is not one of a home network, and Glyd is not opened to the internet here"))
+        }
+        _ => Err("this computer is in no network now".into()),
+    }
+}
+
+/// What other computers may ask for by the door: the chat and what programs ask a model. Nothing of the settings, of the models that are here, of who else is let in, or of how the
+/// service does.
+pub(super) fn for_others(method: &str, path: &str) -> bool {
+    const PAGES: [&str; 8] = ["/chat", "/health", "/ping", "/ready", "/version", "/v1/models", "/api/tags", "/api/version"];
+    const ASKED: [&str; 15] = [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/score",
+        "/v1/classify",
+        "/v1/audio/transcriptions",
+        "/v1/audio/translations",
+        "/api/chat",
+        "/api/generate",
+        "/api/embed",
+        "/api/embeddings",
+    ];
+    match method {
+        "GET" => PAGES.contains(&path) || crate::server::font(path).is_some(),
+        // (Ollama's programs ask first whether there is a server at all)
+        "HEAD" => PAGES.contains(&path) || path == "/",
+        "POST" => ASKED.contains(&path),
+        // (a browser's question before one of these: its answer is a head alone)
+        "OPTIONS" => true,
+        _ => false,
+    }
 }
 
 /// The listener of an open door: its address, what ends it, and its thread.
@@ -73,7 +114,7 @@ pub(super) struct Door {
     turning: Mutex<()>,
     /// The file that has the key, and the address it opens at (a test's own).
     file: Mutex<PathBuf>,
-    address: Mutex<fn() -> Option<IpAddr>>,
+    address: Mutex<fn() -> Result<IpAddr, String>>,
     /// The service whose door it is.
     pub(super) of: std::sync::OnceLock<std::sync::Weak<Server>>,
 }
@@ -143,11 +184,6 @@ impl Door {
 }
 
 impl Server {
-    /// Whether the person's own file says that other computers need no key.
-    pub(super) fn needs_no_key(&self) -> bool {
-        self.models().file.global.iter().rev().find(|(k, _)| *k == "insecure-no-auth").is_some_and(|(_, v)| v.as_deref() != Some("false"))
-    }
-
     /// The address that the person's own file has Glyd listen on, where that is one of the network: it was not opened here, and is not closed here.
     pub(super) fn by_hand(&self) -> Option<String> {
         self.models().file.value_of("host", "", &crate::config::ident).filter(|h| !crate::server::is_loopback_addr(h))
@@ -168,14 +204,20 @@ impl Server {
         let ip = (*of(&door.address))();
         {
             let st = of(&door.st);
-            let there = st.listens.as_ref().filter(|l| Some(l.at.ip()) == ip && !l.thread.is_finished()).map(|l| l.at);
+            let there = st.listens.as_ref().filter(|l| Ok(l.at.ip()) == ip && !l.thread.is_finished()).map(|l| l.at);
             if there.is_some() && st.key.as_deref() == Some(key.as_str()) {
                 return Ok(there);
             }
         }
         door.close();
         let sv = door.of.get().and_then(std::sync::Weak::upgrade).ok_or("the service ends")?;
-        let ip = ip.ok_or("this computer is in no network now")?;
+        let ip = ip?;
+        // (what would stop a service at its start on such an address stops the door: it has a key, always)
+        let host = ip.to_string();
+        let tools = self.models().file.mcp.as_ref().and_then(|m| m.refusal(&host, true));
+        if let Some(why) = crate::server::bind_refusal(&host, true, false).or(tools) {
+            return Err(why);
+        }
         let l = TcpListener::bind((ip, self.port)).map_err(|e| format!("{ip}:{}: {e}", self.port))?;
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         let at = l.local_addr().map_err(|e| e.to_string())?;
@@ -242,7 +284,9 @@ impl Server {
             Ok(at) => (at, None),
             Err(why) => (None, Some(why)),
         };
-        json!({"object": "glyd.door", "at": at.map(|a| a.to_string()), "why": why, "tls": crate::server::tls::current().is_some()})
+        json!({"object": "glyd.door", "at": at.map(|a| a.to_string()), "why": why, "tls": crate::server::tls::current().is_some(),
+            // (the address of its own, where that is one of the network by the person's file or flags, and whether a key is asked there)
+            "by_hand": (!self.local_only).then(|| json!({"at": self.by_hand().unwrap_or_else(|| "an address of the network".into()), "key": self.key.is_some()}))})
     }
 
     /// The background service's door, looked at anew: this service's own where it is that one. None: no such service runs. Err: one runs and does not say.
@@ -263,37 +307,60 @@ impl Server {
         }
     }
 
-    /// What the screen says of it: whether it is on, and who can reach what.
+    /// The address of the network that Glyd is open at by the person's own file or flags and not by the door, in words. `now`: what the background service says (`door_now`). None: none.
+    fn open_by_hand(&self, now: &Result<Option<Value>, String>) -> Option<String> {
+        let live = now.as_ref().ok().and_then(|n| n.as_ref()).map(|n| &n["by_hand"]).filter(|h| !h.is_null());
+        let file = self.by_hand();
+        let port = self.models().file.value_of("port", "", &crate::config::ident).unwrap_or_else(|| DEFAULT_PORT.to_string());
+        let at = live.and_then(|h| h["at"].as_str().map(str::to_string)).or_else(|| file.clone())?;
+        let loose = self.models().file.global.iter().rev().find(|(k, _)| *k == "insecure-no-auth").is_some_and(|(_, v)| v.as_deref() != Some("false"));
+        let key = match live {
+            Some(h) if h["key"] == true => "with the key that it was started with (GLYD_API_KEY)",
+            Some(_) => "with no key",
+            None if loose => "with no key unless it is started with one",
+            None => "with the key that it is started with (GLYD_API_KEY)",
+        };
+        let when = if live.is_some() { "is open" } else { "opens at its next start" };
+        let how = if file.is_some() {
+            "Take host out of your settings file (glyd config unset host), then glyd service stop and glyd service start"
+        } else {
+            "glyd service stop, and a start without --host,"
+        };
+        Some(format!("Glyd {when} to other computers at {at}, port {port}, by your own settings and not by this one, {key}. {how} closes it."))
+    }
+
+    /// What the screen says of it: whether it is on, and who can reach what. `label` is null where there is nothing here to turn off or on.
     pub(super) fn shared(&self) -> Value {
         let (kept, now) = (key_kept(&self.door.file()), self.door_now());
         let wanted = !matches!(kept, Ok(None));
         let at = now.as_ref().ok().and_then(|n| n.as_ref()?["at"].as_str().map(str::to_string));
+        let hand = self.open_by_hand(&now);
         let text = match (&now, &at) {
             (Err(why), _) if wanted => format!("Still shared, as far as can be told: Glyd's background service does not say ({why})."),
             (_, Some(at)) => {
                 let scheme = if matches!(&now, Ok(Some(n)) if n["tls"] == true) { "https" } else { "http" };
-                format!(
-                    "{}: every computer that can reach this one may use its models at {scheme}://{at}, {}.",
-                    if wanted { "On" } else { "Still shared" },
-                    self.who()
-                )
+                let open = match scheme {
+                    "http" => " What is asked and answered is not encrypted on the way: use it in a network that you trust, or set a certificate below.",
+                    _ => "",
+                };
+                let on = if wanted { "On" } else { "Still shared" };
+                format!("{on}: every computer that can reach this one may use its models at {scheme}://{at}, with the key.{open}")
             }
             (Ok(Some(n)), None) if wanted => format!("On, and nobody is let in yet: {}.", n["why"].as_str().unwrap_or("it is being opened")),
             _ if wanted => "On, and nobody is let in now: Glyd's background service does not run (glyd service start).".to_string(),
+            _ if hand.is_some() => String::new(),
             _ => {
                 "Glyd answers this computer alone. Turned on, the computers of your network can use its models too, with a key that you give them.".to_string()
             }
         };
-        let on = wanted || at.is_some();
-        json!({"title": TITLE, "text": text, "on": on, "label": if on { "Turn it off" } else { "Turn it on" }})
-    }
-
-    fn who(&self) -> &'static str {
-        if self.needs_no_key() {
-            "with no key"
-        } else {
-            "with the key"
-        }
+        let door = wanted || at.is_some();
+        let label = match (door, &hand) {
+            (true, _) => Some("Turn it off"),
+            (false, Some(_)) => None,
+            (false, None) => Some("Turn it on"),
+        };
+        let text = [text, hand.clone().unwrap_or_default()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        json!({"title": TITLE, "text": text, "on": door || hand.is_some(), "door": door, "label": label})
     }
 
     /// Closes it: the key is gone from the disk, then the door. Err: what of it is still open, and why.
@@ -318,14 +385,19 @@ impl Server {
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let Some(on) = v["on"].as_bool() else {
             let words = "Glyd makes a key and shows it once. From then on every computer that can reach this one may use its models with that key, while Glyd's background service runs. \
-                         Glyd Code's own window stays on this computer.\n\nGive the key only to people you trust: whoever has it can ask your models, and your computer does the work.";
+                         Glyd Code's own window stays on this computer.\n\nGive the key only to people you trust: whoever has it can ask your models, and your computer does the work. \
+                         They reach the chat and the models' answers alone: not your settings, not Glyd Code, and they load and remove nothing by hand. \
+                         Without a certificate (below, for HTTPS) what is asked and answered is not encrypted on your network.";
             return Ok(json!({"object": "glyd.settings.share", "words": words, "label": "Make a key and turn it on"}));
         };
         if !on {
             self.unshare().map_err(|why| settings::No::new(500, &why))?;
-            return Ok(
-                json!({"object": "glyd.settings.saved", "again": false, "key": null, "words": "Glyd answers this computer alone again. The key is gone, and whoever was connected with it is not any more."}),
-            );
+            let gone = "The key is gone, and whoever was connected with it is not any more.";
+            let words = match self.open_by_hand(&self.door_now()) {
+                Some(hand) => format!("{gone} {hand}"),
+                None => format!("Glyd answers this computer alone again. {gone}"),
+            };
+            return Ok(json!({"object": "glyd.settings.saved", "again": false, "key": null, "words": words}));
         }
         let key = format!("glyd-{}", random_hex(24));
         let file = self.door.file();
@@ -349,7 +421,7 @@ impl Server {
 
     /// The door's file and address of a test.
     #[cfg(test)]
-    pub(super) fn door_for_a_test(&self, file: PathBuf, address: fn() -> Option<IpAddr>) {
+    pub(super) fn door_for_a_test(&self, file: PathBuf, address: fn() -> Result<IpAddr, String>) {
         *of(&self.door.file) = file;
         *of(&self.door.address) = address;
     }
@@ -363,8 +435,8 @@ mod tests {
     /// (another address of this computer, which a door is opened at: the way in from outside, for a test)
     const OUTSIDE: [u8; 4] = [127, 0, 0, 2];
 
-    fn outside() -> Option<IpAddr> {
-        Some(IpAddr::from(OUTSIDE))
+    fn outside() -> Result<IpAddr, String> {
+        Ok(IpAddr::from(OUTSIDE))
     }
 
     struct Dir(PathBuf);
@@ -421,7 +493,7 @@ mod tests {
         assert!(asked["words"].as_str().unwrap().contains("shows it once") && !dir.0.join("network.key").exists());
         let on = sv.share(&json!({"on": true})).unwrap();
         let first = on["key"].as_str().unwrap().to_string();
-        assert!(on["words"].as_str().unwrap().contains(&format!("http://127.0.0.2:{port}, with the key")), "{on}");
+        assert!(on["words"].as_str().unwrap().contains(&format!("http://127.0.0.2:{port}, with the key. What is asked and answered is not encrypted")), "{on}");
         assert_eq!([from_outside(port, None), from_outside(port, Some("a guess")), from_outside(port, Some(&first))], [Ok(401), Ok(401), Ok(200)]);
         // (this computer's own programs need none, and the settings are changed from there alone)
         assert_eq!(get(addr, "/v1/models", None, Duration::from_secs(5)).unwrap().0, 200);
@@ -443,6 +515,127 @@ mod tests {
         assert_eq!(get(addr, "/v1/models", None, Duration::from_secs(5)).unwrap().0, 200);
         // (the key was in no settings file)
         assert_eq!(std::fs::read_to_string(dir.0.join("config.toml")).unwrap(), "[global]\nmax_loaded = 3\n");
+    }
+
+    /// Every path that the service's own source names, asked for from outside with the right key and by every method: the chat and what programs ask a model are answered, and
+    /// nothing else is.
+    #[test]
+    fn from_outside_there_are_the_chat_and_the_models_answers_alone() {
+        let source = [include_str!("../service.rs"), include_str!("../server.rs")].map(|t| t.split("\n#[cfg(test)]\nmod ").next().unwrap());
+        let mut paths: Vec<String> = [SETTINGS, DOOR, WINDOW, MORE, SCREEN].map(String::from).to_vec();
+        for line in source.iter().flat_map(|t| t.lines()).filter(|l| !l.trim_start().starts_with("//")) {
+            let named = line.split('"').skip(1).step_by(2).filter(|p| p.starts_with('/') && p.len() > 1);
+            paths.extend(named.filter(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))).map(String::from));
+        }
+        let more = ["/", "/v1/models/a/x", "/v1/responses/resp_1", "/metrics", "/v1/glyd/anything", "//v1/glyd/settings", "/V1/GLYD/SETTINGS"];
+        paths.extend(more.map(String::from));
+        paths.sort();
+        paths.dedup();
+        let has = |p: &str| paths.iter().any(|x| x == p);
+        assert!(paths.len() > 80 && has("/v1/glyd/pull") && has("/api/delete") && has("/v1/glyd/unload"), "{}", paths.len());
+        let answered = |method: &str, path: &str| match method {
+            "GET" => ["/chat", "/health", "/ping", "/ready", "/version", "/v1/models", "/api/tags", "/api/version"].contains(&path),
+            "POST" => {
+                let v1 = ["chat/completions", "completions", "responses", "messages", "messages/count_tokens", "embeddings", "rerank", "score", "classify"];
+                path.strip_prefix("/v1/").is_some_and(|p| v1.contains(&p) || ["audio/transcriptions", "audio/translations"].contains(&p))
+                    || ["/api/chat", "/api/generate", "/api/embed", "/api/embeddings"].contains(&path)
+            }
+            _ => false,
+        };
+        let dir = Dir::new();
+        // (what an operator allows others in the file is for an address that they opened themselves)
+        let (addr, sv) = live(&dir, "[global]\nallow_remote_manage = true\nallow_pull = true\nmetrics_no_auth = true\n");
+        let key = sv.share(&json!({"on": true})).unwrap()["key"].as_str().unwrap().to_string();
+        let to = SocketAddr::from((OUTSIDE, addr.port()));
+        for path in &paths {
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                // (signed as this account's own, which another computer cannot: it changes nothing)
+                let auth = control_auth(super::super::tests::SECRET, addr.port(), method, path, "{}", now_secs());
+                let (code, text) = send_as(to, method, path, Some("{}"), Some(&key), Some(&auth), Duration::from_secs(10)).unwrap();
+                let font = method == "GET" && crate::server::font(path).is_some();
+                assert_eq!(code != 403, font || answered(method, path), "{method} {path}: {code} {text}");
+            }
+        }
+        // (a request that only ends a model's stay is one that manages it, by whatever route)
+        let end = Some(r#"{"model":"a/x","keep_alive":0}"#);
+        assert_eq!(send_as(to, "POST", "/api/generate", end, Some(&key), None, Duration::from_secs(10)).unwrap().0, 403);
+        assert_eq!(sv.shared()["on"], true);
+    }
+
+    /// Whatever in the file loosens the key elsewhere, the door asks for its own.
+    #[test]
+    fn the_door_asks_for_its_key_whatever_the_file_says() {
+        let tools = "[mcp.servers.files]\ncommand = \"true\"\n";
+        for file in [
+            "[global]\ninsecure_no_auth = true\n",
+            "[global]\nmetrics_no_auth = true\n",
+            "[global]\nallow_unsigned_local = true\nallow_pull = true\n",
+            "[global]\nallow_remote_manage = true\n",
+            "[global]\nhost = \"0.0.0.0\"\ninsecure_no_auth = true\n",
+            "[global]\nallowed_origins = \"*\"\nallowed_hosts = \"a.example\"\n",
+            tools,
+            &format!("[global]\ninsecure_no_auth = true\n{tools}"),
+        ] {
+            let dir = Dir::new();
+            let (addr, sv) = live(&dir, file);
+            let key = sv.share(&json!({"on": true})).unwrap()["key"].as_str().unwrap().to_string();
+            assert_eq!((from_outside(addr.port(), None), from_outside(addr.port(), Some(&key))), (Ok(401), Ok(200)), "{file}");
+            let to = SocketAddr::from((OUTSIDE, addr.port()));
+            for (path, body) in [
+                (
+                    "/v1/chat/completions",
+                    r#"{"model":"a/x","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"files.read"}}]}"#,
+                ),
+                ("/v1/responses", r#"{"model":"a/x","input":"hi","tools":[{"type":"mcp","server_label":"files"}]}"#),
+                ("/v1/messages", r#"{"model":"a/x","max_tokens":1,"messages":[]}"#),
+                ("/api/chat", r#"{"model":"a/x","messages":[]}"#),
+            ] {
+                assert_eq!(send_as(to, "POST", path, Some(body), None, None, Duration::from_secs(10)).unwrap().0, 401, "{file}{path}");
+            }
+            for path in ["/v1/mcp", "/mcp", "/v1/glyd/tools", "/v1/tools"] {
+                let code = send_as(to, "POST", path, Some("{}"), None, None, Duration::from_secs(10)).unwrap().0;
+                assert!(matches!(code, 401 | 403), "{file}{path}: {code}");
+            }
+        }
+    }
+
+    /// An address that the person opened in the file by hand counts as open, and is said, whatever is done with the door.
+    #[test]
+    fn an_address_that_the_file_opens_is_never_said_to_be_closed() {
+        let dir = Dir::new();
+        let (_, sv) = live(&dir, "[global]\nhost = \"0.0.0.0\"\n");
+        let hand = |v: &Value| {
+            v.as_str().unwrap().contains("to other computers at 0.0.0.0, port 11434, by your own settings")
+                && !v.as_str().unwrap().contains("this computer alone")
+        };
+        let now = sv.shared();
+        assert!(now["on"] == true && now["door"] == false && now["label"].is_null() && hand(&now["text"]), "{now}");
+        assert!(now["text"].as_str().unwrap().contains("with the key that it is started with"), "{now}");
+        sv.share(&json!({"on": true})).unwrap();
+        let both = sv.shared();
+        assert!(both["label"] == "Turn it off" && both["text"].as_str().unwrap().starts_with("On: ") && hand(&both["text"]), "{both}");
+        let off = sv.share(&json!({"on": false})).unwrap();
+        assert!(hand(&off["words"]) && off["words"].as_str().unwrap().contains("closes it"), "{off}");
+        // (and one that runs at such an address by a flag, with no key)
+        let file = crate::config::File::default();
+        let place = Some(dir.0.join("config.toml"));
+        let (_, sv) = live_with(&Fakes::new(), None, None, false, Models { file, place, usual_max: 2, ..Models::default() });
+        sv.door_for_a_test(dir.0.join("network.key"), outside);
+        let now = sv.shared();
+        assert!(now["on"] == true && now["text"].as_str().unwrap().contains("Glyd is open to other computers at an address of the network"), "{now}");
+        assert!(now["text"].as_str().unwrap().contains("with no key"), "{now}");
+    }
+
+    #[test]
+    fn it_opens_at_an_address_of_a_home_network_alone() {
+        if let Ok(ip) = address() {
+            assert!(matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()), "{ip}");
+        }
+        let dir = Dir::new();
+        let (_, sv) = live(&dir, "");
+        sv.door_for_a_test(dir.0.join("network.key"), || Err("this computer's address is not one of a home network".into()));
+        let on = sv.share(&json!({"on": true})).unwrap();
+        assert!(on["words"].as_str().unwrap().contains("nobody is let in yet: this computer's address is not one of a home network"), "{on}");
     }
 
     #[test]

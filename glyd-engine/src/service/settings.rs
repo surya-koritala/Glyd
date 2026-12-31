@@ -280,7 +280,6 @@ const ROWS: &[Row] = &[
     typed("media_memory", Part::Media, "Memory for opening pictures", "a number of bytes", 1.0, 1000000000000000.0, "What all pictures and sounds that are being opened may take together. Leave it unless large ones are refused."),
     // ---- network and safety
     typed("port", Part::Network, "Port", "a number from 1 to 65,535", 1.0, 65535.0, "The number behind the address. Change it where another program has it already."),
-    pick("insecure_no_auth", Part::Network, "Ask other computers for no key", &[("false", "Off, a key is asked for"), ("true", "On, no key")], "Off: other computers need a key. Turn it on only in a network where you trust every device.").asks("Everybody who can reach this computer can then use its models without a key, and see which there are."),
     typed("allowed_origins", Part::Network, "Web pages that may use Glyd", "addresses with commas between them, such as http://localhost:3000", 0.0, 0.0, "Pages in a browser whose scripts may ask Glyd. Add the one of your own web program.").asks("A page on this list can use your models from the browser of everybody who opens it."),
     typed("allowed_hosts", Part::Network, "Names that Glyd answers to", "names with commas between them, such as glyd.home", 0.0, 0.0, "Names of this computer, beside its own, that other computers call it by. Add one where a proxy or a name of your network leads here.").asks("A name that somebody else controls could then lead a web page to Glyd."),
     pick("allow_remote_manage", Part::Network, "Manage from another computer", ON, "Whether another computer of yours may download, load, unload and remove models here.").asks("Whoever has your account's secret can then change which models are here from another computer."),
@@ -324,6 +323,7 @@ const ROWS: &[Row] = &[
 
 /// The keys that no screen shows, each with why: they stay in the file, and with the commands.
 const NOT_SHOWN: &[(&str, &str)] = &[
+    ("insecure_no_auth", "for an address that is opened in the file by hand: the way in that the screen opens always asks for its key"),
     ("host", "opened on the screen by \"Let other computers use it\" alone, which makes a key (src/service/share.rs)"),
     ("collectives", "how the cards of one model talk: it is measured per computer, and wrong ones do not start"),
     ("drain_delay", "for a load balancer in front of a data centre's server"),
@@ -437,14 +437,18 @@ impl Row {
     }
 }
 
-/// A level as a person tells it from another: `penguin, lossless`, `wren, 4.5 bits`.
+/// A level as a person tells it from another: `Full quality (penguin, lossless)`, `Small (wren, 4.5 bits)`. (The first words are those of the models' plain names, glyd-name.ts.)
 fn level_words(l: &crate::levels::Level) -> String {
     let bits = l.bits.split(' ').next().unwrap_or("").replace('-', " to ");
-    if l.lossless {
-        format!("{}, lossless", l.name)
-    } else {
-        format!("{}, {bits} bits", l.name)
-    }
+    let plain = match l.name {
+        "penguin" => "Full quality",
+        "kestrel" => "High quality",
+        "linnet" => "Good quality",
+        "wren" => "Small",
+        _ => "Smallest",
+    };
+    let how = if l.lossless { "lossless".to_string() } else { format!("{bits} bits") };
+    format!("{plain} ({}, {how})", l.name)
 }
 
 /// `65536` as `65,536`; another text as it is.
@@ -993,7 +997,7 @@ impl Server {
             }
         }
         let opens = match value.as_deref() {
-            Some("false" | "0" | "") | None => guards(row.key).filter(|_| self.by_hand().is_some() || self.shared()["on"] == true),
+            Some("false" | "0" | "") | None => guards(row.key).filter(|_| self.shared()["on"] == true),
             Some(_) => Some(row.asks).filter(|a| !a.is_empty()),
         };
         Ok(Change { file, models: new, row, again, next, more, opens })
@@ -1040,7 +1044,7 @@ impl Server {
         let place = models.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let spec = self.spec_named(&models, name)?;
         // (what guards an address that the person opened in the file by hand stays with it: that address is no setting of the screen)
-        let (shared, by_hand) = (self.shared()["on"] == true, self.by_hand());
+        let (shared, by_hand) = (self.shared()["door"] == true, self.by_hand());
         let set: Vec<(&Row, Option<String>)> = ROWS
             .iter()
             .filter(|r| by_hand.is_none() || guards(r.key).is_none())
@@ -1312,15 +1316,7 @@ mod tests {
             let usual = [false, true].map(|agent| default_words(r, agent));
             assert!(usual.iter().all(|u| !u.is_empty() && u.len() < 90), "{}: {usual:?}", r.key);
             // (what opens Glyd to others, or keeps what people write)
-            let opens = [
-                "insecure_no_auth",
-                "media_allow_private_urls",
-                "allowed_origins",
-                "allowed_hosts",
-                "metrics_no_auth",
-                "enable_log_requests",
-                "enable_log_outputs",
-            ];
+            let opens = ["media_allow_private_urls", "allowed_origins", "allowed_hosts", "metrics_no_auth", "enable_log_requests", "enable_log_outputs"];
             assert_eq!(!r.asks.is_empty(), r.key.starts_with("allow_") || r.key == "responses_store" || opens.contains(&r.key), "{}", r.key);
         }
         // the words of a choice are the flag's own: the engine takes each
@@ -1336,7 +1332,7 @@ mod tests {
         let kept = Kept::new("[model.\"a/x\"]\ntemperature = 0.2\n# mine\n[global]\nmax_loaded = 3\n");
         let (addr, sv) = live_with(&Fakes::new(), Some(Duration::from_secs(300)), None, true, kept.models());
         let way = |d: &str, key: &str, v: Value| ask(addr, json!({"do": d, "model": "a/x", "part": "network", "key": key, "value": v}));
-        for (key, on, off) in [("insecure_no_auth", "true", "false"), ("allowed_origins", "http://a.example", "")] {
+        for (key, on, off) in [("metrics_no_auth", "true", "false"), ("allowed_origins", "http://a.example", "")] {
             let (code, v) = way("check", key, json!(on));
             let asks = ROWS.iter().find(|r| r.key == key).unwrap().asks;
             assert!(code == 200 && v["ask"] == true && v["words"].as_str().unwrap().starts_with(asks), "{key}: {v}");
@@ -1388,7 +1384,16 @@ mod tests {
     fn a_level_and_a_time_are_said_in_words() {
         let of = |key: &str| ROWS.iter().find(|r| r.key == key).unwrap();
         let levels: Vec<String> = of("level").words_of().into_iter().map(|(_, w)| w).collect();
-        assert_eq!(levels, ["penguin, lossless", "kestrel, 6.5 bits", "linnet, 5.5 bits", "wren, 4.5 bits", "hummingbird, 2 to 3 bits"]);
+        assert_eq!(
+            levels,
+            [
+                "Full quality (penguin, lossless)",
+                "High quality (kestrel, 6.5 bits)",
+                "Good quality (linnet, 5.5 bits)",
+                "Small (wren, 4.5 bits)",
+                "Smallest (hummingbird, 2 to 3 bits)"
+            ]
+        );
         assert_eq!([of("keep_alive").say("never"), of("keep_alive").say("5m")], ["Until memory is needed", "5m"]);
         assert_eq!([seconds(0.4), seconds(1.2), seconds(14.2), seconds(200.0)], ["less than a second", "a second", "14 seconds", "3 minutes"]);
     }

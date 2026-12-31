@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
+import { GlydName } from "@opencode/util/glyd-name"
 import { GlydSpeed } from "@opencode/util/glyd-speed"
 import { SessionTurn } from "@opencode/util/session-turn"
 import { useConfig } from "../../config"
@@ -117,7 +118,7 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
             <b>Model</b>
           </text>
           <text fg={theme.text.muted}>{short(to().model, level(said()))}</text>
-          <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>Level {name()}</text>}</Show>
+          <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>{[GlydName.quality(name()), `level ${name()}`].filter(Boolean).join(", ")}</text>}</Show>
           <text fg={theme.text.muted}>{here(to()) ? "On this computer" : `On ${new URL(to().base).hostname}`}</text>
           <Show when={memory(said() ?? { state: "silent" })}>{(held) => <text fg={theme.text.muted}>{held()}</text>}</Show>
           <Show when={speed()}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
@@ -175,7 +176,7 @@ function HomeGlyd(props: { context: Plugin.Context }) {
     if (!to || !answer) return
     if (answer.state === "silent") return "Glyd does not answer"
     const name = level(answer)
-    return [name && `Level ${name}`, here(to) && "on this computer", memory(answer)].filter(Boolean).join(" · ")
+    return [GlydName.quality(name), here(to) && "on this computer", memory(answer)].filter(Boolean).join(" · ")
   })
   return (
     <Show when={dimensions().width >= 100 && line()}>

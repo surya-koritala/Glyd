@@ -8,6 +8,11 @@ const LEVELS: Readonly<Record<string, string>> = {
   wren: "small",
   hummingbird: "smallest",
 }
+/** What `level` is to a person, at the head of a line; nothing for one that says no more than itself. */
+export const quality = (level: string | undefined) => {
+  const words = LEVELS[level ?? ""]
+  return words && words.charAt(0).toUpperCase() + words.slice(1)
+}
 /** How names are written that a rule would not get right. */
 const WRITTEN: Readonly<Record<string, string>> = { deepseek: "DeepSeek", glm: "GLM", nvidia: "NVIDIA", gpt: "GPT", oss: "OSS", minimax: "MiniMax", vl: "VL", lfm: "LFM", moe: "MoE", qat: "QAT" }
 /** Parts of a file's or a repository's name that say nothing of which model it is: how its numbers are kept, that it chats, and the experts at work of all. */
