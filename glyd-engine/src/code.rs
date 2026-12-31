@@ -1602,8 +1602,8 @@ fn on_the_background(asker: &Asker, port: u16) -> Result<std::net::TcpStream, St
 }
 
 /// The model of the window's own service on `port` (`own`) moved to the background service, which the person has turned on just now. That one is given a moment to be there; the own one lets go
-/// of the model before the other loads it, for there may be room for one alone, and ends once the other has it.
-fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Result<(u16, std::net::TcpStream), String> {
+/// of the model before the other loads it, for there may be room for one alone, and ends once the other has it. `moves` is told the model's name before that.
+fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>, moves: &dyn Fn(&str)) -> Result<(u16, std::net::TcpStream), String> {
     let to = service::port_of(&Args::from(vec!["service".to_string()]))?;
     let until = Instant::now() + Duration::from_secs(10);
     while !service::running(to) {
@@ -1630,6 +1630,7 @@ fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Resul
             info["limits"]["context_tokens"].as_u64()
         };
         let has = window(port);
+        moves(&name);
         gone_from(asker, port)?;
         let gets = quietly_loaded(asker, to, &name).map_err(said).and_then(|up| match has.is_some_and(|has| (up.window as u64) < has) {
             true => Err(format!("there it would have a chat length of {} tokens only", crate::term::grouped(up.window))),
@@ -2503,7 +2504,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         (true, false) => service::Behind::or(up.port, background, again),
         (true, true) if shares => {
             let (asker, own, port) = (asker.clone(), own.clone(), up.port);
-            service::Behind::own(up.port, Box::new(move || moved(&asker, port, &own)), again)
+            service::Behind::own(up.port, Box::new(move |moves: &dyn Fn(&str)| moved(&asker, port, &own, moves)), again)
         }
         _ => service::Behind::at(up.port),
     };
