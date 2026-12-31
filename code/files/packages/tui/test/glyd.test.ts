@@ -53,8 +53,8 @@ test("a loaded model's level and memory", async () => {
 test("a model with part of its weights in the computer's memory", async () => {
   const words = async (held: object, host: unknown) => memory(await ask(at, server(one, info(held, { load: { host_weights_bytes: host } })).get))
   const card = { gpu: 0, engine_bytes: 9.4 * GIB, device_total_bytes: 16 * GIB }
-  expect(await words(card, 15.2 * GIB)).toBe("9.4 of 16.0 GiB on the graphics card, 15.2 GiB in the computer's memory")
-  expect(await words({ ...card, devices: [{ gpu: 0 }, { gpu: 1 }] }, 15.2 * GIB)).toBe("9.4 GiB on 2 graphics cards, 15.2 GiB in the computer's memory")
+  expect(await words(card, 15.2 * GIB)).toBe("9.4 of 16.0 GiB on the graphics card, 15.2 GiB in system memory")
+  expect(await words({ ...card, devices: [{ gpu: 0 }, { gpu: 1 }] }, 15.2 * GIB)).toBe("9.4 GiB on 2 graphics cards, 15.2 GiB in system memory")
   expect([await words(card, 0), await words(card, null)]).toEqual(Array(2).fill("9.4 of 16.0 GiB on the graphics card"))
   expect(await words({ gpu: null, engine_bytes: 9 * GIB }, 9 * GIB)).toBe("9.0 GiB of memory")
 })

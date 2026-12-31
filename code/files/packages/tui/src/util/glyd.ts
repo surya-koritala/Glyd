@@ -145,7 +145,7 @@ const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
 export function memory(said: Said): string | undefined {
   if (!("held" in said) || said.held === undefined) return
   if (said.cards === 0) return `${gib(said.held)} GiB of memory`
-  const rest = said.ram ? `, ${gib(said.ram)} GiB in the computer's memory` : ""
+  const rest = said.ram ? `, ${gib(said.ram)} GiB in system memory` : ""
   if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards${rest}`
   return `${said.card ? `${gib(said.held)} of ${gib(said.card)}` : gib(said.held)} GiB on the graphics card${rest}`
 }
