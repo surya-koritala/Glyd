@@ -1,6 +1,0 @@
-- `glyd` with nothing after it, at a terminal, opens a chat: with the model of the last time, or, where none is here, with one that this computer runs well, after one question that says its size and its speed. `glyd help` lists the commands, and so does `glyd` alone in a script.
-- The first question comes as soon as one model is known to run well here; `m` shows the others, which are looked at meanwhile. Before, nine models were looked at before anything was asked.
-- `glyd ls --all` says the size of each model that is not downloaded, whether it fits this computer and about how fast it is.
-- The questions about a download are broken between words, never in the middle of a path.
-- `glyd fit` answers sooner for a model that is not on this computer: it asks the Hub for the model's list of files once, where it asked for the same list again and again.
-- The model that `glyd code` and `glyd run` offer is no longer said to run in the computer's memory where all it computes with is on the graphics card and a table that it reads a few rows of is not (Qwen 4).

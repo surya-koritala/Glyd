@@ -1,1 +1,0 @@
-- *Compress chat memory* in Glyd's settings of Glyd Code is under *Memory and graphics cards*, one of the groups of *All settings*; it was under *More*.

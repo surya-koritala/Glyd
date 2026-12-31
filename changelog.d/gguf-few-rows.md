@@ -1,1 +1,0 @@
-- A Q4_K_M GGUF file that runs as it is replies faster on an NVIDIA L4 and an RTX A6000: its Q4_K and Q6_K blocks have a product of their own for the few rows of a reply's step, which reads them at the pace of the card's memory and multiplies by the file's values without rounding them. Other GPUs keep the product they had.

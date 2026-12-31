@@ -1,1 +1,0 @@
-- Glyd Code no longer ends with an error, or shortens the conversation early, because a prompt and the longest reply it may ask for do not fit the context together: the reply gets the room that is left, 1,024 tokens at the least. The server does this for any client that sends the new field `fit_max_tokens`.

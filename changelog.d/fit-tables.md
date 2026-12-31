@@ -1,1 +1,0 @@
-- `glyd fit` and `glyd ls --all` say a nearer speed for Qwen 4 and for Gemma 4 E2B and E4B, which read a few rows of a large table for each token: the whole table is no longer counted as read.

@@ -1,2 +1,0 @@
-- Glyd Code finds the best settings for a model on your computer: *Find the best for this computer* in Glyd's settings, in the terminal and on the page. It tries other settings, shows how fast each was, and writes only what you choose.
-- `glyd tune` also tries the model with its chat memory compressed, where the plan says that a longer chat fits with it.
