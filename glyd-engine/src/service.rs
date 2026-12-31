@@ -4529,7 +4529,7 @@ fn write_on(up: &mut TcpStream, req: &Request, port: u16, lines: &str, not: &[&s
 /// address would send its later requests to whatever has the port by then. So every request goes on over a connection of its own that the server has proved
 /// the secret on now (`proved_conn`), and to nothing else.
 pub(crate) struct Way {
-    /// The address's listener, held here too: a program that is started with it keeps the port from every other one (`crate::os::spawn_holding`).
+    /// The address's listener, held here too: what outlives this process with it keeps the port from every other program (`code::Guard`, by `crate::os::spawn_holding`).
     pub held: TcpListener,
     pub port: u16,
     /// What a request must come with (`Authorization: Bearer`).

@@ -242,6 +242,57 @@ fn all_from(first: u32) -> Vec<u32> {
     of.split_off(1)
 }
 
+/// The addresses of the internet sockets that this process has, whoever made them: each of its handles is asked, in a thread of its own. On Windows a pipe that is being read does not answer
+/// until it has something, and nor may any later call for a socket in the same process: this is the last thing that one does.
+fn sockets() -> Vec<String> {
+    #[cfg(windows)]
+    let (all, named) = {
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn getsockname(s: usize, name: *mut u8, len: *mut i32) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetHandleInformation(h: usize, flags: *mut u32) -> i32;
+        }
+        // SAFETY: a number that is no handle of this process is refused, and one that is no socket; the buffers are of the lengths said.
+        let here = |h: &usize| unsafe { GetHandleInformation(*h, &mut 0) != 0 };
+        let named = |h: usize, a: &mut [u8; 128]| unsafe { getsockname(h, a.as_mut_ptr(), &mut 128) == 0 };
+        ((1..16384).map(|n| n * 4).filter(here).collect::<Vec<usize>>(), named)
+    };
+    #[cfg(unix)]
+    let (all, named) = {
+        extern "C" {
+            fn getsockname(s: i32, name: *mut u8, len: *mut u32) -> i32;
+        }
+        // SAFETY: a number that is no socket of this process is refused; the buffer is of the length said.
+        let named = |fd: usize, a: &mut [u8; 128]| unsafe { getsockname(fd as i32, a.as_mut_ptr(), &mut 128) == 0 };
+        ((0..256).collect::<Vec<usize>>(), named)
+    };
+    let (tell, told) = std::sync::mpsc::channel();
+    for n in all {
+        let tell = tell.clone();
+        std::thread::spawn(move || {
+            let mut a = [0u8; 128];
+            let _ = tell.send(named(n, &mut a).then_some(a));
+        });
+    }
+    drop(tell);
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut found = Vec::new();
+    while let Ok(a) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let Some(a) = a else { continue };
+        let port = u16::from_be_bytes([a[2], a[3]]);
+        // (the family: two bytes, on a Mac the second alone. 2 is IPv4, and IPv6 has a number of each system's own)
+        match if cfg!(target_os = "macos") { a[1] } else { a[0] } {
+            2 => found.push(format!("{}.{}.{}.{}:{port}", a[4], a[5], a[6], a[7])),
+            10 | 23 | 30 => found.push(format!("[IPv6]:{port}")),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// OpenCode's stand-in (this very program, started by the script of `Home`): it asks the address it was given twice, the second time when it is told to, and then
 /// stays, deaf to a request to end, and asks on.
 #[test]
@@ -271,6 +322,10 @@ fn as_opencode() {
         std::fs::write(home.join("part"), text + "\n").unwrap();
         std::fs::rename(home.join("part"), home.join(name)).unwrap();
     };
+    if home.join("look").exists() {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["as_what_opencode_starts", "--exact", "--nocapture"]).env("STARTED_BY_OPENCODE", &home).status().unwrap();
+    }
     say("address", address.clone());
     say("one", format!("{:?}", ask("the first words")));
     wait_for(&home.join("go"));
@@ -286,6 +341,16 @@ fn as_opencode() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// A program that OpenCode's stand-in starts, as a tool server or a command is one: it says which sockets it has, with one that it opens itself.
+#[test]
+fn as_what_opencode_starts() {
+    let Some(home) = std::env::var_os("STARTED_BY_OPENCODE").map(PathBuf::from) else { return };
+    let mine = TcpListener::bind("127.0.0.1:0").unwrap();
+    let said = format!("{} {}\n", mine.local_addr().unwrap(), sockets().join(" "));
+    std::fs::write(home.join("part of it"), said).unwrap();
+    std::fs::rename(home.join("part of it"), home.join("sockets")).unwrap();
 }
 
 #[test]
@@ -359,6 +424,18 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     }
     assert!(TcpListener::bind(&address).is_ok(), "{address} is still held");
     eprintln!("OpenCode ended {ended:?} after glyd code; {} processes, none left; {} requests, {} after it", started.len(), later.lines().count(), after.len());
+}
+
+/// The address is kept by `glyd code` and its guard: the program that is opened gives what it starts no listener and no connection, as it is given none.
+#[test]
+fn what_glyd_code_opens_is_given_no_socket() {
+    let _server = Program::server("sockets");
+    let home = Home::with("sockets", &["code", "--", "run", "x"], false, &|home| std::fs::write(home.join("look"), "").unwrap());
+    let said = home.file("sockets");
+    let mut all = said.split_whitespace();
+    let mine = all.next().unwrap();
+    assert_eq!(all.collect::<Vec<_>>(), [mine], "it has its own alone; glyd's address is {}", home.file("address"));
+    assert!(home.file("one").contains("of the model"), "and it is answered there");
 }
 
 /// A model is a path only where it is written as one, as in ./NAME: with the name given, and with none, where it is the one of the last time.

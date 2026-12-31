@@ -1,1 +1,1 @@
-- On Windows a connection to Glyd ends as Glyd closes it, whatever other programs it has started meanwhile.
+- The address of Glyd Code's model is kept by Glyd itself: Glyd Code, and the programs that it starts, are given none of Glyd's handles. On Windows a connection to Glyd ends as Glyd closes it, whatever other programs it has started meanwhile.

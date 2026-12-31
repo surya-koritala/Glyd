@@ -1808,9 +1808,9 @@ fn apart(c: &mut Command) {
     let _ = c;
 }
 
-/// What ends OpenCode when this process is gone and has not seen it end: a `glyd code` that waits on a pipe this one holds. It has the port OpenCode knows too
-/// (`service::Way`), and until nothing of OpenCode runs any more it answers there that `glyd code` has ended: a request would else wait on a port where nobody
-/// takes it.
+/// What ends OpenCode when this process is gone and has not seen it end: a `glyd code` that waits on a pipe this one holds. It alone is given the listener of the
+/// address OpenCode knows (`service::Way`), so that the port is nobody else's while OpenCode runs, and until nothing of OpenCode runs any more it answers there
+/// that `glyd code` has ended. OpenCode, and what it starts, are given none of this process's handles.
 struct Guard(Child);
 
 impl Guard {
@@ -1919,16 +1919,12 @@ fn processes() -> Vec<(u32, u32)> {
     said.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(of).collect()).unwrap_or_default()
 }
 
-/// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the port of the model that it knows (`Guard`), where it has one.
+/// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the listener of the address that it knows, for the `Guard` alone, where it has one.
 /// `log`: `c` has the whole screen, and what this process or a program of its own says meanwhile goes to that file: a line of a download, of a look at the models or of a warning would
 /// stand across the screen.
 fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, String> {
     let mut guard = held.map(Guard::stand).transpose()?;
-    let child = match held {
-        Some(l) => crate::os::spawn_holding(&mut c, l),
-        None => c.spawn(),
-    };
-    let mut child = child.map_err(|e| format!("{name} did not start: {e}"))?;
+    let mut child = c.spawn().map_err(|e| format!("{name} did not start: {e}"))?;
     if let Some(g) = &mut guard {
         g.watch(&child);
     }
@@ -1979,7 +1975,7 @@ impl Page {
         let password = service::random_hex(16);
         c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).args(words).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
         let mut guard = Guard::stand(held)?;
-        let mut child = crate::os::spawn_holding(&mut c, held).map_err(|e| format!("{name} did not start: {e}"))?;
+        let mut child = c.spawn().map_err(|e| format!("{name} did not start: {e}"))?;
         guard.watch(&child);
         let out = child.stdout.take().expect("the output is a pipe");
         let mut page = Page { name, child, port: 0, password, guard: Some(guard) };

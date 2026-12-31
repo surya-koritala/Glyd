@@ -434,16 +434,25 @@ pub fn number_of(l: &std::net::TcpListener) -> u64 {
     n
 }
 
-/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`).
+/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`), from here on this process's alone: what it starts is not given it.
 #[cfg(any(unix, windows))]
 pub fn listener_of(n: u64) -> std::net::TcpListener {
-    // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it.
     #[cfg(unix)]
-    return unsafe { std::os::fd::FromRawFd::from_raw_fd(n as i32) };
+    {
+        extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it. F_SETFD (2) with FD_CLOEXEC (1) closes it in what is started from here.
+        unsafe {
+            fcntl(n as i32, 2, 1i32);
+            std::os::fd::FromRawFd::from_raw_fd(n as i32)
+        }
+    }
     #[cfg(windows)]
     {
         // (Windows' sockets are started for a process by the first one std makes)
         let _ = std::net::TcpListener::bind("127.0.0.1:0");
+        let _ = win::not_inherited(n);
         // SAFETY: as above.
         unsafe { std::os::windows::io::FromRawSocket::from_raw_socket(n) }
     }
