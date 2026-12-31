@@ -38,4 +38,4 @@ failing test before it goes into its list, and what the version calls by itself:
 **A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), while `released.txt` says
 yes. Were it to say no, a release would have none of it, and `glyd code` would open the OpenCode that is installed.
 `gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone. The page is kept and is built again only
-where `page.sh key` has changed or the kept file is gone. Two builds of one key are the same file, byte for byte; `page.sum` has the sum that a release's page must have.
+where `page.sh key` has changed or the kept file is gone. Two builds of one key have the same files, byte for byte; `page.sum` has the sum of them that a release's page must have (`page.sh of FILE`).
