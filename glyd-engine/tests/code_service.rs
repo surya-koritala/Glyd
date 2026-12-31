@@ -2,7 +2,7 @@
 //! for the agent (this very program) asks what it is told to ask. The model is shared and held, the service outlives the window; and where it is killed, in the middle of an answer too, the window
 //! goes on with a service of its own behind the same address. A service that the person turns on from the window takes the window's model over, in the middle of an answer too, and there is never
 //! a second copy.
-#![cfg(all(unix, feature = "dev"))]
+#![cfg(all(target_os = "linux", feature = "dev"))]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -125,7 +125,6 @@ impl Home {
 
     /// `glyd code` at a terminal of its own, where the person has a screen, with no background service there yet: the system's service manager is a stand-in that starts one on `port` as
     /// the unit would, with `set` in its environment.
-    #[cfg(target_os = "linux")]
     fn screen(&self, port: u16, set: &str) -> (Runs, std::fs::File) {
         use std::os::fd::FromRawFd;
         let at = self.0.join("bin/systemctl");
@@ -330,7 +329,6 @@ fn a_window_without_a_background_service_has_its_own() {
 }
 
 /// The person turns the background service on from the window, as `n` and the asks after it: what they are asked, and what they read at the end. The numbers that were used are after `n`.
-#[cfg(target_os = "linux")]
 fn turned_on(home: &Home, code: &Runs, mut n: usize) -> (String, String, usize) {
     let mut say = |body: &str| {
         home.say(n, body);
@@ -352,7 +350,6 @@ fn turned_on(home: &Home, code: &Runs, mut n: usize) -> (String, String, usize) 
 }
 
 /// The most servers of the model that there were at once, looked at again and again until `over`.
-#[cfg(target_os = "linux")]
 fn most_servers(home: &Home, over: &std::sync::atomic::AtomicBool) -> usize {
     let mut most = 0;
     while !over.load(std::sync::atomic::Ordering::SeqCst) {
@@ -363,14 +360,12 @@ fn most_servers(home: &Home, over: &std::sync::atomic::AtomicBool) -> usize {
 }
 
 /// A free port: one that the system gave and got back. (The test's service takes it a moment later; nothing else here is given ports of that kind meanwhile but by the same draw.)
-#[cfg(target_os = "linux")]
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// The background service is turned on in the middle of an answer. That answer ends whole, the next one waits and comes from the background service at the same address, another app that asks
 /// there meanwhile is answered too, and at no moment are there two copies of the model. The window's own service is gone, and the background one stays when the window closes.
-#[cfg(target_os = "linux")]
 #[test]
 fn the_model_moves_to_the_service_that_the_person_turns_on() {
     let (home, port) = (Home::new("moves"), free_port());
@@ -418,7 +413,6 @@ fn the_model_moves_to_the_service_that_the_person_turns_on() {
 }
 
 /// Where the background service cannot load the model, the window keeps its own, the person reads why, and the next answer comes as before. And without another app there is never a second copy.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_model_that_does_not_load_there_stays_with_the_window() {
     let (home, port) = (Home::new("stays"), free_port());
