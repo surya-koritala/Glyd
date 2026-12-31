@@ -39,7 +39,13 @@ test("the page's download is one at a time, goes on by itself and says how far i
     pull: (at: { model: string }, signal: AbortSignal, shown: (here: number, all: number) => void) =>
       new Promise<{ trouble: string } | undefined>((end) => void begun.push({ model: at.model, signal, shown, end })),
   }
-  const download = GlydSettings.downloads(() => ({ base: "http://127.0.0.1:8000", key: "k" }), from)
+  const answered = GlydSettings.downloads(() => ({ base: "http://127.0.0.1:8000", key: "k" }), from)
+  // (each answer is JSON as it is: the server sends no other)
+  const download = async (...asked: Parameters<typeof answered>) => {
+    const answer = await answered(...asked)
+    expect(JSON.parse(JSON.stringify(answer))).toStrictEqual(answer)
+    return answer
+  }
   const listed = async () => ((await download("more", {})) as any).said
   expect(await listed()).toMatchObject({ looking: false, models: [{ id: one.id, size: "19.5 GB", about: expect.stringContaining("19.5 GB to download into ~/models, which takes about 9 minutes.") }] })
   expect(begun).toHaveLength(0)

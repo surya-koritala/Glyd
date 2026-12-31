@@ -20,13 +20,15 @@ type Download = { readonly model: string; readonly stop: AbortController; here: 
 export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "pull"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore) => {
   let one: Download | undefined
   const view = () => one && { model: one.model, here: one.here, all: one.all, state: one.state, ...(one.trouble && { trouble: one.trouble }) }
+  // (an answer is JSON: what there is not is left out, for the server refuses an undefined)
+  const way = () => (one ? { download: view() } : {})
   const shown = (one: GlydMore.More) => ({ ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
   return async (method: "more" | "look" | "pull", input: { readonly name?: unknown; readonly model?: unknown; readonly stop?: unknown }): Promise<GlydScreen.Answer> => {
     const at = place()
     if (!at) return { trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." }
     if (method === "more") {
       const offered = await from.more({ ...at, model: "" })
-      return { said: { looking: offered?.looking === true, why: offered?.why, models: (offered?.models ?? []).map(shown), download: view() } }
+      return { said: { looking: offered?.looking === true, models: (offered?.models ?? []).map(shown), ...(offered?.why && { why: offered.why }), ...way() } }
     }
     if (method === "look") {
       const found = typeof input.name === "string" && input.name.trim() !== "" && from.look ? await from.look({ ...at, model: "" }, input.name) : { trouble: "No model is named." }
@@ -37,11 +39,11 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
         one.state = "stopped"
         one.stop.abort()
       }
-      return { said: { download: view() } }
+      return { said: way() }
     }
     const model = input.model
     if (typeof model !== "string" || !model) return { trouble: "No model is named." }
-    if (one?.state === "running") return one.model === model ? { said: { download: view() } } : { trouble: `${one.model} is on its way: one model is downloaded at a time.` }
+    if (one?.state === "running") return one.model === model ? { said: way() } : { trouble: `${one.model} is on its way: one model is downloaded at a time.` }
     const mine: Download = { model, stop: new AbortController(), here: 0, all: 0, state: "running" }
     one = mine
     void from.pull({ ...at, model }, mine.stop.signal, (here, all) => {
@@ -52,7 +54,7 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
       mine.state = said ? "failed" : "done"
       if (said) mine.trouble = said.trouble
     })
-    return { said: { download: view() } }
+    return { said: way() }
   }
 }
 const download = downloads()
