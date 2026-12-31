@@ -85,7 +85,7 @@ pub(super) fn held(m: &crate::runtime::kinds::ModelDesc, embed: usize, lm: usize
 /// The checkpoint's tensors the description of the config.json `c` (parsed once) holds on the host (`held`'s, by name): its embedding's, its n-gram tables' (with
 /// the block scales of one stored in FP8). Empty for a config no description reads.
 pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
-    let Ok(d) = crate::runtime::describe::describe_config(c) else {
+    let Ok(d) = crate::runtime::describe::described(c) else {
         return Vec::new();
     };
     let at = |t: TableAt| forced().unwrap_or(t) == TableAt::Host;
@@ -118,7 +118,7 @@ pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
 /// token reads a few rows of each, not the table (the planner's count of the parameters a token reads, `plan::Shape::tables`). Empty for a config no
 /// description reads.
 pub fn ngram_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
-    let Ok(d) = crate::runtime::describe::describe_config(c) else {
+    let Ok(d) = crate::runtime::describe::described(c) else {
         return Vec::new();
     };
     let names: Vec<String> = d

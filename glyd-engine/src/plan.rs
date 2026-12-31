@@ -936,7 +936,7 @@ impl Shape {
         // that counts blocks): the routed experts and their routers are the banks' holders' alone, once, and every layer of experts reads a token's `topk` of
         // its bank's (`routed_active`))
         if experts > 0 && sh.moe_layers > 0 && c.text.contains_key("num_blocks") {
-            let reads = crate::runtime::describe::describe_config(c).map_or(0, |d| d.bank_reads().len());
+            let reads = crate::runtime::describe::described(c).map_or(0, |d| d.bank_reads().len());
             if reads > 0 && reads < sh.moe_layers {
                 let held = sh.moe_layers - reads;
                 sh.routed *= held as f64 / sh.moe_layers as f64;
@@ -970,7 +970,7 @@ impl Shape {
         if own_count {
             use crate::runtime::kinds::{Body, Mixer};
             let counted = kinds.iter().filter(|k| k.contains("attention")).count();
-            let blocks = crate::runtime::describe::describe_config(c)
+            let blocks = crate::runtime::describe::described(c)
                 .map(|d| d.desc.blocks.iter().filter(|b| matches!(b.body, Body::Mixer(Mixer::Attention(_) | Mixer::Mla(_)))).count())
                 .unwrap_or(0);
             if counted > 0 && blocks > counted {
@@ -986,7 +986,7 @@ impl Shape {
         // keys and values a pass, so a token's are the layers' once and the run's again for each later pass; the weights are the layers' once. The
         // parameters a step reads are left a model with no loop's: its speed here is the estimate of one pass)
         if c.text.keys().any(|k| k.contains("loop")) {
-            let looped = crate::runtime::describe::describe_config(c).ok().and_then(|d| d.looped.map(|l| (l, d.desc.blocks.len())));
+            let looped = crate::runtime::describe::described(c).ok().and_then(|d| d.looped.map(|l| (l, d.desc.blocks.len())));
             if let Some((l, blocks)) = looped.filter(|(l, blocks)| l.held_by(*blocks).is_ok()) {
                 let more = (l.passes - 1) as f64 * (l.blocks.1 - l.blocks.0) as f64 / blocks as f64;
                 for kv in [&mut sh.kv_full, &mut sh.kv_sliding, &mut sh.kv12_full, &mut sh.kv12_sliding] {
@@ -4497,7 +4497,7 @@ pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
 /// and its attention 15%, every pass run kernel by kernel (no pass replayed as a graph); the step took 2.3 ms at 213 positions and 2.8 ms at 2,250,
 /// where the figures gave 1.3 ms, and with the GPU's band from other models' runs `fit` said 827 tokens a second where 433 were measured.
 pub fn unmodelled_of(config: &ModelConfig) -> Option<&'static str> {
-    unmodelled_in(&crate::runtime::describe::describe_config(config).ok()?)
+    unmodelled_in(&*crate::runtime::describe::described(config).ok()?)
 }
 
 /// `unmodelled_of` of a model's description (`fit` has it already).
@@ -4808,9 +4808,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let mut sh = sh;
     // (a model a lowering runs only within the positions where its indexers keep every key, `dynamic::lower::whole_within`: its longest context here
     // is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
-    let described = crate::runtime::describe::describe_config(&config).ok();
-    sh.unmodelled = described.as_ref().and_then(unmodelled_in);
-    let whole = described.as_ref().and_then(crate::dynamic::lower::whole_within);
+    let described = crate::runtime::describe::described(&config).ok();
+    sh.unmodelled = described.as_deref().and_then(unmodelled_in);
+    let whole = described.as_deref().and_then(crate::dynamic::lower::whole_within);
     if let Some(most) = whole {
         sh.max_ctx = sh.max_ctx.min(most);
     }
@@ -5781,7 +5781,7 @@ pub mod sizing {
         if gguf.is_none() && fp4.is_none() {
             return None;
         }
-        let d = crate::runtime::describe::describe_config(c).ok()?;
+        let d = crate::runtime::describe::described(c).ok()?;
         let nl = c.layers().unwrap_or(0);
         let low = crate::dynamic::split::lowered_described(&d, nl, c.shared.max_position_embeddings?).ok()?;
         let packs = crate::pack::described(&d, &low).ok()?.0;
@@ -6585,7 +6585,7 @@ pub mod sizing {
     /// none of the layers after the bank's holder up to its last reader); empty (every one) where the config describes no such layer.
     pub fn stage_starts(c: &ModelConfig, nl: usize) -> Vec<bool> {
         use crate::runtime::kinds::{Body, Mixer};
-        let Ok(d) = crate::runtime::describe::describe_config(c) else { return Vec::new() };
+        let Ok(d) = crate::runtime::describe::described(c) else { return Vec::new() };
         let blocks = &d.desc.blocks;
         let nb = blocks.len();
         let lent = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Mixer(Mixer::Mla(m)) if m.indexer.as_ref().is_some_and(|i| i.shared));
@@ -8094,7 +8094,7 @@ pub mod sizing {
         crate::support::check_in(c, model, name, tag)?;
         let refuse = |e: crate::ffi::Error| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix());
         (lossy.reads)(c, gen).map_err(refuse)?;
-        let d = crate::runtime::describe::describe_config(c).map_err(refuse)?;
+        let d = crate::runtime::describe::described(c).map_err(refuse)?;
         // (experts stacked a layer in FP8 with an fp32 scale a block, Step5's release: as released at penguin, no block level of them)
         if !matches!(layout, Layout::Tiered | Layout::Twelve) && crate::dynamic::lower::stacked_f8_blocks(&d) {
             return Err(refuse(crate::ffi::Error(crate::dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY.into())));
@@ -8557,7 +8557,7 @@ pub mod sizing {
         };
         // (a saved directory holds what it says)
         let own = packed.is_some() || crate::tune!("GLYD_ENGINE_PARTS").is_some();
-        let by_token = || crate::runtime::describe::describe_config(c).is_ok_and(|d| d.desc.embed.per_layer.is_some_and(|p| p.own));
+        let by_token = || crate::runtime::describe::described(c).is_ok_and(|d| d.desc.embed.per_layer.is_some_and(|p| p.own));
         let by_token = layout == Layout::Int4 && by_token();
         let steps = c.family().filter(|_| !own).map_or(Vec::new(), |f| crate::parts::steps(f, layout, by_token));
         let (lv, p) = match steps.first() {
@@ -9492,7 +9492,7 @@ pub mod sizing {
     /// `layout`: the places a layer the one expert-cache rule gives (`expert_cache_with`), at least `least`, every expert in the computer's memory; None where fewer
     /// than `least` fit; an error where it has no experts.
     pub fn budget_cache(m: &ModelConfig, layout: Layout, budget: u64, least: usize) -> crate::ffi::Result<Option<CachePlan>> {
-        let d = crate::runtime::describe::describe_config(m)?;
+        let d = crate::runtime::describe::described(m)?;
         let x = MoeShape::of(&d, m).ok_or_else(|| crate::ffi::Error("no experts to cache".into()))?;
         let src = x.cache_of(m, layout, 0, &[])?;
         let ask = CacheAsk { least: Some(least), ram_least: None, host_memory: None };
@@ -9805,7 +9805,7 @@ pub mod sizing {
     /// layer is across (src/dynamic/tp.rs; 1: its layers cut): each GPU holds its slice of the rows of each big matrix (the embedding whole, and every matrix
     /// too small or of rows that do not divide), its release's matrices besides the experts as released but bf16's, and a slice of each place.
     pub(crate) fn packed_experts(table: &crate::sizes::Table, m: &ModelConfig, nl: usize, twelve: bool, across: usize, tags: &[u32]) -> Done<CacheOf> {
-        let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
+        let d = crate::runtime::describe::described(m).map_err(cannot)?;
         let x = MoeShape::of(&d, m).ok_or_else(|| cannot("its description has no block of experts"))?;
         let bf16 = if twelve { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
         let expert = x.packed(tags).map_err(cannot)?;
@@ -9980,7 +9980,7 @@ pub mod sizing {
         let expert = routed;
         let bf16 = if twelve { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
         // (a bank several layers read, its tensors in no layer's name: its holder's layer's, once (`Described::bank_tensors`); its readers' layers hold none)
-        let banks = crate::runtime::describe::describe_config(m).map(|d| d.bank_tensors(nl)).unwrap_or_default();
+        let banks = crate::runtime::describe::described(m).map(|d| d.bank_tensors(nl)).unwrap_or_default();
         let layer = |n: &str| crate::sizes::layer_of(n).or_else(|| banks.get(n).copied());
         let (dense, base) = layer_bytes_table_by(table, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| !expert(n), &layer);
         // (each expert as the cache holds it, in a place and in the computer's memory: a bf16 one in the lossless tiered layout, at the share of its bytes the
@@ -10182,7 +10182,7 @@ pub mod sizing {
         let (on_gpu, tables) = crate::dynamic::tables::off_gpu(table, c);
         // (the attention blocks' own matrices and the LM head at `k.hi` where it is another layout: the loader's `Placing::hi`)
         let hi_names = match k.hi.filter(|&h| h != k.layout) {
-            Some(_) => Some(crate::runtime::describe::describe_config(c).map_err(cannot)?.attention_and_head()),
+            Some(_) => Some(crate::runtime::describe::described(c).map_err(cannot)?.attention_and_head()),
             None => None,
         };
         let hi = k.hi.zip(hi_names.as_ref()).map(|(h, n)| (layout_pct(h), n));
@@ -10199,7 +10199,7 @@ pub mod sizing {
         }
         // (each part's room: its GPU's free memory less the floor, shared by the parts named on it, less a part's scratch; the vision tower's room for an image,
         // which the first part's GPU keeps (#996), goes with the first layer)
-        let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
+        let tower = crate::runtime::describe::described(c).map_or(0, |d| tower_room(&d, c));
         let room: Vec<(i32, u64)> = used
             .iter()
             .map(|t| {
@@ -10212,7 +10212,7 @@ pub mod sizing {
         let lone = first(tower);
         // (as a model that is cut holds what is no layer's: the embedding in the first part, the head in the last, each at its own layout)
         let apart = {
-            let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+            let d = crate::runtime::describe::described(c).map_err(cannot)?;
             let bytes = |name: &str| {
                 let at = hi.as_ref().filter(|(_, names)| names.contains(name)).map_or(layout_pct(k.layout), |h| h.0);
                 crate::dynamic::split::layer_bytes_table(&on_gpu, nl, 100, at, &|n| n == name).1
@@ -10640,7 +10640,7 @@ pub mod sizing {
         if p.level == "hummingbird" || !several_on(a, &p, on) {
             return Ok(p);
         }
-        let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+        let d = crate::runtime::describe::described(c).map_err(cannot)?;
         let more = pass_more(&d, &lowered(name, c, p.context + DYN_CHUNK + 16)?, DYN_CHUNK, [0; 2]);
         for ((more, _), pass) in more.into_iter().flatten().zip(crate::plan::PASSES) {
             if let Some(w) = plan(more).ok().filter(|w| costs_little(w, &p)) {
@@ -10657,7 +10657,7 @@ pub mod sizing {
             return p;
         }
         let left = |why: String, p: LoadPlan| LoadPlan { head: Head::Left(why), ..p };
-        let Ok(d) = crate::runtime::describe::describe_config(c) else { return p };
+        let Ok(d) = crate::runtime::describe::described(c) else { return p };
         // (a copy that was saved without it, or a checkpoint whose maker left it out)
         let there = dir.is_none_or(|x| !glyd_gpu::safetensors::holds_checkpoint(x) || crate::runtime::describe::holds_head_in(x, &d));
         if !there || !matches!(crate::dynamic::split::lowered_head(&d, p.context), Ok(Some(_))) {
@@ -10812,7 +10812,7 @@ pub mod sizing {
     /// Whether the model of config `c` is dense (no block of the Moe kind): the dense loader's row makes its hummingbird directory of its products
     /// (src/hb_dense.rs), and of its routed experts where it has experts (src/hb_pack.rs).
     pub(crate) fn hb_dense_model(c: &ModelConfig) -> bool {
-        crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::hb_pack::moe_layers(&d).ok()).is_none_or(|v| v.is_empty())
+        crate::runtime::describe::described(c).ok().and_then(|d| crate::hb_pack::moe_layers(&d).ok()).is_none_or(|v| v.is_empty())
     }
 
     /// Whether `model` is a release whose hummingbird directory a run makes (`hb_release`) and has not made here (`store::hb_made`).
@@ -10918,7 +10918,7 @@ pub mod sizing {
         if row.hummingbird_dense() && hb_dense_model(c) {
             let Some(table) = crate::sizes::Table::find(levels::split_tag(model).0) else { return Ok(None) };
             let pass = corpus_plan(model, c, devs, t, reach)?;
-            let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+            let d = crate::runtime::describe::described(c).map_err(cannot)?;
             let low =
                 crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), c.shared.max_position_embeddings.unwrap_or(4096)).map_err(cannot)?;
             let coded = crate::hb_dense::planned(&low);
@@ -11049,7 +11049,7 @@ pub mod sizing {
         let one_gpu = !row.split_levels.contains(&level);
         let mut room: Vec<(i32, u64)> = if one_gpu { crate::plan::first_most(room.iter().copied(), |r| r.1).into_iter().collect() } else { room };
         // (the vision tower's room for an image, which the GPU of the first stage keeps free beside its pools (#996): any of them may be that one)
-        let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
+        let tower = crate::runtime::describe::described(c).map_or(0, |d| tower_room(&d, c));
         room.iter_mut().for_each(|r| r.1 = r.1.saturating_sub(tower));
         let rates: Vec<f64> = room.iter().map(|r| devs.iter().find(|t| t.ordinal == r.0).map_or(0.0, |t| t.rate)).collect();
         let hb_experts = match hb_dir {
@@ -11075,7 +11075,7 @@ pub mod sizing {
             .iter()
             .map(|&(o, r)| (o, devs.iter().find(|t| t.ordinal == o).map_or(r, |t| crate::plan::room_of(t.free).saturating_sub(stage_work))))
             .collect();
-        let ends = crate::runtime::describe::describe_config(c).ok().map(|d| (d.embed, d.head));
+        let ends = crate::runtime::describe::described(c).ok().map(|d| (d.embed.clone(), d.head.clone()));
         // (each layer's bytes with its share of the sequences': one sequence's, each layer its own (`layer_rooms`), and `more` beside them with the first layer)
         let by_layer = |rooms: &[u64]| -> Vec<u64> {
             let all = rooms.iter().sum::<u64>();
@@ -11180,7 +11180,7 @@ pub mod sizing {
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there. A bank
         // several layers read is one layer of the cache, its holder's (`release_experts`: its experts once, in its first reader's layer; the readers' calls
         // go through its places, src/dynamic/mod.rs `moe_bank`), its readers in its stage (`stage_starts`))
-        let described = crate::runtime::describe::describe_config(c).ok();
+        let described = crate::runtime::describe::described(c).ok();
         let banked = described.as_ref().is_some_and(|d| !d.bank_reads().is_empty());
         let has_experts = table.rows.iter().any(|r| r.name.contains(".experts."))
             && !described.as_ref().is_some_and(|d| {

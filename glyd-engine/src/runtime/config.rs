@@ -189,6 +189,17 @@ fn typed<T: DeserializeOwned>(m: &Map<String, Value>, what: &str) -> Result<T> {
 }
 
 impl ModelConfig {
+    /// Whether it is the config `o` in all that is read of it: every key, and what was read of its files, which is one reading or none.
+    pub(crate) fn same(&self, o: &ModelConfig) -> bool {
+        // (`shared`, `nested` and the types are read from the keys)
+        let files = match (&self.files, &o.files) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        files && (self.nested, self.wrapped) == (o.nested, o.wrapped) && self.arch == o.arch && self.top == o.top && self.text == o.text
+    }
+
     /// `dir`'s config.json.
     pub fn load(dir: &Path) -> Result<ModelConfig> {
         ModelConfig::load_or_name(dir).map_err(|e| e.0)

@@ -988,6 +988,20 @@ pub fn describe_config(c: &ModelConfig) -> Result<Described> {
     describe_config_in(c, None)
 }
 
+/// `describe_config`, the last one kept on each thread: one plan asks for the same config's dozens of times, and only reads it.
+pub(crate) fn described(c: &ModelConfig) -> Result<std::sync::Arc<Described>> {
+    type Kept = Option<(ModelConfig, std::sync::Arc<Described>)>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(d) = LAST.with_borrow(|l| l.as_ref().filter(|(of, _)| of.same(c)).map(|(_, d)| d.clone())) {
+        return Ok(d);
+    }
+    let d = std::sync::Arc::new(describe_config(c)?);
+    LAST.set(Some((c.clone(), d.clone())));
+    Ok(d)
+}
+
 /// The description of a config.json parsed once as a checkpoint that stacks each layer's experts holds it, where the layout has that form besides a tensor
 /// an expert's matrix (the Qwen3.5 layout's: transformers' form, the one Qwen3.8-2.4T-A95B is released in); else the config's own.
 pub fn describe_stacked(c: &ModelConfig) -> Result<Described> {
@@ -11188,8 +11202,14 @@ impl Fp8 {
     /// Whether the matrix `w` (`x.weight`, the language model's prefix dropped as the config lists modules) is FP8.
     fn holds(&self, w: &str) -> bool {
         let m = w.strip_suffix(".weight").unwrap_or(w).replace("language_model.", "");
-        !self.skip.iter().any(|s| m == *s || m.ends_with(&format!(".{s}")) || m.starts_with(&format!("{s}.")))
+        !self.skip.iter().any(|s| names_it(s, &m))
     }
+}
+
+/// Whether the module `s` of a config's list is the module `m`, its last names or its first: a whole name each time, `mlp` and not `my_mlp`. (With no text made: a release with FP8 experts asks this of
+/// each of its experts' matrices for each module of the list, millions of times.)
+fn names_it(s: &str, m: &str) -> bool {
+    m.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('.')) || m.strip_prefix(s).is_some_and(|after| after.starts_with('.'))
 }
 
 /// The layer kinds of a GLM config, from transformers' keys (`layer_types`) or the release's (`linear_attn_config`). With neither, the config class's
@@ -17720,4 +17740,62 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
     }
     (out.shapes, out.mtp) = (shapes, mtp_roles);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module of a config's list is found by whole names, as by the text compared in full.
+    #[test]
+    fn a_module_of_a_list_is_found_by_whole_names() {
+        let modules = [
+            "model.layers.3.mlp.gate",
+            "model.layers.31.mlp.gate",
+            "lm_head",
+            "model.layers.3.my_mlp.gate",
+            "model.norm",
+            "mlp",
+            "a.mlp",
+            "mlp.a",
+            "",
+            ".",
+            "mlp.",
+        ];
+        let listed = ["mlp.gate", "gate", "model.layers.3", "model", "lm_head", "mlp", "head", "", "model.layers.3.mlp.gate", "layers.3", "."];
+        for s in listed {
+            for m in modules {
+                let in_full = m == s || m.ends_with(&format!(".{s}")) || m.starts_with(&format!("{s}."));
+                assert_eq!(names_it(s, m), in_full, "{s:?} in {m:?}");
+            }
+        }
+        assert!(
+            names_it("mlp.gate", modules[0])
+                && names_it("model.layers.3", modules[0])
+                && !names_it("model.layers.3", modules[1])
+                && !names_it("mlp.gate", modules[3])
+        );
+    }
+
+    /// The description that a plan asks for again is the one it had, and that of another config, or of the same one changed, is its own.
+    #[test]
+    fn a_description_is_kept_for_the_same_config_alone() {
+        let of = |layers: usize| {
+            let text = format!(
+                r#"{{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 256, "intermediate_size": 512, "num_hidden_layers": {layers}, "num_attention_heads": 4,
+                    "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 512, "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "tie_word_embeddings": false, "hidden_act": "silu"}}"#
+            );
+            ModelConfig::parse(&text).unwrap()
+        };
+        let (two, three) = (of(2), of(3));
+        let first = described(&two).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &described(&of(2)).unwrap()), "the same keys, parsed again");
+        assert_eq!(format!("{:?}", first.desc), format!("{:?}", describe_config(&two).unwrap().desc));
+        assert_ne!(described(&three).unwrap().desc.blocks.len(), first.desc.blocks.len());
+        let mut changed = two.clone();
+        changed.top.insert("vocab_size".into(), 1024.into());
+        changed.text.insert("vocab_size".into(), 1024.into());
+        assert!(described(&two).is_ok() && !changed.same(&two));
+        assert!(!std::sync::Arc::ptr_eq(&described(&changed).unwrap(), &described(&two).unwrap()));
+    }
 }

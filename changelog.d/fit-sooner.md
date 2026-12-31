@@ -1,0 +1,1 @@
+- `glyd fit` answers sooner for a release with many experts stored in 8 bits (GLM 5.3 Flash, DeepSeek V4 Flash): it described the same model from its config again and again.
