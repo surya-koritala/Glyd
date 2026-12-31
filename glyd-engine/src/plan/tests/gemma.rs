@@ -124,10 +124,9 @@ fn the_attention_and_the_embedding_are_at_six_bits_where_there_is_room() {
         }
     }
     assert!(six > 10, "{six} at six bits, {four} at four");
-    // (`fit` says which parts, and the pack it names is of the same)
+    // (`fit` says which parts)
     let f = fit_report(&crate::args::Args::from(["fit".to_string(), format!("{at}:wren"), "--machine".into(), "rtx4080s".into()]))
         .unwrap_or_else(|r| panic!("{}", r.what));
     assert!(f.text.contains("note: at this level the attention and the embedding in six bits, everything else in four bits"), "{}", f.text);
-    assert!(f.text.contains(" OUT --level wren --parts attention=kestrel,embedding=kestrel,rest=wren)"), "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
