@@ -185,15 +185,16 @@ class Computer:
         """What the model's server was started with. None: this system does not say it in a word that is read here."""
         if os.name == "nt":
             return None
-        lines = subprocess.run(["ps", "-ww", "-eo", "args"], capture_output=True, text=True).stdout.splitlines()
-        # (the servers of this service alone: they are told a model of this stand-in's, and other tests may run beside this one)
-        ours = [line.split() for line in lines if line.startswith(self.glyd + " serve ")]
-        port = str(self.server_port())
-        return next((w for w in ours if port in w), ours[0] if len(ours) == 1 else [])
-
-    def server_port(self):
-        said = self.loaded() or {}
-        return said.get("port") or (said.get("glyd") or {}).get("port")
+        lines = subprocess.run(["ps", "-ww", "-eo", "pid=,ppid=,args="], capture_output=True, text=True).stdout.splitlines()
+        all_of_them = [line.split(None, 2) for line in lines if len(line.split(None, 2)) == 3]
+        # (this test's own children and theirs: another service of the same program may run beside it)
+        ours, more = {str(os.getpid())}, True
+        while more:
+            more = {pid for pid, parent, _ in all_of_them if parent in ours} - ours
+            ours |= more
+        servers = [args.split() for pid, _, args in all_of_them if pid in ours and args.startswith(self.glyd + " serve ")]
+        assert len(servers) == 1, f"one server of the model was looked for, and there are {len(servers)}: {servers}"
+        return servers[0]
 
     def stays_for(self, said):
         """The seconds until the service unloads the model that nobody asks."""
