@@ -439,8 +439,8 @@ pub(crate) fn shape_checks(name: &str, cfg: &Config) -> Done<()> {
 
 /// The bytes of the packed copy a first run writes into the engine's cache: `pack` (the plan's weights), and none where the copy is made already (a glyd-v7 save at
 /// the layout in the model's place in the cache).
-fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u64 {
-    let made = source.is_some_and(|s| store::saved(&store::packed_dir(s, layout), layout));
+fn first_run_pack_bytes(pack: u64, layout: Layout, table: Option<crate::parts::Parts>, source: Option<&Source>) -> u64 {
+    let made = source.is_some_and(|s| store::saved(&store::packed_dir_by(s, layout, table), layout));
     if made {
         0
     } else {
@@ -450,8 +450,8 @@ fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u
 
 /// What a first run writes (the download, and the packed copy of `pack` bytes: the plan's weights) against the disks: refused before anything is downloaded. `source`: the model
 /// where it is on this computer already; `download`: the bytes still to fetch.
-fn first_run_checks(name: &str, pack: u64, layout: Layout, source: Option<&Source>, download: u64) -> Done<()> {
-    let pack = first_run_pack_bytes(pack, layout, source);
+fn first_run_checks(name: &str, pack: u64, layout: Layout, table: Option<crate::parts::Parts>, source: Option<&Source>, download: u64) -> Done<()> {
+    let pack = first_run_pack_bytes(pack, layout, table, source);
     let (models, cache) = (store::existing_ancestor(&hub::hub_cache()), store::existing_ancestor(&store::cache_root()));
     if let Some(r) = machine::disk_refusal(name, hub::disk_free(&models), hub::disk_free(&cache), store::same_filesystem(&models, &cache), download, pack) {
         return Err(r);
@@ -471,10 +471,12 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         None => Some(plan_level(a, model, layout, &*model_config(model)?, None, gpu, gpus, None)?),
         Some(_) => None,
     };
+    // (the table of its parts that this GPU has the room for, where that is not the family's: its packed copy is another)
+    let table = first.as_ref().and_then(|p| p.rest);
     // (a model streamed, `--load-mode stream`: its pre-packed repo is streamed in its place where the Hub has one, and nothing is looked for on this disk)
     let streamed = crate::stream::is(Path::new(model));
     if packed.is_none() {
-        packed = if streamed { crate::stream::packed(a, model, layout, ui)? } else { pre_packed(model, layout, ui)? };
+        packed = if streamed { crate::stream::packed(a, model, layout, ui)? } else { pre_packed(model, layout, table, ui)? };
     }
     let pack_bytes = first.as_ref().map_or(0, |p| p.weights);
     let dir = match &packed {
@@ -484,7 +486,7 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
             Some(s) => s.dir,
             None => {
                 let (hub, remote, wanted) = store::hub_plan(model, ui)?;
-                first_run_checks(&name, pack_bytes, layout, None, hub.missing(&remote, &wanted))?;
+                first_run_checks(&name, pack_bytes, layout, table, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, model, ui)?;
                 Source::find(model).map_err(cannot)?.dir
             }
@@ -567,11 +569,11 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ));
     }
     let source = Source::find(model).map_err(cannot)?;
-    first_run_checks(&name, pack_bytes, layout, Some(&source), 0)?;
+    first_run_checks(&name, pack_bytes, layout, table, Some(&source), 0)?;
     // (what the packer leaves of its own working memory is not the next plan's to count against the machine: the plan above read the machine before
     // the pack, and the one that follows, `prepare`'s or the load's, reads it the same way: src/offload.rs `pack_left`)
     let own = crate::offload::own_memory();
-    let dir = store::pack(&source, model, &*model_config(model)?, layout, pack_bytes, ui)?;
+    let dir = store::pack_by(&source, model, &*model_config(model)?, layout, table, pack_bytes, ui)?;
     crate::os::trim_heap();
     let left = crate::offload::left_by_packing(own, crate::offload::own_memory());
     crate::offload::pack_left(left);
@@ -3300,19 +3302,23 @@ fn or_the_release<T>(asked: Done<Option<T>>, here: bool) -> Done<(Option<T>, Opt
 
 /// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none and the release is not here either): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
-fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
+fn pre_packed(model: &str, layout: Layout, table: Option<crate::parts::Parts>, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
     if Path::new(model).join("config.json").exists() || levels::repo_level(model).is_some() {
         return Ok(None);
     }
     let level = level_name(layout);
     if let Ok(s) = Source::find(model) {
-        let dir = store::packed_dir(&s, layout);
+        let dir = store::packed_dir_by(&s, layout, table);
         if store::cached_pack(&dir, layout) {
             // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's, or rounded a router's choice bias: `store::pack` makes it again from the release's files, which are
             // here, and no pre-packed repo is asked for in its place)
-            let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
+            let current = store::lacking_at(&dir, &s, &*model_config(model)?, layout).is_empty();
             return Ok(current.then_some(dir));
         }
+    }
+    // (a pre-packed repo has the parts as the family's table does)
+    if table.is_some() {
+        return Ok(None);
     }
     let repo = packed_repo(model, level);
     let held = |r: &str| Source::find(r).ok().map(|s| s.dir).filter(|d| matches!(v7_manifest(d), Ok(Some((l, _))) if l == layout));
@@ -3847,7 +3853,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
             Some(s) => Ok(s.dir),
             None => {
                 let (hub, remote, wanted) = store::hub_plan_as(&base, ui, true)?;
-                first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
+                first_run_checks(&name, 0, Layout::Tiered, None, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, &base, ui)?;
                 Ok(Source::find(&base).map_err(cannot)?.dir)
             }
@@ -3858,19 +3864,21 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
         (None, false) => release(ui)?,
         // (a lossy level: the pack in the cache or the Hub's pre-packed repo, else packed here from the release's files, once, into the cache, as a GPU's
         // first run packs it)
-        (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
-            Some(d) => d,
-            None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
-            // (a pre-packed repo by its own name, as the service and /v1/models name it: its files are the packs)
-            None if levels::repo_level(&base).is_some() => pack_of_repo(&name, release(ui)?, layout)?,
-            None => {
-                let src = release(ui)?;
-                // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
-                let s = Source::find(&base).or_else(|_| Source::find(&src.to_string_lossy())).map_err(cannot)?;
-                let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
-                store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
+        (None, true) => {
+            match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, None, ui)? } {
+                Some(d) => d,
+                None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
+                // (a pre-packed repo by its own name, as the service and /v1/models name it: its files are the packs)
+                None if levels::repo_level(&base).is_some() => pack_of_repo(&name, release(ui)?, layout)?,
+                None => {
+                    let src = release(ui)?;
+                    // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
+                    let s = Source::find(&base).or_else(|_| Source::find(&src.to_string_lossy())).map_err(cannot)?;
+                    let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
+                    store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
+                }
             }
-        },
+        }
     };
     crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
@@ -4439,7 +4447,7 @@ fn make_hb(a: &Args, model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf>
             let dir_bytes = crate::plan::sizing::hb_planned(model)?
                 .and_then(|(d, _)| crate::hb_pack::HbDir::open(&d).ok().flatten().map(|hb| (d, hb)))
                 .map_or(0, |(d, hb)| hb.experts_bytes() + crate::sizes::Table::from_dir(&d).map_or(0, |t| t.rows.iter().map(|r| r.bytes).sum()));
-            first_run_checks(name, dir_bytes, Layout::Hummingbird, None, hub.missing(&remote, &wanted))?;
+            first_run_checks(name, dir_bytes, Layout::Hummingbird, None, None, hub.missing(&remote, &wanted))?;
             store::download(&hub, &remote, &wanted, model, ui)?;
             Source::find(model).map_err(cannot)?
         }
@@ -7892,18 +7900,22 @@ mod tests {
         let pack = (Config::parse(DENSE, "config.json", None).unwrap().matrix_bytes() as f64 * bits(Layout::Tiered) / 16.0) as u64;
         let source = Source { dir: "/x".into(), repo: "org/model".into(), revision: Some("0123456789abcdef0123456789abcdef01234567".into()) };
         // (not made yet: the copy's bytes are counted, and a disk that has not that much left over refuses the run)
-        assert!(pack > 0 && first_run_pack_bytes(pack, Layout::Tiered, Some(&source)) == pack && first_run_pack_bytes(pack, Layout::Tiered, None) == pack);
+        assert!(
+            pack > 0
+                && first_run_pack_bytes(pack, Layout::Tiered, None, Some(&source)) == pack
+                && first_run_pack_bytes(pack, Layout::Tiered, None, None) == pack
+        );
         assert!(machine::disk_refusal("model", Some(pack), Some(pack), true, 0, pack).is_some());
-        assert!(first_run_checks("model", pack, Layout::Tiered, Some(&source), 0).is_ok());
+        assert!(first_run_checks("model", pack, Layout::Tiered, None, Some(&source), 0).is_ok());
         let d = store::packed_dir(&source, Layout::Tiered);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("glyd.json"), r#"{"format": "glyd-v7", "layout": "mma", "level": "penguin", "packs": {}}"#).unwrap();
         // (made: nothing is counted for it, at that layout alone, and the same disk takes the run)
         assert!(store::cached_pack(&d, Layout::Tiered));
-        assert_eq!(first_run_pack_bytes(pack, Layout::Tiered, Some(&source)), 0);
-        assert_eq!(first_run_pack_bytes(pack, Layout::Int6, Some(&source)), pack);
+        assert_eq!(first_run_pack_bytes(pack, Layout::Tiered, None, Some(&source)), 0);
+        assert_eq!(first_run_pack_bytes(pack, Layout::Int6, None, Some(&source)), pack);
         assert!(machine::disk_refusal("model", Some(pack), Some(pack), true, 0, 0).is_none());
-        assert!(first_run_checks("model", pack, Layout::Tiered, Some(&source), 0).is_ok());
+        assert!(first_run_checks("model", pack, Layout::Tiered, None, Some(&source), 0).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

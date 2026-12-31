@@ -2213,7 +2213,7 @@ pub struct OneGpu {
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
         Some(OneGpuOwn::ScaledAdd) => OneGpu {
-            load: |dir, m, l| super::gemma4::load_placed(dir, m, l.draft, &l.o, l.layered),
+            load: |dir, m, l| super::gemma4::load_placed(dir, m, l.draft, &l.o, l.layered, l.rest),
             drafts: true,
             blocks: true,
             heads: false,

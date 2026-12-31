@@ -176,7 +176,7 @@ impl Table {
         if shards.is_empty() {
             return Err(format!("{} has no safetensors files", remote.repo));
         }
-        if !crate::ui::brief() {
+        if !crate::ui::brief() && !crate::ui::waiting() {
             eprintln!("Reading the file headers of {} by ranges (nothing of the weights is downloaded)...", remote.repo);
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
