@@ -286,9 +286,10 @@ pub fn lacking(cache: &Path, repo: &str) -> Option<String> {
     if let Some(gone) = names.iter().find(|n| read(n) && !whole(n)) {
         return Some(format!("{at}/{gone}"));
     }
-    // (its words, which a download that another program was stopped at may lack where all else is there)
-    let words = ["tokenizer.json", "tokenizer.model", "tekken.json", "vocab.json", "vocab.txt"];
-    if both && !words.iter().any(|w| whole(w)) && begun(&folder) {
+    // (its words, which a download that another program was stopped at may lack where all else is there: they go by many names)
+    let beside = ["tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"];
+    let words = |n: &str| ["token", "vocab", "tekken"].iter().any(|w| n.contains(w)) && !beside.contains(&n) || n.ends_with(".model");
+    if both && !names.iter().any(|n| words(n)) && begun(&folder) {
         return Some(format!("{at}/tokenizer.json"));
     }
     // (a shard in a folder may be left out of a download on purpose: `wanted_reading`; and a checkpoint in one file needs none of an index's)
@@ -2404,6 +2405,12 @@ pub(crate) mod tests {
         assert!(!whole(&d, "org/lora"));
         gone("org/lora", "blobs/w.incomplete");
         assert!(whole(&d, "org/lora"));
+        // its words by another name are its words, whatever an old download has left beside them
+        gone("org/b", "snapshots/c1/tokenizer.json");
+        put("org/b", "snapshots/c1/tokenizer_config.json", "{}");
+        assert!(!whole(&d, "org/b"));
+        put("org/b", "snapshots/c1/tiktoken.model", "x");
+        assert!(whole(&d, "org/b"));
         // a model that lost its config.json is not whole; one with its files in folders is as it was
         gone("org/b", "snapshots/c1/config.json");
         assert!(!whole(&d, "org/b"));

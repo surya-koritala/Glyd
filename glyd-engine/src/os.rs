@@ -945,6 +945,80 @@ mod win_tests {
     }
 }
 
+/// What this process says on its standard error, kept off the terminal while another program has the screen there: it goes to the end of the file `to`, and with it what the
+/// programs say that are started meanwhile. The terminal has it again once this is dropped.
+#[cfg(any(unix, windows))]
+pub struct Aside {
+    /// The terminal's own.
+    #[cfg(unix)]
+    before: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    before: *mut std::ffi::c_void,
+    #[cfg(windows)]
+    _to: std::fs::File,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+    fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+}
+
+/// STD_ERROR_HANDLE
+#[cfg(windows)]
+const STANDARD_ERROR: u32 = -12i32 as u32;
+
+#[cfg(any(unix, windows))]
+impl Aside {
+    pub fn to(at: &std::path::Path) -> std::io::Result<Aside> {
+        let to = std::fs::OpenOptions::new().append(true).create(true).open(at)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            // SAFETY: a new descriptor of this process's standard error, which the programs it starts do not get.
+            let before = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3) };
+            if before < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: it was made above, and nothing else has it.
+            let before = unsafe { std::os::fd::OwnedFd::from_raw_fd(before) };
+            // SAFETY: both are open; the standard error is the file from here on.
+            if unsafe { libc::dup2(to.as_raw_fd(), 2) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Aside { before })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the system's own calls; the file's handle is open for as long as this is.
+            let before = unsafe { GetStdHandle(STANDARD_ERROR) };
+            // SAFETY: as above.
+            if unsafe { SetStdHandle(STANDARD_ERROR, to.as_raw_handle().cast()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Aside { before, _to: to })
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // SAFETY: what was the standard error before, which this has kept open.
+        #[cfg(unix)]
+        unsafe {
+            libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&self.before), 2);
+        }
+        // SAFETY: as above; the file is closed after it.
+        #[cfg(windows)]
+        unsafe {
+            SetStdHandle(STANDARD_ERROR, self.before);
+        }
+    }
+}
+
 #[cfg(test)]
 mod system_tests {
     use super::cpu_of;

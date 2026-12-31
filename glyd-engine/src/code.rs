@@ -1807,7 +1807,9 @@ fn processes() -> Vec<(u32, u32)> {
 }
 
 /// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the port of the model that it knows (`Guard`), where it has one.
-fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>) -> Result<i32, String> {
+/// `log`: `c` has the whole screen, and what this process or a program of its own says meanwhile goes to that file: a line of a download, of a look at the models or of a warning would
+/// stand across the screen.
+fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, String> {
     let mut guard = held.map(Guard::stand).transpose()?;
     let child = match held {
         Some(l) => crate::os::spawn_holding(&mut c, l),
@@ -1817,6 +1819,8 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
     if let Some(g) = &mut guard {
         g.watch(&child);
     }
+    // (after the start: the program itself has the terminal)
+    let aside = log.and_then(|at| crate::os::Aside::to(at).ok());
     let mut told = false;
     loop {
         match child.try_wait() {
@@ -1824,6 +1828,7 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
                 if let Some(g) = guard {
                     g.done();
                 }
+                drop(aside);
                 // (a program that was killed has not given the terminal back: the screen it had, the mouse, the cursor)
                 #[cfg(unix)]
                 if std::os::unix::process::ExitStatusExt::signal(&status).is_some() {
@@ -2309,7 +2314,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if plain && agent.ours {
         let mut c = agent.opened(&folder, Vec::new());
         c.args(&words);
-        return Ok(on_this_terminal(agent.name(), c, None)?);
+        return Ok(on_this_terminal(agent.name(), c, None, None)?);
     }
     let context = context_of(a)?;
     let key = ["GLYD_API_KEY", "VLLM_API_KEY"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
@@ -2401,7 +2406,12 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         true => on_a_page(agent.name(), c, &words, &way.held)?,
         false => {
             c.arg("--standalone").args(&words);
-            on_this_terminal(agent.name(), c, Some(&way.held))?
+            let log = match own.as_ref().filter(|_| screen) {
+                Some(o) => Some(o.log.clone()),
+                None if screen => log_for(&up.name).ok(),
+                None => None,
+            };
+            on_this_terminal(agent.name(), c, Some(&way.held), log.as_deref())?
         }
     };
     // (Glyd Code's screen says itself how to go on, with these very words; its `run` does not)
@@ -3463,7 +3473,7 @@ mod tests {
             let mut c = theirs(&p, "2.6.7").opened(&f.0.join("project"), environment(text.clone(), "sk-key-of-this-test", None));
             c.arg("--standalone");
             let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            assert_eq!(on_this_terminal("OpenCode", c, Some(&held)), Ok(7));
+            assert_eq!(on_this_terminal("OpenCode", c, Some(&held), None), Ok(7));
             assert_eq!((f.read("args").trim(), f.read("folder").trim()), ("--standalone", f.0.join("project").to_str().unwrap()));
             let env = f.read("env");
             assert!(env.contains(&format!("OPENCODE_CONFIG_CONTENT={text}\n")) && env.contains("OPENCODE_DISABLE_FREE_MODELS=1\n"), "{env}");
@@ -3471,8 +3481,38 @@ mod tests {
             assert_eq!(env.matches("sk-key-of-this-test").count(), 1, "{env}");
             // one that is killed: the code a shell gives it
             let killed = f.program("killed", "kill -9 $$");
-            assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held)), Ok(137));
-            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held)).unwrap_err().contains("OpenCode did not start"));
+            assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held), None), Ok(137));
+            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held), None).unwrap_err().contains("OpenCode did not start"));
+        }
+
+        /// While the agent has the screen, what this process and the programs that it starts say goes to the log: the agent's own words alone are on the terminal, and after its end
+        /// this process has it again.
+        #[test]
+        fn nothing_is_written_across_the_agents_screen() {
+            let f = Folder::new("across");
+            let agent = f.program("opencode", &format!("echo the agent >&2; while [ ! -e '{}' ]; do sleep 0.02; done", f.0.join("go").display()));
+            let (log, at) = (f.0.join("log"), f.0.clone());
+            // (what a look at the models does meanwhile: a line of this process, and one of a program of its own)
+            let look = std::thread::spawn(move || {
+                let there = || std::fs::read_to_string(at.join("log")).unwrap_or_default();
+                for _ in 0..500 {
+                    if at.join("log").exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut e = std::io::stderr();
+                e.write_all(b"looking at how m runs here\n").unwrap();
+                assert!(Command::new("sh").args(["-c", "echo a program of its own >&2"]).status().unwrap().success());
+                let said = there();
+                std::fs::write(at.join("go"), "").unwrap();
+                said
+            });
+            assert_eq!(on_this_terminal("OpenCode", Command::new(agent), None, Some(&log)), Ok(0));
+            let said = look.join().unwrap();
+            assert!(said.contains("looking at how m runs here\n") && said.contains("a program of its own\n") && !said.contains("the agent"), "{said}");
+            std::io::stderr().write_all(b"on the terminal again\n").unwrap();
+            assert!(!std::fs::read_to_string(&log).unwrap().contains("on the terminal again"));
         }
 
         /// The model's server ends with the command, by its standard input: the script here ends on nothing else.
