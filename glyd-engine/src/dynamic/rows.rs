@@ -676,6 +676,26 @@ pub(crate) fn pool_blocks(budget: u64, per: &[usize], covers: &[usize], keep: &[
     blocks
 }
 
+/// An engine's rings (a draft head's with them), the pools' layer groups of them (`ring_groups`: each ring's, and each group's window and ratio), a token's bytes of each ring in 12-bit pages, and of each group the tokens a block covers, a token's
+/// bytes and the window a sequence keeps (`pool_blocks`); `once`: what 12-bit pages spend whatever the sequences.
+struct PoolGroups {
+    rings: Vec<super::Ring>,
+    group: Vec<usize>,
+    windows: Vec<(usize, usize)>,
+    twelve: Vec<Option<f64>>,
+    covers: Vec<usize>,
+    per: Vec<usize>,
+    keep: Vec<Option<usize>>,
+    once: usize,
+}
+
+/// The bytes of one sequence's whole context of `ctx` tokens in pools of blocks (`per`, `covers` and `keep` as `pool_blocks`'): a sliding group's window, a full group's every token, as the engine's own
+/// refusal counts them (`Dyn::page`).
+fn context_bytes(ctx: usize, per: &[usize], covers: &[usize], keep: &[Option<usize>]) -> u64 {
+    let blocks = |g: usize| if keep[g].is_some() { seq_blocks(keep[g], ctx, covers[g]) } else { ctx.div_ceil(covers[g]) };
+    (0..per.len()).map(|g| (blocks(g) * covers[g] * per[g]) as u64).sum()
+}
+
 /// The pools' layer groups of `rings`, of which the engine holds those `held` says (`Dyn::page`): a group is the rings of one window and one ratio (a ring it does not
 /// hold, a group of its own). Each ring's group, and each group's window (0: the whole context; usize::MAX: rings not held) and ratio.
 pub(crate) fn ring_groups(rings: &[super::Ring], held: &[bool]) -> (Vec<usize>, Vec<(usize, usize)>) {
@@ -1211,12 +1231,38 @@ impl SeqRoom {
     /// copies at block boundaries, each group's block 0 and what 12-bit pages spend once (`once`); each in its own rings, every one's rings and states and its
     /// mark's copy; one alone, its rings and states.
     fn fixed(&self, users: usize) -> u64 {
+        self.fixed_with(users, self.copies_most())
+    }
+
+    /// `fixed` with `copies` states in the pool of copies at block boundaries.
+    fn fixed_with(&self, users: usize, copies: usize) -> u64 {
         let (u, m) = (users as u64, self.marks as u64);
         match self.hold {
             Hold::One => self.rings + self.state,
             Hold::Own => u * (self.rings + self.state * (1 + m)),
-            Hold::Pooled => u * self.state * (1 + m) + m * snaps::count(self.state as usize) as u64 * self.state + self.block.iter().sum::<u64>() + self.once,
+            Hold::Pooled => u * self.state * (1 + m) + copies as u64 * self.state + self.block.iter().sum::<u64>() + self.once,
         }
+    }
+
+    /// The copies of a sequence's states that the pool at block boundaries has where there is room for all of them.
+    fn copies_most(&self) -> usize {
+        if self.marks && self.hold == Hold::Pooled {
+            snaps::count(self.state as usize)
+        } else {
+            0
+        }
+    }
+
+    /// The copies that the pool has in a plan of `kv` bytes for `users` sequences: all of them where one sequence's whole context fits beside them, else as many as leave it that. They save
+    /// reading a prompt's beginning again and are no part of a reply, so a context comes before them; each sequence's copy at its prompt's end stays. The engine makes its pool by this too (`Dyn::snap_room`).
+    pub(crate) fn copies(&self, users: usize, kv: u64) -> usize {
+        self.copies_beside(users, kv, context_bytes(self.ctx, &self.per, &self.covers, &self.keep))
+    }
+
+    /// `copies` where one sequence's whole context takes `context` bytes (the engine's own count of it, by the pages it holds).
+    fn copies_beside(&self, users: usize, kv: u64, context: u64) -> usize {
+        let left = kv.saturating_sub(self.fixed_with(users, 0) + context);
+        snaps::fewer(self.copies_most(), left / self.state.max(1))
     }
 
     /// The bytes of `users` sequences where they share one sequence's context: the least a plan gives them (each holding the whole context, the most: `plan` with
@@ -1229,9 +1275,17 @@ impl SeqRoom {
         }
     }
 
+    /// The bytes of one sequence with its whole context and none of the pool's copies (`copies`): under them a plan holds no sequence.
+    pub(crate) fn bare_bytes(&self) -> u64 {
+        match self.hold {
+            Hold::Pooled => self.fixed_with(1, 0) + self.budget_of(1),
+            Hold::Own | Hold::One => self.fixed(1),
+        }
+    }
+
     /// The sequences a plan for `users` holds, and their bytes, where `left` bytes of the GPU are theirs: in pools, every user's states and the pools what is left,
-    /// at most every user's context and at least one sequence's (as many users as leave room for that beside their states: they share the pools); each in its own
-    /// rings, as many as fit; one alone. None where not one fits.
+    /// at most every user's context and at least one sequence's (as many users as leave room for that beside their states: they share the pools; where not one does, one with as many of the pool's copies
+    /// as fit, `copies`); each in its own rings, as many as fit; one alone. None where not one fits.
     pub(crate) fn plan(&self, users: usize, left: u64) -> Option<(usize, u64)> {
         let users = users.max(1);
         match self.hold {
@@ -1241,7 +1295,9 @@ impl SeqRoom {
                 (k >= 1).then(|| (k, self.fixed(k)))
             }
             Hold::Pooled => {
-                let k = (1..=users).rev().find(|&k| self.least_bytes(k) <= left)?;
+                let Some(k) = (1..=users).rev().find(|&k| self.least_bytes(k) <= left) else {
+                    return (self.bare_bytes() <= left).then_some((1, left));
+                };
                 let pool = (left - self.fixed(k)).clamp(self.budget_of(1), self.budget_of(k));
                 Some((k, self.fixed(k) + pool))
             }
@@ -1249,9 +1305,14 @@ impl SeqRoom {
     }
 
     /// The pools' budget (`pool_blocks`') a plan gives `users` sequences in `kv` bytes, of which `once` the 12-bit pages spend once (`kv12::once_bytes`): what their
-    /// states, marks and each group's block 0 leave. (The bf16 rule's, `of`: the loader's own `once`, which `pages` counts in `fixed`.)
+    /// states, marks, the pool's copies (`copies`) and each group's block 0 leave. (The bf16 rule's, `of`: the loader's own `once`, which `pages` counts in `fixed`.)
     pub(crate) fn pool_budget(&self, users: usize, kv: u64, once: u64) -> u64 {
-        kv.saturating_sub(self.fixed(users) + once)
+        self.pool_budget_with(users, kv, once, self.copies(users, kv.saturating_sub(once)))
+    }
+
+    /// `pool_budget` beside `copies` states in the pool of copies.
+    pub(crate) fn pool_budget_with(&self, users: usize, kv: u64, once: u64, copies: usize) -> u64 {
+        kv.saturating_sub(self.fixed_with(users, copies) + once)
     }
 
     /// Whether `users` sequences keep `notes` bytes of notes beside their recurrent states in a plan's `kv` bytes, by the engine's own rule (`Dyn::page`): there is room for them
@@ -1960,19 +2021,13 @@ impl Dyn {
         self.planned_guesses = Some((most, held));
     }
 
-    /// The rings' keys and values moved to pools of blocks shared by `users` sequences: as large as the plan says (`take_plan`: its bytes less what the sequences'
-    /// states, marks and block 0 take, `SeqRoom::pool_budget`), else, a development check's (`free_sized`), as the GPU's free memory leaves (`keep` of it kept); a sliding group no more than every user's window
-    /// and a chunk, the full groups the rest. Each ring's room in kc and vc is then its group's blocks; the sequences' tables name every entry block 0 until they grow. A group
-    /// is the rings of one window and one ratio: compressed entries' (`Ring::ratio`) are blocks of BLOCK entries, which cover BLOCK `ratio` tokens.
-    /// `resize`: the pools made again while the engine serves (`resize_cache_of`), at that share of the plan's bytes, as much of it as the GPU's free memory
-    /// leaves and never less than one sequence's whole context in every group: never refused, the plan having been held at the start.
-    fn page(&mut self, users: usize, resize: Option<f64>) -> Result<()> {
+    /// The groups that the pools of this engine's keys and values have, and their bytes: `page`'s, and what the pool of the states' copies is sized beside (`snap_room`).
+    fn pool_groups(&self) -> PoolGroups {
         let rings: Vec<super::Ring> = self.every_ring().cloned().collect();
         let own = self.big.d.rings.len();
         let held: Vec<bool> = self.ring_cap.iter().map(|&c| c > 0).collect();
         let (group, windows) = ring_groups(&rings, &held);
         let covers: Vec<usize> = windows.iter().map(|w| BLOCK * w.1).collect();
-        let state: usize = self.states.iter().map(|b| b.bytes).sum();
         // a token's bytes in each group (its keys and values, every ring of the group: bf16, or 12-bit pages where the model has tables a ring takes)
         let twelve: Vec<Option<f64>> = (0..rings.len())
             .map(|r| {
@@ -1986,6 +2041,26 @@ impl Dyn {
             }
         }
         let keep: Vec<Option<usize>> = windows.iter().map(|&(w, _)| (w > 0 && w != usize::MAX).then_some(w + self.one)).collect();
+        // (12-bit pages: what their pools spend once whatever the sequences, the planner's `kv12::once_bytes`: the raw slabs one sequence alone may take, every page of it raw
+        // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
+        // of 128), the escape pool's least)
+        let once = match self.kv12.as_ref().filter(|_| twelve.iter().any(Option::is_some)) {
+            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.one) as usize,
+            None => 0,
+        };
+        PoolGroups { rings, group, windows, twelve, covers, per, keep, once }
+    }
+
+    /// The rings' keys and values moved to pools of blocks shared by `users` sequences: as large as the plan says (`take_plan`: its bytes less what the sequences'
+    /// states, marks and block 0 take, `SeqRoom::pool_budget`), else, a development check's (`free_sized`), as the GPU's free memory leaves (`keep` of it kept); a sliding group no more than every user's window
+    /// and a chunk, the full groups the rest. Each ring's room in kc and vc is then its group's blocks; the sequences' tables name every entry block 0 until they grow. A group
+    /// is the rings of one window and one ratio: compressed entries' (`Ring::ratio`) are blocks of BLOCK entries, which cover BLOCK `ratio` tokens.
+    /// `resize`: the pools made again while the engine serves (`resize_cache_of`), at that share of the plan's bytes, as much of it as the GPU's free memory
+    /// leaves and never less than one sequence's whole context in every group: never refused, the plan having been held at the start.
+    fn page(&mut self, users: usize, resize: Option<f64>) -> Result<()> {
+        let PoolGroups { rings, group, windows, twelve, covers, per, keep, once } = self.pool_groups();
+        let own = self.big.d.rings.len();
+        let state: usize = self.states.iter().map(|b| b.bytes).sum();
         let most: Vec<usize> = keep.iter().zip(&covers).map(|(&k, &c)| users * seq_blocks(k, self.ctx, c)).collect();
         // the old rooms given back first
         self.dev.sync()?;
@@ -1997,13 +2072,6 @@ impl Dyn {
             (self.places, self.held) = Default::default();
         }
         let tab_bytes = users * windows.len() * self.ctx.div_ceil(BLOCK) * 4;
-        // (12-bit pages: what their pools spend once whatever the sequences, the planner's `kv12::once_bytes`: the raw slabs one sequence alone may take, every page of it raw
-        // (`Lossless::alone_slabs`, which the raw pools hold at the least), a prompt chunk's pages unpacked to bf16 (keys and values; a latent's alone, its row in heads
-        // of 128), the escape pool's least)
-        let once = match self.kv12.as_ref().filter(|_| twelve.iter().any(Option::is_some)) {
-            Some(t) => super::kv12::once_bytes(&super::kvpages::Lossless::taken(&self.lib, &self.big.d, t, &self.ring_cap), self.ctx, self.one) as usize,
-            None => 0,
-        };
         let (free, _) = self.dev.mem_info()?;
         // (and what the vision tower takes for an image of the most pixels, where the model reads images: src/dynamic/images.rs)
         let tower = self.vis.as_ref().map_or(0, |v| v.reserve);
@@ -2016,7 +2084,8 @@ impl Dyn {
                 let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
                 let sr = SeqRoom::beside(&self.big.d, &rings[own..], self.ctx, self.one);
                 // (made again while it serves: the guessed rows' places and the rings of held rows are of the plan's bytes and stay as they are)
-                let b = (sr.pool_budget(users, kv, once as u64) as usize).saturating_sub(self.places.len() * state + self.held.room());
+                let copies = self.pool_copies.unwrap_or_else(|| sr.copies(users, kv.saturating_sub(once as u64)));
+                let b = (sr.pool_budget_with(users, kv, once as u64, copies) as usize).saturating_sub(self.places.len() * state + self.held.room());
                 // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
                 let later = if resize.is_some() { 0 } else { (users - 1) * self.states.iter().map(|s| s.bytes).sum::<usize>() };
                 let zero: usize = sr.block.iter().sum::<u64>() as usize;
@@ -3694,7 +3763,7 @@ impl Dyn {
             // the marks' copies first, so the pools are sized by what is left)
             if marks {
                 self.mark_room(users)?;
-                self.snap_room()?;
+                self.snap_room(users)?;
             }
             self.page(users, None)?;
             self.cache_full = Some(self.cache_bytes());
@@ -3747,10 +3816,23 @@ impl Dyn {
         Ok(())
     }
 
-    /// The pool of states kept at block boundaries (src/dynamic/snaps.rs): sized by `snaps::count`, boundaries every `snaps::every` tokens (or as `ask_state_every` asked).
-    fn snap_room(&mut self) -> Result<()> {
+    /// The pool of states kept at block boundaries (src/dynamic/snaps.rs) of an engine for `users` sequences: `snaps::count` copies, or as many as the plan's bytes have room for beside one whole context
+    /// (`SeqRoom::copies`); boundaries every `snaps::every` tokens (or as `ask_state_every` asked).
+    fn snap_room(&mut self, users: usize) -> Result<()> {
         let bytes: Vec<usize> = self.states.iter().map(|b| b.bytes).collect();
-        let n = snaps::count(bytes.iter().sum());
+        let most = snaps::count(bytes.iter().sum());
+        let n = self.planned.map_or(most, |(_, kv)| {
+            let g = self.pool_groups();
+            let sr = SeqRoom::beside(&self.big.d, &g.rings[self.big.d.rings.len()..], self.ctx, self.one);
+            sr.copies_beside(users, kv.saturating_sub(g.once as u64), context_bytes(self.ctx, &g.per, &g.covers, &g.keep)).min(most)
+        });
+        if n < most && self.pool_copies != Some(n) {
+            eprintln!(
+                "glyd: the GPU has room for {n} of the {most} copies of a conversation's states that save reading the beginning of a prompt again: more prompts are read from their start. A shorter \
+                 --context leaves room for them"
+            );
+        }
+        self.pool_copies = Some(n);
         let every = if self.named.every > 0 { self.named.every } else { snaps::every(self.one, BLOCK) };
         self.named = if n > 0 { snaps::Snaps::new(n, &bytes, every)? } else { snaps::Snaps::none() };
         Ok(())
