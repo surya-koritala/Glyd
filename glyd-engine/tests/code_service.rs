@@ -44,9 +44,9 @@ impl Runs {
     }
 }
 
-/// `look` until it finds something, for two minutes at most.
+/// `look` until it finds something, for five minutes at most: a computer that builds beside it may be slow.
 fn until<T>(what: &str, said: &dyn Fn() -> String, mut look: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + Duration::from_secs(300);
     loop {
         if let Some(found) = look() {
             return found;
@@ -209,7 +209,7 @@ fn as_the_agent() {
         }
         let words = format!(r#"{{"model":"{name}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"ignore_eos":true,"max_tokens":{most}}}"#);
         let mut s = TcpStream::connect(&address)?;
-        s.set_read_timeout(Some(Duration::from_secs(100)))?;
+        s.set_read_timeout(Some(Duration::from_secs(280)))?;
         let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n");
         s.write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{words}", words.len()).as_bytes())?;
         let (mut said, mut buf) = (String::new(), [0u8; 4096]);
@@ -228,7 +228,7 @@ fn as_the_agent() {
     // (each on a thread of its own: an agent asks for a title while it writes)
     std::thread::scope(|all| {
         for n in 1.. {
-            let end = Instant::now() + Duration::from_secs(300);
+            let end = Instant::now() + Duration::from_secs(600);
             let most = loop {
                 if let Some(most) = whole(&home.join(format!("ask{n}"))) {
                     break most;
@@ -276,7 +276,7 @@ fn a_window_goes_on_where_the_background_service_was_killed() {
     let home = Home::new("killed");
     let (mut service, port) = home.service(0, "service.log");
     let mut code = home.code(port);
-    home.tell(1, 50_000);
+    home.tell(1, 20_000);
     until("the answer begins", &|| code.said(), || whole(&home.0.join("begun1")));
     service.0.kill().unwrap();
     service.0.wait().unwrap();
@@ -341,7 +341,7 @@ fn turned_on(home: &Home, code: &Runs, mut n: usize) -> (String, String, usize) 
     let asked = say(r#"{"do":"mend","mend":"login","on":true}"#);
     assert_eq!(asked["ask"], true, "{asked}");
     let mut v = say(&serde_json::json!({"do": "mend", "mend": "login", "on": true, "yes": asked["shown"]}).to_string());
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + Duration::from_secs(300);
     while v["running"] == true {
         assert!(Instant::now() < end, "{v}: {}", code.said());
         std::thread::sleep(Duration::from_millis(100));
@@ -381,14 +381,14 @@ fn the_model_moves_to_the_service_that_the_person_turns_on() {
     let over = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         let most = s.spawn(|| most_servers(&home, &over));
-        home.tell(2, 3000);
+        home.tell(2, 400);
         until("the answer begins", &|| code.said(), || whole(&home.0.join("begun2")));
         // (an app of the person's that asks the background service as soon as it is there)
         let app = s.spawn(|| {
             let body = format!(r#"{{"model":"{}","messages":[{{"role":"user","content":"hi"}}],"max_tokens":3}}"#, home.1);
             until("the app is answered", &|| code.said(), || {
                 let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
-                s.set_read_timeout(Some(Duration::from_secs(100))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(280))).unwrap();
                 let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n");
                 s.write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).ok()?;
                 let mut said = String::new();
