@@ -192,6 +192,8 @@ pub struct Req {
     /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
     /// chose on a server with none is not.
     key_verified: bool,
+    /// The cache scope that it was put into by its line (`service::scope_check`).
+    scope: Option<[u8; 32]>,
     /// The bytes of a file it asks for (`share`).
     range: Option<String>,
 }
@@ -354,6 +356,8 @@ pub struct Head {
     request_id: Option<String>,
     /// `glyd service`'s `X-Glyd-Caller` (`service::caller_check`), as it came; empty where the header came more than once (none of them is read then).
     caller: Option<String>,
+    /// The line that puts it into a cache scope (`service::scope_check`), read as that one is.
+    scope: Option<String>,
     /// The bytes of a file it asks for (`Range`), as it came: read where files are given (`share`).
     range: Option<String>,
 }
@@ -445,6 +449,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         tracestate: None,
         request_id: None,
         caller: None,
+        scope: None,
         range: None,
     };
     let (mut headers, mut length_seen) = (0, false);
@@ -506,6 +511,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.request_id = request_id_of(&value);
         } else if low.starts_with("x-glyd-caller:") {
             h.caller = Some(if h.caller.is_some() { String::new() } else { value });
+        } else if low.starts_with("x-glyd-scope:") {
+            h.scope = Some(if h.scope.is_some() { String::new() } else { value });
         } else if low.starts_with("range:") {
             h.range = Some(value);
         } else if low.starts_with("expect:") && low.contains("100-continue") {
@@ -629,6 +636,7 @@ fn req_held(h: Head, body: Vec<u8>, held: Option<conns::Held>) -> Req {
         request_id: h.request_id,
         most: crate::ops::MAX_BODY,
         key_verified: false,
+        scope: None,
         parsed: None,
         range: h.range,
     }
@@ -3058,13 +3066,30 @@ fn adapter_cards(rt: &crate::runtime::context::Context, base: &str) -> Vec<Strin
         .unwrap_or_default()
 }
 
+thread_local! {
+    /// The scope that the request this thread answers was put into by its line (`Req::scope`).
+    static PUT_INTO: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` run as a request that was put into `scope`, on its own thread: `salt_of` joins it with what the body says.
+fn put_into<T>(scope: Option<[u8; 32]>, f: impl FnOnce() -> T) -> T {
+    let before = PUT_INTO.with(|c| c.replace(scope));
+    let r = f();
+    PUT_INTO.with(|c| c.set(before));
+    r
+}
+
 /// A request's cache scope: the digest of its `cache_salt` (vLLM's field: a string a caller, or the gateway before the callers, gives; the same string, the same scope), 0
-/// where it has none. Never 0 for a salt, so no salt is the scope of the requests that have none.
+/// where it has none. Never 0 for a salt, so no salt is the scope of the requests that have none. One that was put into a scope (`put_into`) is in that one, and by its `cache_salt` in a part of it.
 fn salt_of(v: &Value) -> u64 {
-    match v.get("cache_salt").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(s) => u64::from_le_bytes(key_digest(s)[..8].try_into().expect("8 bytes")) | 1,
-        None => 0,
-    }
+    use sha2::Digest;
+    let own = v.get("cache_salt").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let digest: [u8; 32] = match (PUT_INTO.with(|c| c.get()), own) {
+        (None, None) => return 0,
+        (None, Some(s)) => key_digest(s),
+        (Some(scope), s) => sha2::Sha256::new().chain_update(b"put into\0").chain_update(scope).chain_update(s.unwrap_or("")).finalize().into(),
+    };
+    u64::from_le_bytes(digest[..8].try_into().expect("8 bytes")) | 1
 }
 
 /// A request's `priority` (vLLM's field, an integer the size of vLLM's, int32: the lower is served first; 0 where it is not set or null), or what is wrong with it.
@@ -7778,6 +7803,38 @@ pub(crate) mod tests {
         assert_eq!(st, 200, "{body}");
         let last = body.lines().filter_map(|l| l.strip_prefix("data: ")).rfind(|d| d.contains("\"usage\":{")).expect("a chunk with the usage");
         assert_eq!(found(last), Some(n), "{body}");
+    }
+
+    /// A request that a line puts into a scope is told what it found of what that scope left, with no word of it in its body; a `cache_salt` in the body parts the scope, and is not the one of a request
+    /// outside. Without the line, with one that proves nothing, or with two, a request is as any other.
+    #[test]
+    fn a_request_put_into_a_scope_is_told_what_was_found_in_it() {
+        use crate::service::{now_secs, scope_value, tests::SECRET};
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let long = vec!["word"; 40].join(" ");
+        let path = "/v1/chat/completions";
+        let ask = |scope: Option<[u8; 32]>, salt: &str, times: usize| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"{long}"}}],"max_tokens":2,"temperature":0{salt}}}"#);
+            let line =
+                scope.map_or(String::new(), |s| format!("X-Glyd-Scope: {}\r\n", scope_value(SECRET, addr.port(), "POST", path, body.len(), &s, now_secs())));
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{}Content-Length: {}\r\n\r\n{body}", line.repeat(times), body.len()).as_bytes())
+                .unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+            let d = json::parse(out.split_once("\r\n\r\n").unwrap().1).unwrap();
+            d.get("usage").and_then(|u| u.get("prompt_tokens_details")).and_then(|u| u.get("cached_tokens")).and_then(Value::as_u64)
+        };
+        let (a, b, t) = (Some([1; 32]), Some([2; 32]), r#","cache_salt":"t""#);
+        let none = |x: Option<u64>| x.unwrap_or(0) == 0;
+        assert!(none(ask(None, "", 1)) && none(ask(None, "", 1)), "no scope: not told");
+        assert!(none(ask(a, "", 1)), "nothing of the common scope is found in it");
+        let n = ask(a, "", 1);
+        assert!(n.is_some_and(|n| n > 0), "the second is told what the first left");
+        assert!(none(ask(b, "", 1)), "another scope");
+        assert!(none(ask(a, t, 1)) && ask(a, t, 1) == n && none(ask(None, t, 1)), "a part of the scope, and the same word outside of it");
+        assert!(none(ask(a, "", 2)), "the line twice is none");
     }
 
     /// A server whose operator has said every caller is one user (GLYD_ENGINE_CACHED_USAGE=1, `Context::tell_cached`) tells a request with no scope what it found. It is
