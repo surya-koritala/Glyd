@@ -60,7 +60,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     title: row.title,
     value: `${row.part}.${row.key}`,
     category,
-    searchText: `${row.text} ${row.flag ?? ""}`,
+    searchText: `${row.text} ${row.key} ${row.flag ?? ""}`,
     footer: row.shown,
     description: row.source === "default" ? undefined : row.source,
     detail: row.held ?? over(row, model.variant) ?? row.text,
