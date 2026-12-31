@@ -1,1 +1,1 @@
-- Glyd Code says what to do where a project's instructions (`AGENTS.md`) are too long for the chat: pick a longer chat length, with the longest that this computer holds, or shorten the file. Until now it ended in words about a "compaction request".
+- Glyd Code says what to do where a project's instructions (`AGENTS.md`) are too long for the chat: pick a longer chat length or shorten the file. Until now it ended in words about a "compaction request".

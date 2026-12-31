@@ -51,8 +51,10 @@ export async function words(full: Full, ask: Ask = GlydScreen.settings, page = G
     const less = theirs ? `Shorten ${found[0]!.name}` : "Start a new chat"
     return `${first} ${less}, or pick ${all ? "another model: this one reads no more" : "a smaller quality level"}.`
   }
-  const room = most === undefined ? "" : ` (${count(full.now)} now, up to ${count(most)} here)`
-  if (held?.startsWith("Set by --context ")) return `${first} Start Glyd Code again with a longer chat length${room}: glyd code --context ${most ?? 2 * full.now}`
+  // (in the terminal the part that writes this has no key to Glyd's settings, and somebody may be at the longest already)
+  if (most === undefined) return `${first} Pick a longer chat length if there is one (${page ? "Settings, Glyd" : "/glyd"}, Chat length), or ${theirs ? `shorten ${found[0]!.name}` : "start a new chat"}.`
+  const room = ` (${count(full.now)} now, up to ${count(most)} here)`
+  if (held?.startsWith("Set by --context ")) return `${first} Start Glyd Code again with a longer chat length${room}: glyd code --context ${most}`
   if (held) return `${first} Pick a longer chat length${room}. ${held}`
   return `${first} Pick a longer chat length: ${page ? "Settings, Glyd" : "/glyd"}, Chat length${room}.`
 }
