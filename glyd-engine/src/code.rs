@@ -102,14 +102,14 @@ impl Thinks {
     }
 }
 
-/// The most tokens of one reply that OpenCode asks for, its thinking with them. It asks for less where the conversation leaves less of the window, and it shortens the
-/// conversation by a rule of its own, which does not know this number (from 32,000 tokens of window on it keeps 16,000 free, or 15 in 100 where that is more): so a
-/// window of 32,768 has room for 16,384 whenever a request is sent, but for the last few hundred. 32,000 is what OpenCode gives a model that says nothing.
+/// The most tokens of one reply that OpenCode asks for, its thinking with them: a quarter of the window, up to the 32,000 that it gives a model that says nothing. It
+/// asks for less where the conversation leaves less, but it counts new text by its letters, and dense text (code, JSON, the tools' own descriptions) has more tokens
+/// than that; a prompt and a reply that do not fit the window together are refused by the server. With half of a window of 32,768 for the reply, instructions of
+/// 17,000 tokens were refused at every message, also after the conversation was shortened.
 pub(crate) fn reply_room(window: usize) -> usize {
     match window {
         0..32_768 => window / 8,
-        32_768..131_072 => 16_384,
-        _ => 32_000,
+        _ => (window / 4).min(32_000),
     }
 }
 
@@ -2459,7 +2459,7 @@ mod tests {
         let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None });
         assert_eq!(images["providers"]["glyd"]["models"][NAME]["capabilities"]["input"], json!(["text", "image"]));
         // the room kept for a reply is a share of a small window, and never all of it
-        assert_eq!([8_192, 16_384, 32_768, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 16_384, 16_384, 32_000, 32_000]);
+        assert_eq!([8_192, 16_384, 32_768, 49_152, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 8_192, 12_288, 16_384, 32_000, 32_000]);
         assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_share), [1_024, 2_048, 8_192, 8_192, 16_384]);
         // the models a cloud gives away are not offered
         let env = environment("{}".into(), "of-the-way", None);

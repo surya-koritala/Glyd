@@ -92,7 +92,7 @@ const own = (base: string) => {
 }
 
 /** The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. (`reply_room` in Glyd's own code.rs, with the reasons.) */
-export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : window < 131_072 ? 16_384 : 32_000)
+export const replyRoom = (window: number) => (window < 32_768 ? Math.floor(window / 8) : Math.min(Math.floor(window / 4), 32_000))
 
 /**
  * What can be chosen of a model's thinking, by what its chat template does with a request (`Thinks` in Glyd's own code.rs): how much, whether it does at all, or nothing.
