@@ -709,7 +709,7 @@ fn too_large(parameters: Option<u64>, m: Has) -> bool {
 /// `all` in the order in which they are looked at for a first chat, by what the catalog says of them and with no plan made: the largest first of those that the graphics cards hold at four
 /// bits, and of the mixtures of experts that they hold with the computer's memory beside them; then the rest, the smallest first. With no graphics card the smallest is the quickest.
 /// An order alone: the plan says of each whether it runs.
-fn likely<'m>(mut all: Vec<(String, &'m Entry)>, m: Has) -> Vec<(String, &'m Entry)> {
+fn likely(mut all: Vec<(String, &Entry)>, m: Has) -> Vec<(String, &Entry)> {
     // (and what an engine takes beside the weights)
     let takes = |e: &Entry| at_four_bits(e.parameters.unwrap_or(u64::MAX / 2)) + (3 << 30);
     // (`35b-a3b`: of 35 billion parameters 3 are read for a token)
