@@ -2086,6 +2086,8 @@ struct Api {
     echo_texts: Vec<String>,
     /// How the prompt is cut where it is too long (`truncate_prompt_tokens`; Ollama's `truncate`): None, it is refused.
     cut: Option<overflow::Cut>,
+    /// The least room for its reply that the request is served with where the context has less after the prompt than it asks for (`fit_max_tokens`): None, it is refused.
+    fit: Option<usize>,
     /// A streamed reply says how far its prompt has been read (llama.cpp's `return_progress`): `prompt_progress` events (`progress_json`).
     progress: bool,
     /// The log-probabilities of the prompt's own tokens, with this many likeliest at each place (vLLM's `prompt_logprobs`; a plain completion's `echo` with
@@ -2532,6 +2534,10 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         total: n as usize,
         echo_texts: Vec::new(),
         cut: overflow::cut_of(v, chat)?,
+        fit: match int_field(v, "fit_max_tokens")? {
+            Some(n) if n < 1 => return Err(format!("fit_max_tokens must be at least 1, got {n}.")),
+            n => n.map(|n| n as usize),
+        },
         progress: match v.get("return_progress") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b && stream,
@@ -3499,7 +3505,22 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
             sh.window
         )));
     }
+    // (these APIs give a reply the room there is where it asks for more; one that says with what least it is served is not served with less)
+    if let Some(why) = no_room(o, pr.ids.len(), window, api.fit.unwrap_or(1)) {
+        return Err(bad(why));
+    }
     Ok(Prepared { pr, r, api, truncated, window })
+}
+
+/// Why the request `v` is refused after a prompt of `ids` tokens in a context of `window`: its `max_tokens` is more than the room that is left, and that is less than
+/// `least`. None: it is not, or it asks for no length.
+fn no_room(v: &Value, ids: usize, window: usize, least: usize) -> Option<String> {
+    let m = int_field(v, "max_completion_tokens").ok().flatten().or(int_field(v, "max_tokens").ok().flatten())? as usize;
+    let room = window.saturating_sub(ids);
+    (m > room && room < least).then(|| {
+        let all = ids + m;
+        format!("This prompt has {ids} tokens and asks for up to {m} more, {all} in all: longer than the model's context of {window} tokens: maximum context length (a longer one: --context N)")
+    })
 }
 
 fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
@@ -3729,11 +3750,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             ),
         );
     }
-    // a length asked for that the context has no room for after the prompt is refused, not cut short (a request that asks for none has the room there is)
-    if let Some(m) = int_field(&v, "max_completion_tokens").ok().flatten().or(int_field(&v, "max_tokens").ok().flatten()) {
-        if let Some(p) = prompts.iter().find(|p| p.ids.len() + m as usize > sh.window) {
-            return bad(s, &format!("This prompt has {} tokens and asks for up to {m} more, {} in all: longer than the model's context of {} tokens: maximum context length (a longer one: --context N)", p.ids.len(), p.ids.len() + m as usize, sh.window));
-        }
+    // a length asked for that the context has no room for after the prompt is refused, not cut short (a request that asks for none has the room there is), unless the
+    // request says with what least it is served all the same (`fit_max_tokens`)
+    if let Some(why) = prompts.iter().find_map(|p| no_room(&v, p.ids.len(), sh.window, api.fit.unwrap_or(usize::MAX))) {
+        return bad(s, &why);
     }
     api.total = prompts.len() * api.n;
     if api.total > MAX_CHOICES {
@@ -4498,6 +4518,7 @@ const DONE: &[&str] = &[
     "logprob_token_ids",
     "max_tokens",
     "max_completion_tokens",
+    "fit_max_tokens",
     "n",
     "presence_penalty",
     "response_format",
@@ -12695,6 +12716,11 @@ pub(crate) mod tests {
             (",\"repetition_penalty\":0", "repetition_penalty must be greater than zero, got 0."),
             (",\"max_tokens\":0", "max_tokens must be at least 1, got 0."),
             (",\"min_tokens\":-1", "min_tokens must be greater than or equal to 0, got -1."),
+            (",\"fit_max_tokens\":0", "fit_max_tokens must be at least 1, got 0."),
+            (",\"fit_max_tokens\":-1", "fit_max_tokens must be at least 1, got -1."),
+            (",\"fit_max_tokens\":1.5", "`fit_max_tokens` must be an integer."),
+            (",\"fit_max_tokens\":\"all\"", "`fit_max_tokens` must be an integer."),
+            (",\"fit_max_tokens\":true", "`fit_max_tokens` must be an integer."),
             (",\"max_tokens\":4,\"min_tokens\":10", "min_tokens must be less than or equal to max_tokens=4, got 10."),
             (",\"stop\":\"\"", "stop cannot contain an empty string."),
             (",\"stop\":[\"a\",\"\"]", "stop cannot contain an empty string."),
@@ -13557,6 +13583,47 @@ pub(crate) mod tests {
         }
         let (st, body) = chat(&format!(",\"max_tokens\":{}", window - used));
         assert_eq!(st, 200, "{body}");
+        // with `fit_max_tokens` the reply has the room there is, where that is as much as it says, and its length ends it; with less room, and without the field (null is none), the same
+        // request is refused in the same words
+        let far = 10 * window;
+        let ask = |fit: &str| {
+            let (st, body) = chat(&format!(",\"max_tokens\":{far},\"ignore_eos\":true{fit}"));
+            let v = json::parse(&body).unwrap();
+            let end = v.get("choices").and_then(Value::as_array).and_then(|c| c[0].get("finish_reason")?.as_str().map(str::to_string));
+            (
+                st,
+                v.get("usage").and_then(|u| u.get("completion_tokens")?.as_u64()),
+                end,
+                v.get("error").and_then(|e| e.get("message")?.as_str().map(str::to_string)),
+            )
+        };
+        let refused = ask("");
+        assert!(
+            refused.0 == 400 && refused.3.as_ref().is_some_and(|m| m.contains(&format!("This prompt has {used} tokens and asks for up to {far} more"))),
+            "{refused:?}"
+        );
+        for least in [1, window - used] {
+            assert_eq!(ask(&format!(",\"fit_max_tokens\":{least}")), (200, Some((window - used) as u64), Some("length".into()), None), "{least}");
+        }
+        for none in [format!(",\"fit_max_tokens\":{}", window - used + 1), ",\"fit_max_tokens\":null".into()] {
+            assert_eq!(ask(&none), refused, "{none}");
+        }
+        // (where the reply fits, the field changes nothing)
+        let (plain, fits) = (chat(",\"max_tokens\":4,\"temperature\":0"), chat(",\"max_tokens\":4,\"temperature\":0,\"fit_max_tokens\":1"));
+        let said = |b: &str| (at(&json::parse(b).unwrap(), &["usage"]).clone(), json::parse(b).unwrap().get("choices").cloned());
+        assert_eq!((plain.0, said(&plain.1)), (fits.0, said(&fits.1)));
+        // (the APIs that are made a chat's here give the room there is in any case, and with the field not less than it says)
+        for (path, body) in [
+            ("/v1/messages", format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":{far}")),
+            ("/v1/responses", format!("{{\"input\":\"hi\",\"max_output_tokens\":{far}")),
+        ] {
+            for (field, want) in
+                [("", 200), (",\"fit_max_tokens\":1", 200), (format!(",\"fit_max_tokens\":{window}").as_str(), 400), (",\"fit_max_tokens\":0", 400)]
+            {
+                let (st, b) = call(addr, path, &format!("{body}{field}}}"));
+                assert!(st == want && b.contains("asks for up to") == field.ends_with(&window.to_string()), "{path}{field}: {st} {b}");
+            }
+        }
     }
 
     /// A server on the made-up step `step` with the tokenizer `tok` and the chat template `chat`, as the model of the context `rt`: what a client sees of a model whose

@@ -76,7 +76,12 @@ impl Trying {
             };
             return json!({"object": "glyd.settings.try", "model": self.model, "running": !over, "found": false, "words": words, "choices": []});
         };
-        let choices: Vec<Value> = found["choices"].as_array().into_iter().flatten().map(|c| json!({"when": c["n"].to_string(), "label": c["label"]})).collect();
+        let mut choices: Vec<Value> =
+            found["choices"].as_array().into_iter().flatten().map(|c| json!({"when": c["n"].to_string(), "label": c["label"]})).collect();
+        // (a screen has its first answer selected: where nothing is better at no cost, that is to keep what there is)
+        if found["changes"] == false && !choices.is_empty() {
+            choices.insert(0, json!({"when": "stop", "label": "Keep them"}));
+        }
         json!({"object": "glyd.settings.try", "model": self.model, "running": false, "found": true, "words": [found["text"]], "choices": choices})
     }
 
@@ -138,7 +143,9 @@ impl Server {
             }
             (Value::String(s), _) if s == "stop" => {
                 let was = held.take().is_some();
-                Ok(json!({"object": "glyd.settings.try", "model": name, "running": false, "found": false, "words": [], "choices": [], "stopped": was}))
+                Ok(
+                    json!({"object": "glyd.settings.try", "model": name, "running": false, "found": false, "words": "Your settings stay as they are.", "choices": [], "stopped": was}),
+                )
             }
             (Value::String(s), Some(t)) => {
                 let n = s.parse::<u64>().map_err(|_| no(400, "\"answer\": a choice's number, or stop"))?;
@@ -219,6 +226,11 @@ mod tests {
         let v = until(&mut t, |v| v["found"] == true);
         assert_eq!((v["words"][0].as_str(), &v["choices"]), (Some("1  305 tokens a second"), &json!([{"when": "1", "label": "drafting on"}])));
         assert_eq!(t.take(1), Ok("Written: 1".into()));
+        // (nothing better at no cost: the first answer, which a screen has selected, keeps what there is)
+        let same = found.replace("{\"text\"", "{\"changes\": false, \"text\"");
+        let mut kept = Trying::start("a/x", stand_in(&format!("echo '{same}'; read n"))).unwrap();
+        let v = until(&mut kept, |v| v["found"] == true);
+        assert_eq!(v["choices"], json!([{"when": "stop", "label": "Keep them"}, {"when": "1", "label": "drafting on"}]));
         // (once)
         assert!(t.take(1).is_err());
     }
