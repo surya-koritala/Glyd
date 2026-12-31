@@ -2925,11 +2925,13 @@ mod tests {
     /// The usual place is always among them: where the person named another, named none, or named one that cannot be read.
     #[test]
     fn the_usual_settings_file_is_always_kept_apart() {
-        let usual = || PathBuf::from("/no/home/.config/glyd/config.toml");
+        // (in the computer's own form: Windows puts its drive before a path that begins with a slash)
+        let absolute = |p: &str| std::path::absolute(p).unwrap();
+        let usual = || absolute("/no/home/.config/glyd/config.toml");
         for none in [None, Some(""), Some("none"), Some("/no/home/.config/glyd/config.toml")] {
             assert_eq!(settings_files(usual(), none.map(Into::into)), [usual()], "{none:?}");
         }
-        assert_eq!(settings_files(usual(), Some("/no/such/mine.toml".into())), [usual(), "/no/such/mine.toml".into()]);
+        assert_eq!(settings_files(usual(), Some("/no/such/mine.toml".into())), [usual(), absolute("/no/such/mine.toml")]);
         #[cfg(unix)]
         {
             let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"/no/\xff.toml".to_vec());
