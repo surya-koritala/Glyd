@@ -72,6 +72,13 @@ pub(crate) fn planned(d: &ModelDesc, users: usize, guessed: bool) -> Option<u64>
     Some(Held::bytes(&n, Held::ring(a_step(guesses, users))) as u64 * users as u64)
 }
 
+/// `planned` for a server's only sequence of `d` where it is guessed ahead in the steps alone (`super::guessed_in_steps_alone`) by its own text: the notes of its row and of fifteen guesses. None where
+/// its states are not held so: it has places for them then (`SeqRoom::placed`).
+pub(crate) fn of_one(d: &ModelDesc) -> Option<u64> {
+    let n = notes(d).ok().filter(|_| super::guessed_in_steps_alone(d))?;
+    Some(Held::bytes(&n, Held::ring(a_step(true, 1))) as u64)
+}
+
 /// Whether `notes` bytes, every sequence's, have room in the `budget` of the pools they are taken from, of which every sequence's whole context takes `whole`. They take what the conversations can never
 /// fill, all of it where a GPU has that much; and of the conversations' own room no more than the places for guesses do (`places::SHARE`), so that a full GPU keeps its room for tokens.
 pub(crate) fn has_room(notes: u64, budget: u64, whole: u64) -> bool {

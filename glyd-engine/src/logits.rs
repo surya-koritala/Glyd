@@ -12434,11 +12434,17 @@ fn planned_dir(dir: &Path, users: usize) -> Result<(crate::plan::LoadPlan, i32)>
 /// most free memory where one holds it, as `run` and `serve` load it), which the check loads it on and reads the memory of (it took GPU 0 for both, and a plan
 /// of GPU 1 on a machine of two was loaded there, read 0 MiB taken on GPU 0 and launched GPU 0's kernels: 2026-11-26).
 fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::LoadPlan, i32)> {
+    planned_with(case, level, users, &["--no-draft"])
+}
+
+/// `planned_for` with the server's flags `more`.
+fn planned_with(case: &str, level: &str, users: usize, more: &[&str]) -> Result<(crate::plan::LoadPlan, i32)> {
     let dir = std::env::temp_dir().join(format!("glyd-planned-{case}-{}", std::process::id()));
     let got = (|| -> Result<(crate::plan::LoadPlan, i32)> {
         random_model(case, &dir)?;
-        let words = ["serve".to_string(), format!("{}:{level}", dir.display()), "--users".into(), users.to_string(), "--no-draft".into()];
-        let f = crate::plan::planned(&crate::args::Args::from(words)).map_err(|r| Error(format!("the planner: {}", r.what)))?;
+        let words = ["serve".to_string(), format!("{}:{level}", dir.display()), "--users".into(), users.to_string()];
+        let f = crate::plan::planned(&crate::args::Args::from(words.into_iter().chain(more.iter().map(|w| w.to_string()))))
+            .map_err(|r| Error(format!("the planner: {}", r.what)))?;
         if let Some(r) = f.refusal {
             return err(format!("the planner refuses the random {case} model at {level} for {users} users: {}", r.what));
         }

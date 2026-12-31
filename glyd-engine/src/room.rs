@@ -397,6 +397,7 @@ mod tests {
             kv: 2 * GIB,
             kv12: false,
             notes: 0,
+            places: 0,
             work: GIB,
             draft: 0,
             head: Head::None,

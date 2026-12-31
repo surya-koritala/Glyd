@@ -1271,6 +1271,16 @@ impl SeqRoom {
         self.holds_notes(users, kv + more, notes).then_some(more)
     }
 
+    /// What a plan of `kv` bytes for one sequence takes more of the GPU, of the `spare` bytes it leaves there, for places of the states after its guessed rows (src/dynamic/places.rs), and what they
+    /// all take: as many as the engine makes of such a room (`places::count`), or as `spare` holds. Several sequences' are of the room they share; one's is its whole context and no more.
+    pub(crate) fn placed(&self, kv: u64, spare: u64) -> Option<(u64, u64)> {
+        let budget = self.pool_budget(1, kv, 0);
+        let beside = budget.saturating_sub(self.budget_of(1));
+        let n = super::places::count(self.state as usize, budget as usize, super::places::MOST, None) as u64;
+        let all = n.min((beside + spare) / self.state.max(1)) * self.state;
+        (matches!(self.hold, Hold::Pooled) && all > 0).then_some((all, all.saturating_sub(beside)))
+    }
+
     /// The sequences a plan of `kv` bytes holds where each has rings of its own: as many as it has the bytes of, at most `users`, at least one.
     pub(crate) fn own_seqs(&self, users: usize, kv: u64) -> usize {
         ((kv / self.fixed(1).max(1)) as usize).clamp(1, users.max(1))
@@ -2043,11 +2053,15 @@ impl Dyn {
         // steps. Where the rings do not fit, the states are written at every step)
         let guesses = self.guesses_states(users);
         let a_step = super::held_rows::a_step(guesses.is_some(), users);
+        // (a server's only sequence whose own text guesses: as its plan has it, `held_rows::of_one`. A draft head's has what `with_head` counted)
+        let in_steps_alone = !self.head_follows() && super::guessed_in_steps_alone(&self.big.d);
         let held = self.holds_rows(users).and_then(|n| {
             let bytes = super::held_rows::Held::bytes(&n, super::held_rows::Held::ring(a_step)) * users;
             let whole: usize = (0..per.len()).map(|g| most[g] * covers[g] * per[g]).sum();
             match (self.planned_guesses.is_some_and(|p| p.1) || super::held_rows::has_room(bytes as u64, budget as u64, whole as u64)) && fits(bytes) {
-                _ if users < 2 && !(guesses.is_some() && super::held_alone(&self.big.d)) => Err("its steps are of one sequence".to_string()),
+                _ if users < 2 && !(guesses.is_some() && (super::held_alone(&self.big.d) || in_steps_alone)) => {
+                    Err("its steps are of one sequence".to_string())
+                }
                 true => Ok((bytes, n)),
                 false => Err(format!("the notes of {users} sequences take {bytes} bytes, more than the pools of {budget} leave them")),
             }
@@ -2191,6 +2205,13 @@ impl Dyn {
     #[cfg(feature = "dev")]
     pub(crate) fn whole_contexts(&self, users: usize, guessed: bool) -> (u64, u64) {
         (SeqRoom::of(&self.big.d, self.ctx, self.one).most_bytes(users), super::held_rows::planned(&self.big.d, users, guessed).unwrap_or(0))
+    }
+
+    /// The bytes of the places for the states after guessed rows (`LoadPlan::places`), and how many there are.
+    #[cfg(feature = "dev")]
+    pub(crate) fn places_held(&self) -> (u64, usize) {
+        let n = self.places.len();
+        (n as u64 * self.states.iter().map(|b| b.bytes as u64).sum::<u64>(), n)
     }
 
     /// Whether this engine's sequences hold rows beside their states, and that in words, with why not.

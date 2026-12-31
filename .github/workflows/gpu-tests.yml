@@ -547,6 +547,8 @@ jobs:
           # (requests that draw, with the tokens they are guessed to go on with: alone, where a round checks the guesses, and four at once, where they ride in the step, every reply is the one its
           # seed gives with no guess, under a grammar too. Each way counts guesses kept and guesses not kept, and fails with none of either)
           for l in penguin wren; do "$E" usercheck qwen35 --lookup --users 4 --level "$l"; done
+          # (a server of one user whose model is guessed ahead in the steps alone: at the plan's own bytes, and with its room for the states after the guesses taken away)
+          "$E" usercheck lfm3 --lookup --users 1 --level penguin
           # (#1075, random mixtures of experts with every expert on the GPU, the Qwen3.5 layout's and Kimi-K3's, prompts one a pass: the KV cache made a quarter at
           # round 12 and whole at round 40, every sequence that runs sent back and run again as it first ran (the prompt as a prompt, what it wrote a step each), each
           # reply the reply alone; then pools too small for 8 at once, the sequences sent back swapped, by cost and run again from their tokens, each the reply alone)
