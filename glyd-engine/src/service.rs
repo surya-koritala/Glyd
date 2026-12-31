@@ -10448,9 +10448,9 @@ pub(crate) mod tests {
         assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "it goes on");
         assert_eq!(shut_down(addr.port(), SECRET, None), Some(200));
         sv.pool.shutdown();
-        // (a port where nothing listens: no answer, and no error of its own)
-        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert_eq!(shut_down(free, SECRET, None), None);
+        // (a port where nothing listens: no answer, and no error of its own. Port 1, which the system gives to no server that asks for any port: one that was free a moment ago may be
+        // the server's of a test beside this one, which has the same secret and would end)
+        assert_eq!(shut_down(1, SECRET, None), None);
     }
 
     #[test]
@@ -11448,9 +11448,8 @@ mod way_tests {
         assert!(asked.lock().unwrap().is_empty());
         let got = got.lock().unwrap().clone();
         assert!(got.starts_with("GET /health?challenge=") && !got.contains("my words") && !got.contains("sk-server"), "{got}");
-        // nothing there at all
-        let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let way = Way::open(none, Role::Serve, "mine", None, None, None).unwrap();
+        // nothing there at all (port 1: the system gives it to no server that asks for any port, as the way itself does)
+        let way = Way::open(1, Role::Serve, "mine", None, None, None).unwrap();
         let said = text_of(ask(&way, &way.key, b"my words"));
         assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("the model does not answer"), "{said}");
     }

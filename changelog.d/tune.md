@@ -1,1 +1,0 @@
-- `glyd tune MODEL` finds the settings that are fastest for a model on this computer by trying them: with drafting and without, at the chat lengths that suit it. It offers the fastest that keeps the quality, the chat length and the places you have, asks before it writes anything, and `--undo` takes it back.

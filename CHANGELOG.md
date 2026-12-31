@@ -6,6 +6,34 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.48.0 — 2026-12-31
+
+- `glyd bench MODEL` and `glyd quality MODEL` start their server with a key of its own, made for the run, so that no other program on the computer is answered by it. With `GLYD_API_KEY` set they no longer wait for a server that is already up.
+- Glyd Code shows and changes Glyd's own settings, in the terminal (`/glyd`, or `/settings`, *Glyd*) and on the page (*Settings*, *Glyd*): the model's chat length (its context), its level, how many requests it answers at once, drafting, how long it stays loaded, whether it is always loaded, thinking and temperature, and what holds for all models. Each says which value holds and where it comes from. A value that does not fit this computer is refused with the nearest that does, and you are asked before the model is loaded again. A change of the settings file by the agent's tools, or by a command that names it, asks you each time.
+- `glyd code` goes by your `users` and `keep_alive`, from the config file or the environment. Where you have set none, a model answers two requests at once and stays until its room is needed, as before.
+- Glyd Code tells you when another program has changed Glyd's settings file, shows what is new line by line, and asks whether to keep it or to put it back. `glyd config keep` answers that in a terminal.
+- A new setting that Glyd writes into the config file no longer lands between the comment above the next section and that section.
+- `glyd config set KEY VALUE --model NAME` sets a key of a model's own section of the config file, and `glyd config unset KEY --model NAME` takes one out; the rest of the file stays as it is written.
+- `no_draft` (`--no-draft`, `GLYD_NO_DRAFT`) is a key of the config file, for all models or for one.
+- `glyd connect TOOL --check` says whether a coding agent will work with the server on this computer: the server, the key, the tool's own file, the context and one tool call sent as the tool sends it, a line for each with what mends it. For the tools that `--write` writes for.
+- `glyd connect` finds a server with an API key on a computer where `glyd service` never ran: `glyd serve` with a key makes the account's secret, by which it proves itself before the key is sent.
+- `glyd connect` finds the background service where it has an API key.
+- A model's folder that has no chat template says so before it loads, with what to do: fetch the release whole, or give the template with `--chat-template FILE`.
+- `glyd fit` gives no speed for a text diffusion model, in place of one worked out as if it wrote a token at a time.
+- A request with tools to a model whose template writes a call as the function's name and then its arguments (LLaDA2.2) is refused with that reason.
+- Gemma 4 E2B and E4B run on one NVIDIA GPU, for text and tool calls: from Google's files, from a GGUF, and from Ollama's folder (`glyd run ollama:gemma4`, whose `latest` is E4B). They were refused
+  before. Each of their layers reads a table by token, of 4.7 and 5.6 GB in 16 bits, which stays at the release's own values at every level: it is on the GPU where the plan has room left for it, and
+  otherwise in the computer's memory. `glyd fit` says which. Pictures and sound are refused, and so are several GPUs, a cluster and a Mac's GPU for these two sizes.
+- A download waits and asks again where the computer has no free port for another connection, as when another program has opened very many. Before, it could end at once with `Only one usage of each socket address` on Windows or `Cannot assign requested address` on Linux.
+- The KV cache's lossless 12-bit format is a setting like the others: `--kv lossless` for `glyd serve`, `glyd service` and `glyd fit`, `kv` in the config file, and `GLYD_KV` as before. Glyd Code shows it under *More* as *Compress chat memory*, with what it saves for your model as it is set, or why it is not for that model. It stays off unless you turn it on; while it is on the model does not draft. `glyd fit --kv lossless` says why where the plan keeps bf16. A value of `GLYD_KV` that is no format stops the start and is named; before, it was taken as bf16.
+- A search in Glyd's settings finds every setting, also those under *More*, in the terminal and in the page's search of its settings.
+- A model whose release sets a repetition penalty, as the LFM3 family does, has its replies guessed ahead by looking back in the text: the start said so, and no guess was made. The words are the same, and a reply that repeats much of what it was given is written faster.
+- `model_folders` in the config file (`glyd config set model_folders /data/models`) names folders of your own with models in them: `glyd ls` lists what is there beside the models of Ollama, LM Studio and llama.cpp, and nothing in them is changed.
+- `glyd run`, `glyd serve` and `glyd fit` take a model in LM Studio's, llama.cpp's or your own folders by the name of its file or folder. A Hub name that LM Studio has here already says so before it is downloaded.
+- `glyd serve` keeps the context that its plan names for a model with recurrent states (the linear attention layers of Qwen 3.5 and Qwen 4, Mamba-2) on a GPU that the model nearly fills. The server keeps copies of a conversation's states, so that a prompt's beginning is not read again; where the card has no room for all of them beside one whole context, it keeps fewer, and the start says how many. Before, such a server ended after it had loaded the model.
+- Glyd Code no longer stops in the middle of a task because the model spent a whole reply on thinking. The next step then writes with thinking off, or at its lowest where it cannot be turned off, and the one after it thinks as you chose. A reply has more room too: a quarter of the window, up to 32,000 tokens. That is 16,384 in a window of 65,536 (8,192 before) and 32,000 from 128,000 on (16,384 before), as far as the conversation leaves it. If a model still only thinks, Glyd Code says what you can do.
+- `glyd tune MODEL` finds the settings that are fastest for a model on this computer by trying them: with drafting and without, at the chat lengths that suit it. It offers the fastest that keeps the quality, the chat length and the places you have, asks before it writes anything, and `--undo` takes it back.
+
 ## v0.47.0 — 2026-12-30
 
 - `glyd cluster` takes two copies of a model for the same where they differ only in files that Glyd does not read, as when another tool downloaded one of them with its `.gitattributes`. A cluster that was saved with such a copy has to be set up once more with a new `--state-dir`.

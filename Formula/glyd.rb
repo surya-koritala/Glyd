@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.47.0"
+  version "0.48.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.47.0/glyd-v0.47.0-macos-arm64.tar.gz"
-      sha256 "9a525440154cd985cebec63c8130c9def36636c0eb79cce0b58cba895f3ad3c9"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-macos-arm64.tar.gz"
+      sha256 "964b9213289172d41a7022f583b009cce696459b7148c55604297169559a3d40"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.47.0.tar.gz"
-      sha256 "2a41f09beda3e90a26fde7ab342a6cfbed749cc00cf5bd6e39ad9773a2a7e726"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.48.0.tar.gz"
+      sha256 "f9cdd14cff42a9836f768b588f187810a6d928833bb93fadf3695a1264e0116b"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.47.0/glyd-v0.47.0-linux-x86_64.tar.gz"
-      sha256 "2b1bf1a4db96802bec6fec04899b8b6e7e783d11d1c253fa89ee419b20d5530f"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-linux-x86_64.tar.gz"
+      sha256 "6f12d2ff816213c349178f073ca63ebe20f92440d3e1d376bfbfbf8293a01b29"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.47.0/glyd-v0.47.0-linux-aarch64.tar.gz"
-      sha256 "719271ed47b805c88377a4bb3649dde21e88b0c5c1a7b75a5b1fd7789eeedaaf"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-linux-aarch64.tar.gz"
+      sha256 "93fa3dad30a3b937a3bcf79c58c1c95b13e53753c1114f415f59cf0f10c28a49"
     end
   end
 
