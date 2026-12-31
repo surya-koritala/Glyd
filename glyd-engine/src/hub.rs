@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const RANGE: u64 = 32 << 20;
+pub(crate) const RANGE: u64 = 32 << 20;
 const TRIES: u32 = 5;
 
 /// Why the Hub did not give what was asked.
@@ -796,6 +796,10 @@ impl Hub {
             .truncate(false)
             .open(&part)
             .map_err(|e| other(format!("{}: {e}", part.display())))?;
+        // (held while it grows, so that nobody takes it for one that was cut off: src/unfinished.rs. A second Glyd that downloads the same file goes on as ever. On Windows
+        // the open file says it, and a lock would keep that second one out)
+        #[cfg(unix)]
+        let _ = file.try_lock();
         let n = e.size.div_ceil(self.range).max(1) as usize;
         let mut have = vec![false; n];
         if file.metadata().map_err(other)?.len() == e.size {

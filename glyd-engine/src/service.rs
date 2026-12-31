@@ -6696,7 +6696,7 @@ fn login(a: &Args) -> i32 {
 }
 
 /// Whether the installed service starts at login; None where it is not installed.
-fn at_login() -> Option<bool> {
+pub(crate) fn at_login() -> Option<bool> {
     if !installed() {
         return None;
     }
