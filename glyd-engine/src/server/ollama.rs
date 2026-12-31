@@ -304,16 +304,18 @@ fn show(sh: &Shared) -> String {
     )
 }
 
-/// `/api/show`'s answer for a model that is not loaded, from its files, one of which is `file`: what it can do by its chat template, and the context that it was made for. Ollama says it so
+/// `/api/show`'s answer for a model that is not loaded, from its files in `dir`: what it can do by its chat template, and the context that it was made for. Ollama says it so
 /// too, and its clients ask it of every model they list: a model is not loaded to be described. None: the files do not say it (a model with no chat template, as an embedding model).
-pub(crate) fn show_of_files(name: &str, file: &std::path::Path) -> Option<String> {
-    let (template, context) = if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        let f = crate::gguf::File::open(file).ok()?;
+pub(crate) fn show_of_files(name: &str, dir: &std::path::Path) -> Option<String> {
+    // (a GGUF says it all itself: the files of a repo of them are one model at several sizes)
+    let ends = |p: &std::path::PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let gguf = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(ends).min();
+    let (template, context) = if let Some(file) = gguf {
+        let f = crate::gguf::File::open(&file).ok()?;
         let arch = f.gguf.str("general.architecture")?.to_string();
         let context = f.gguf.get(&format!("{arch}.context_length")).and_then(crate::gguf::Value::as_u64);
         (Chat::from_template(f.gguf.str("tokenizer.chat_template")?).ok()?, context)
     } else {
-        let dir = file.parent()?;
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
         let context = [&v["text_config"], &v].iter().find_map(|c| c["max_position_embeddings"].as_u64());
         (Chat::load(dir).ok()??, context)
@@ -1460,5 +1462,23 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":2}}"#,
         );
         assert_eq!(st, 200, "{b}");
+    }
+
+    /// A model that is not loaded is described by its files: what its template can do, and the context it was made for. One with no template says nothing, and is asked itself.
+    #[test]
+    fn a_model_is_described_by_its_files() {
+        let dir = std::env::temp_dir().join(format!("glyd-show-of-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(show_of_files("org/Tiny-8B", &dir).is_none());
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"x","text_config":{"max_position_embeddings":131072},"max_position_embeddings":2048}"#)
+            .unwrap();
+        assert!(show_of_files("org/Tiny-8B", &dir).is_none(), "no template");
+        std::fs::write(dir.join("chat_template.jinja"), include_str!("../../tests/fixtures/chat_glm53_tools.jinja")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&show_of_files("org/Tiny-8B", &dir).unwrap()).unwrap();
+        let caps: Vec<&str> = v["capabilities"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        assert!(caps[0] == "completion" && caps.contains(&"tools"), "{caps:?}");
+        assert_eq!((&v["model_info"]["glyd.context_length"], &v["details"]["parameter_size"]), (&131_072.into(), &"8B".into()));
+        assert!(v["model_info"]["tokenizer.chat_template"].as_str().is_some_and(|t| t.contains("tools")) && v["parameters"] == "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

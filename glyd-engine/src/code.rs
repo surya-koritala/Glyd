@@ -773,6 +773,11 @@ pub(crate) fn servers_at(secret: &str, ports: &[u16]) -> Vec<(u16, There)> {
     })
 }
 
+/// The model that `glyd code` worked on last on this computer, as it was named then.
+pub(crate) fn worked_on_last() -> Option<String> {
+    Whose::Agent.last()
+}
+
 /// Whether `model`, as the person named it, is the one a server calls `name` and runs at `level`. A name with no level is the model at any.
 pub(crate) fn same_model(model: &str, name: &str, level: Option<&str>) -> bool {
     if model == name {

@@ -228,6 +228,14 @@ fn with_the_services(given: Option<u16>) -> Vec<u16> {
     all
 }
 
+/// The model of a server's list that a tool is given where nobody names one: the one that is loaded, or being loaded, else the default, else the one that the person worked on last in Glyd
+/// Code (`last`), else the first.
+fn the_one<'a>(list: &'a [serde_json::Value], last: Option<&str>) -> Option<&'a serde_json::Value> {
+    let with = |status: &str| list.iter().find(|m| m["status"] == status);
+    let worked_on = || list.iter().find(|m| last.is_some_and(|l| m["id"].as_str().is_some_and(|id| crate::code::same_model(l, id, None))));
+    with("loaded").or_else(|| with("loading")).or_else(|| list.iter().find(|m| m["default"] == true)).or_else(worked_on).or(list.first())
+}
+
 /// The Glyd server at `port` of `host`, by its list of models.
 fn at_port(host: &str, port: u16, key: Option<&str>, tls: Option<(&str, &TlsClient)>, withheld: &mut Vec<String>) -> Option<There> {
     let cfg = tls.map(|t| t.1);
@@ -256,10 +264,9 @@ fn at_port(host: &str, port: u16, key: Option<&str>, tls: Option<(&str, &TlsClie
     };
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
     let list = v["data"].as_array().filter(|l| l.first().is_some_and(|m| m["owned_by"] == "glyd"))?;
-    // (the background service has a model's state beside its name, and several models: the one that is loaded, or being loaded, else the default)
+    // (the background service has a model's state beside its name, and several models)
     let service = list[0].get("status").is_some();
-    let with = |status: &str| list.iter().find(|m| m["status"] == status);
-    let first = with("loaded").or_else(|| with("loading")).or_else(|| list.iter().find(|m| m["default"] == true)).or(list.first())?;
+    let first = the_one(list, crate::code::worked_on_last().filter(|_| service).as_deref())?;
     let window = |m: &serde_json::Value| m["max_model_len"].as_u64().map(|n| n as usize).filter(|n| *n > 0);
     // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
     let named = |m: &serde_json::Value| m["id"].as_str().filter(|n| plain_name(n)).map(str::to_string);
@@ -602,6 +609,18 @@ mod tests {
         // no model known: a placeholder
         let none = Found { model: String::new(), ..found() };
         assert!(settings("continue", &none, false, true).unwrap().contains("model: MODEL"));
+    }
+
+    #[test]
+    fn a_tool_is_given_the_model_that_the_person_works_with() {
+        let m = |id: &str, status: &str, default: bool| serde_json::json!({"id": id, "status": status, "default": default});
+        let of = |list: &[serde_json::Value], last: Option<&str>| the_one(list, last).unwrap()["id"].as_str().unwrap().to_string();
+        let all = [m("a/first", "unloaded", false), m("a/usual", "unloaded", true), m("a/last:wren", "unloaded", false), m("a/here", "loaded", false)];
+        assert_eq!(of(&all, Some("a/last")), "a/here");
+        assert_eq!(of(&all[..3], Some("a/last")), "a/usual");
+        let none = [all[0].clone(), all[2].clone()];
+        assert_eq!((of(&none, Some("a/last")), of(&none, Some("a/gone")), of(&none, None)), ("a/last:wren".into(), "a/first".into(), "a/first".into()));
+        assert!(the_one(&[], None).is_none());
     }
 
     #[test]
