@@ -33,13 +33,7 @@ impl Default for Around {
 
 /// The servers of this account that stay when a window of Glyd Code closes: the background service, then each `glyd serve`.
 fn lasting(sv: &Server) -> Vec<There> {
-    let key = api_key();
-    let at = |port: Option<u16>| tools::servers("127.0.0.1", port, key.as_deref(), None);
-    let mut all = at(None);
-    // (the background service may have a port of its own)
-    if let Some(p) = port_of(&Args::from(vec!["service".to_string()])).ok().filter(|p| !all.iter().any(|s| s.found.port == *p)) {
-        all.extend(at(Some(p)));
-    }
+    let mut all = tools::servers("127.0.0.1", None, api_key().as_deref(), None);
     let proves = |s: &There| {
         let role = if s.service { Role::Service } else { Role::Serve };
         proved_conn(("127.0.0.1", s.found.port), &sv.secret, role).is_ok()
@@ -129,13 +123,15 @@ impl Connecting {
     fn list(&self, sv: &Server, v: &Value) -> Value {
         let (here, servers) = ((self.around.here)(), (self.around.servers)(sv));
         let to = goal(&servers, v["model"].as_str());
+        // (a request by hand is a terminal's)
         let looks = tools::all(&here, &servers, to.as_ref().map(|(s, f)| (*s, f)));
+        let looks = looks.iter().filter(|l| l.tool.name != "curl");
         let words = match &to {
             Some((s, _)) if s.service => format!("Apps you connect use your models through Glyd's background service, at {}.", s.found.base()),
             Some((s, _)) => format!("Apps you connect use the model you started with glyd serve, at {}. They stop working when you close it.", s.found.base()),
             None => "Glyd isn't running in the background, so other apps can't use your models yet. Connecting one turns it on.".into(),
         };
-        json!({"object": "glyd.tools", "words": words, "background": to.is_some_and(|(s, _)| s.service), "tools": looks.iter().map(|l| shown(l, &servers, v["model"].as_str())).collect::<Vec<_>>()})
+        json!({"object": "glyd.tools", "words": words, "background": to.is_some_and(|(s, _)| s.service), "tools": looks.map(|l| shown(l, &servers, v["model"].as_str())).collect::<Vec<_>>()})
     }
 
     fn connect(&self, sv: &Server, v: &Value) -> Result<Value, No> {

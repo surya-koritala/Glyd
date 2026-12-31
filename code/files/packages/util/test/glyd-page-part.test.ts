@@ -94,7 +94,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
       told(where)(error)
     }
   }
-  ;(globalThis as any).task = { spawn: (work: () => unknown) => void run("task", work), wait: () => Bun.sleep(1) }
+  ;(globalThis as any).task = { spawn: (work: () => unknown) => void run("task", work), wait: (seconds: number) => Bun.sleep(seconds === 2 ? 500 : 1) }
   let mode = "yes"
   let taken = 0
   let typed = 0
@@ -118,6 +118,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
       RpcAsync: async (id: string, method: string, input: unknown) => {
         if (id === "glyd") return { ok: true, json: { output: method === "models" ? [{ id: "m", level: "wren", here: true, state: "ready", window: 65_536, held: 4e9, cards: 1, card: 5e10 }] : { now: 42.4, last: 40 } } }
         asked.add(method)
+        if (method === "models") await Bun.sleep(5)
         const refused = mode === "refused" && !["show", "file", "models", "more"].includes(method)
         return { ok: true, json: { output: refused ? { trouble: "no" } : { said: answers[method]!(input) } } }
       },
@@ -162,6 +163,15 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
     const own = [props.onPress, props.onToggle, props.onChange && (() => props.onChange(props.options ? { value: props.options[0].value } : { checked: !props.checked }))].filter((one) => typeof one === "function")
     return [...own.map((one) => [String(props.key), one] as const), ...node.args.flatMap(presses)]
   }
+  // (what is over the row that a search shows is all there with the first that is drawn: what came later would push the row out of sight)
+  const keys = (node: unknown): unknown[] => (Array.isArray(node) ? node.flatMap(keys) : isNode(node) ? [node.args[0]?.key, ...node.args.flatMap(keys)] : [])
+  let first: unknown[] = []
+  for (let at = 0; at < 200 && !first.includes("glyd-first"); at++) {
+    first = keys(drawn("glyd-answers"))
+    await Bun.sleep(1)
+  }
+  expect(first).toContain("glyd-first")
+  expect(first).toContain("glyd-held-list")
   let pressed = 0
   for (mode of ["yes", "no", "refused"])
     for (let round = 0; round < 4; round++)

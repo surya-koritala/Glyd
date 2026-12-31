@@ -72,6 +72,7 @@ impl Trying {
             let words = match all(&self.said) {
                 said if over && !said.is_empty() => said,
                 _ if over && told.is_empty() => vec!["It ended without saying why.".into()],
+                _ if over => told.iter().map(|l| sentence(l)).collect(),
                 _ => told,
             };
             return json!({"object": "glyd.settings.try", "model": self.model, "running": !over, "found": false, "words": words, "choices": []});
@@ -181,6 +182,17 @@ impl Server {
     }
 }
 
+/// A line that a command says of itself (`glyd: it is busy`), as a screen says it.
+fn sentence(l: &str) -> String {
+    let mut all = l.chars();
+    let begun: String = all.next().into_iter().flat_map(char::to_uppercase).chain(all).collect();
+    if begun.ends_with(char::is_alphanumeric) {
+        begun + "."
+    } else {
+        begun
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,7 +255,7 @@ mod tests {
         assert!(t.take(1).unwrap_err().contains("isn't one of the choices"));
         let mut t = Trying::start("a/x", stand_in("echo 'glyd: something else keeps the graphics card busy' >&2; exit 1")).unwrap();
         let v = until(&mut t, |v| v["running"] == false && v["words"][0] != "It ended without saying why.");
-        assert_eq!((v["words"][0].as_str(), &v["found"]), (Some("something else keeps the graphics card busy"), &json!(false)));
+        assert_eq!((v["words"][0].as_str(), &v["found"]), (Some("Something else keeps the graphics card busy."), &json!(false)));
         let mut t = Trying::start("a/x", stand_in("echo '{\"choices\": [{\"n\": 1}]}'; read n; echo 'glyd: Your settings file changed meanwhile' >&2; exit 1"))
             .unwrap();
         until(&mut t, |v| v["found"] == true);

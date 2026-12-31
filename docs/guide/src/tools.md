@@ -1,7 +1,7 @@
 # Connecting tools
 
 `glyd connect` lists the tools it knows: those that are on this computer first, and which of them are connected to a Glyd server that runs (ports 8000 to 8020, then Ollama's
-11434, or `--port N`). A tool that was set up for a server as it is no longer, on another port, with another model or another context, needs an update, and the list says why.
+11434 and the port you gave the background service, or `--port N`). A tool that was set up for a server as it is no longer, on another port, with another model or another context, needs an update, and the list says why.
 `--json` gives the list to a program.
 
 `glyd connect TOOL` prints what one tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
@@ -300,9 +300,9 @@ The releases up to v0.43.0 do not have it.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
   forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
-- **Many chats in less memory.** *Compress chat memory*, under *More* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
+- **Many chats in less memory.** *Compress chat memory*, under *Memory and graphics cards* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
   16, with every value as it was. It is worth it with many people at once: with 16 of them it can be about a fifth less memory. For one request at a time it saves nothing, and for two
-  very little, for room is set aside for values that do not compress. While it is on the model does not guess ahead (draft), so it is off unless you turn it on. The setting says what it saves with your
+  very little, for room is set aside for values that do not compress. While it is on the model does not draft, so it is off unless you turn it on. The setting says what it saves with your
   model as it is set, or why it is not for that model. `glyd serve MODEL --kv lossless` and `kv = "lossless"` in the config file do the same, and `glyd fit MODEL
   --users N --kv lossless` shows the plan with it.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
@@ -326,7 +326,7 @@ The releases up to v0.43.0 do not have it.
   removed, which says first how much room that frees and asks. *Find a model by name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
-- **Other apps.** On the same screen: the apps from the top of this page that Glyd finds on this computer, and whether they use your models already. *Connect* shows the lines that go into the app's
+- **Connect your apps.** On the same screen: the apps from the top of this page that Glyd finds on this computer, and whether they use your models already. *Connect* shows the lines that go into the app's
   own settings file, and writes them when you say yes; *Test* has the model use a tool the way that app asks for it; *Disconnect* gives the file back as it was. An app keeps working when you
   close Glyd Code, because it uses Glyd's background service: where that isn't set up yet, it's asked about first. An app that was set up for another port, model or chat length says
   that it needs an update. Apps whose settings Glyd doesn't change have their lines to copy.

@@ -216,9 +216,16 @@ fn find_keyed(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&st
     Some((t.found, t.keyed))
 }
 
-/// The ports a server is looked for at: the one that is named, else those `glyd serve` moves through and then Ollama's.
+/// The ports a server is looked for at: the one that is named, else those `glyd serve` moves through, then Ollama's and the one that the background service was given.
 fn ports(named: Option<u16>) -> Vec<u16> {
-    named.map_or((DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect(), |p| vec![p])
+    let given = || crate::service::port_of(&Args::from(vec!["service".to_string()])).ok();
+    named.map_or_else(|| with_the_services(given()), |p| vec![p])
+}
+
+fn with_the_services(given: Option<u16>) -> Vec<u16> {
+    let mut all: Vec<u16> = (DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect();
+    all.extend(given.filter(|p| *p != 0 && !all.contains(p)).into_iter().collect::<Vec<_>>());
+    all
 }
 
 /// The Glyd server at `port` of `host`, by its list of models.
@@ -595,6 +602,13 @@ mod tests {
         // no model known: a placeholder
         let none = Found { model: String::new(), ..found() };
         assert!(settings("continue", &none, false, true).unwrap().contains("model: MODEL"));
+    }
+
+    #[test]
+    fn the_background_services_own_port_is_looked_at_too() {
+        let usual = with_the_services(Some(OLLAMA_PORT));
+        assert!(usual.len() == 22 && usual == with_the_services(None) && usual == with_the_services(Some(8003)) && usual == with_the_services(Some(0)));
+        assert_eq!(with_the_services(Some(11_600)).last(), Some(&11_600));
     }
 
     /// In a shell of the agent's the files of a person's tools are looked at and not changed.

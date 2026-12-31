@@ -11,7 +11,7 @@ import { Spinner } from "./spinner"
 /** How often it is asked how far something is. */
 const LOOK = 500
 
-const TITLE = "Other apps"
+const TITLE = "Connect your apps"
 
 function Wait(props: { title: string; words: string; goes?: boolean }) {
   const theme = useTheme().surface("dialog")

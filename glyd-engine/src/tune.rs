@@ -461,7 +461,7 @@ fn named(i: usize, all: &[Candidate]) -> String {
     let differs = |f: &dyn Fn(&Held) -> String| all.iter().any(|o| f(&o.held) != f(h));
     let mut of = Vec::new();
     if differs(&|h| h.drafts.to_string()) {
-        of.push(format!("guess ahead {}", if h.drafts { "on" } else { "off" }));
+        of.push(format!("drafting {}", if h.drafts { "on" } else { "off" }));
     }
     // (a number is said of the setup in use, and of another where it has more or fewer)
     let people = |n: usize| if n == 1 { "one person at a time".to_string() } else { format!("{n} people at once") };
@@ -531,7 +531,7 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
     } else if choice.busy {
         s += "Something else was keeping the computer busy, so these numbers aren't reliable and there's nothing to suggest. Close it and try again.\n";
     } else if ran.len() == 1 && ran[0].at == 0 && !came.iter().any(|c| matches!(c, Came::Failed(_))) {
-        s += "There's nothing else to try: this model can't guess ahead.\n";
+        s += "There's nothing else to try: this model can't draft.\n";
     } else if choice.best == Some(0) {
         // (one that is faster at this length holds fewer people at once)
         let as_long = choice.faster_but.iter().any(|i| all[*i].held.context >= all[0].held.context);
@@ -1179,7 +1179,7 @@ mod tests {
         assert_eq!(of, [(17_280, true), (17_280, false), (31_040, false), (12_288, true), (12_288, false), (9_216, true), (9_216, false)]);
         assert_eq!((servers(&all), starts(servers(&all))), (4, 7));
         assert_eq!(all[0].setup, Setup::default());
-        // (guess ahead off in use: guess ahead on is what is tried against it)
+        // (drafting off in use: drafting on is what is tried against it)
         let off = setups(&Setup { no_draft: true, ..Setup::default() }, For::Chat, &plan).unwrap();
         assert!(!off[0].held.drafts && off[0].held.context == 31_040 && off[1].held.drafts && off[1].held.context == 31_040, "{off:?}");
         // (a model with nothing to draft by, at one length: one setup, and nothing to try)
@@ -1200,7 +1200,7 @@ mod tests {
         let mine = with(&Setup::default(), &packs);
         let at = mine.iter().position(|c| c.held.compressed).unwrap();
         assert!(mine.iter().filter(|c| c.held.compressed).count() == 1 && mine[at].setup.kv && !mine[at].held.drafts, "{mine:?}");
-        assert_eq!(named(at, &mine), "guess ahead off, longer chat (37,000), chat memory compressed");
+        assert_eq!(named(at, &mine), "drafting off, longer chat (37,000), chat memory compressed");
         assert_eq!(keys(&mine[at], &mine[0], Some(&mine[at].held)), [("kv", "lossless".to_string())]);
         assert_eq!(asked("a/x", &crate::args::Args { pos: vec![], flags: vec![] }, &mine[at].setup).flag("kv"), Some("lossless"));
         // (not where the plan leaves it as it is, nor where the chat is no longer for it; and the other way where it is in use)
@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
         let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), &c, ("a/x", &[(1, vec![("no_draft", "false".into())])]), "words");
         assert!(
-            j["text"] == "words" && j["choices"][0]["label"] == "Use 1: guess ahead on (sets no_draft = false)" && j["choices"][0]["sets"][0][0] == "no_draft",
+            j["text"] == "words" && j["choices"][0]["label"] == "Use 1: drafting on (sets no_draft = false)" && j["choices"][0]["sets"][0][0] == "no_draft",
             "{j}"
         );
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
@@ -1244,7 +1244,7 @@ mod tests {
         let c = choose(&all[..2], &speeds(&[118.0, 96.0]), false);
         assert!(c.best == Some(0) && !c.changes() && question(&c).is_none());
         let t = text(&all[..2], &speeds(&[118.0, 96.0]), For::Chat, &c);
-        assert_eq!(t, "Your settings are already the fastest at this chat length.\n  now   118 tokens a second   guess ahead off\n");
+        assert_eq!(t, "Your settings are already the fastest at this chat length.\n  now   118 tokens a second   drafting off\n");
     }
 
     /// Rule 1: other weights are never offered, however fast.
@@ -1275,10 +1275,10 @@ mod tests {
         assert_eq!(
             t,
             "Your settings are already the fastest at this chat length.\n\
-             \x20 now    96 tokens a second   guess ahead off, chat length 17,280\n\
+             \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
              Faster, but:\n\
-             \x20 1     200 tokens a second   guess ahead on, shorter chat (12,288)   108% faster, 71% of the chat length\n\
-             \x20 2     118 tokens a second   guess ahead on, shorter chat (16,384)   23% faster, 95% of the chat length\n"
+             \x20 1     200 tokens a second   drafting on, shorter chat (12,288)   108% faster, 71% of the chat length\n\
+             \x20 2     118 tokens a second   drafting on, shorter chat (16,384)   23% faster, 95% of the chat length\n"
         );
         // (one that has less now keeps what it has)
         let small = [cand(held(8_192, false)), cand(held(4_096, true)), cand(held(8_192, true))];
@@ -1359,7 +1359,7 @@ mod tests {
         let c = choose(&all, &came, false);
         assert_eq!(c.best, Some(2));
         let t = text(&all, &came, For::Chat, &c);
-        assert!(t.contains("Didn't work: guess ahead on: the graphics card ran out of memory"), "{t}");
+        assert!(t.contains("Didn't work: drafting on: the graphics card ran out of memory"), "{t}");
         came[0] = Came::Failed("it stopped".into());
         assert_eq!(choose(&all, &came, false).best, Some(2));
         assert_eq!(choose(&all, &[Came::Failed("a".into()), Came::Speeds(vec![]), Came::Speeds(vec![0.0])], false).best, None);
@@ -1430,7 +1430,7 @@ mod tests {
         // (and named so)
         let (mut said, four) = (vec![], cand(Held { users: 4, ..held(2000, true) }));
         run(&[cand(Held { users: 1, ..held(2000, true) }), four], 600.0, &mut fake(), &mut |l| said.push(l));
-        assert!(said[0].contains("one person at a time") && !said[0].contains("guess ahead on"), "{said:?}");
+        assert!(said[0].contains("one person at a time") && !said[0].contains("drafting on"), "{said:?}");
         let c = choose(&both[2..], &came, false);
         assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There's nothing else to try"));
         // (one that fails is not started again, and does not end the rest; the one after it starts its own server)
@@ -1657,11 +1657,11 @@ mod tests {
         println!("{}\n{t}{}", before(4, "RTX 4090", 3.4), question(&c).unwrap());
         assert_eq!(
             t,
-            "  1     118 tokens a second   guess ahead on                                                       best at the same quality\n\
-             \x20 2      97 tokens a second   guess ahead off, longer chat (31,040)                                same speed\n\
-             \x20 now    96 tokens a second   guess ahead off, chat length 17,280\n\
+            "  1     118 tokens a second   drafting on                                                       best at the same quality\n\
+             \x20 2      97 tokens a second   drafting off, longer chat (31,040)                                same speed\n\
+             \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
              Faster, but:\n\
-             \x20 3     130 tokens a second   guess ahead on, shorter chat (12,288), part of it in system memory   35% faster, 71% of the chat length\n"
+             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), part of it in system memory   35% faster, 71% of the chat length\n"
         );
         assert_eq!(before(4, "RTX 4090", 3.4), "Trying 4 setups on your RTX 4090. This takes about 4 minutes. Press Ctrl-C to stop without changing anything.");
         assert!(before(1, "x", 0.3).contains("less than a minute") && before(1, "x", 1.0).contains("This takes about a minute."));

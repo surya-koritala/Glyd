@@ -1,2 +1,3 @@
 - Glyd Code's settings connect your other apps: which of the tools that Glyd knows are on this computer, which use your models already, and a button that connects one. You see the lines that go into its file before you say yes, and *Disconnect* gives the file back as it was. Where Glyd does not run in the background yet, it turns that on first, once you say yes.
 - Glyd Code's settings add tool servers (MCP) by their command or address, turn them on and off, and remove them. The whole command and what it can do is shown before anything starts.
+- Glyd Code looks for an Ollama or LM Studio on this computer only where your own settings name it. Beside Glyd's background service it had that load each of your models, one after the other.
