@@ -278,7 +278,7 @@ index 4a8f4f1e..d5495055 100644
  
      let surface = ops
 diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
-index 2e8740b4..cfd170d1 100644
+index 2e8740b4..36d31dd4 100644
 --- a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
 +++ b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
 @@ -38,6 +38,16 @@ pub(super) struct PresetRowData<'a> {
@@ -298,24 +298,25 @@ index 2e8740b4..cfd170d1 100644
  #[inline(never)]
  fn preset_row_hash(
      type_id: TypeId,
-@@ -119,6 +129,8 @@ fn preset_row_inner(
- ) -> El {
-     let is_preset = matches!(d.r.kind, RowKind::Preset(_));
-     let name_el = matched_name(p, offer_name(&d.r.model.name, d.offer), mark);
-+    // (Glyd Code: a plain name keeps its room, and the command's name beside it is the one that is cut)
-+    let name_el = if command_name(d).is_some() { name_el } else { name_el.shrink() };
-     // Share the remaining width between model and provider after the fixed controls.
-     let mut name_group = row()
-         .key("preset-name")
-@@ -135,7 +147,7 @@ fn preset_row_inner(
+@@ -135,14 +145,16 @@ fn preset_row_inner(
      if let Some(sp) = d.r.preset.speed.as_deref() {
          name_group = name_group.child(speed_mark(p, sp, bolts_of(sp, d.offered)));
      }
 -    if let Some(provider) = d.provider {
 +    if let Some(provider) = beside(d) {
++        // (Glyd Code: a plain name keeps its room, and the command's name beside it gives way first)
++        let gives_way = if command_name(d).is_some() { 1000.0 } else { 1.0 };
          name_group = name_group.child(
              text(["·  ", provider].concat())
                  .key("preset-provider")
+                 .font(ROW_TEXT)
+                 .color(p.faint)
+                 .truncate_fade()
+-                .shrink()
++                .shrink_by(gives_way)
+                 .help_when_truncated(provider)
+                 .help_above(),
+         );
 @@ -260,7 +272,7 @@ fn preset_row_inner(
      if let Some(sp) = d.r.preset.speed.as_deref() {
          crate::view::push_label_part(&mut row_label, &speed_name(Some(sp)));
@@ -325,14 +326,6 @@ index 2e8740b4..cfd170d1 100644
          row_label.push_str(", ");
          row_label.push_str(provider);
      }
-@@ -367,7 +379,6 @@ fn matched_name(p: &Pal, name: &str, mark: Option<Range<usize>>) -> El {
-     label
-         .font(ROW_TEXT)
-         .color(p.text)
--        .shrink()
-         .truncate_fade()
-         .help_when_truncated(name)
-         .help_above()
 diff --git a/packages/desktop/crates/opencode-ui/src/palette.rs b/packages/desktop/crates/opencode-ui/src/palette.rs
 index b2663a29..020369d8 100644
 --- a/packages/desktop/crates/opencode-ui/src/palette.rs
