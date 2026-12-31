@@ -1,7 +1,10 @@
 # Connecting tools
 
-`glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
-what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
+`glyd connect` lists the tools it knows: those that are on this computer first, and which of them are connected to a Glyd server that runs (ports 8000 to 8020, then Ollama's
+11434 and the port you gave the background service, or `--port N`). A tool that was set up for a server as it is no longer, on another port, with another model or another context, needs an update, and the list says why.
+`--json` gives the list to a program.
+
+`glyd connect TOOL` prints what one tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
 (`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)), and `glyd connect TOOL --check` says whether the tool will work.
 
 | Tool | What it is given | `glyd connect` |
@@ -38,9 +41,12 @@ shows what changes, writes it, and says how to start the tool. It does so for `c
   Glyd's.
 - **YAML files are not edited.** `continue` and `hermes` are written where there is no file yet. Where there is one, `glyd connect TOOL` prints the lines to add.
 - **The file as it was** is kept beside it as `NAME.before-glyd`.
+- **Taking it back.** `glyd connect codex --disconnect` gives the file back as it was, byte for byte, or removes it where there was none. Where you have changed the file since, only
+  Glyd's lines go, what you wrote stays, and the file as it was until then is kept beside it.
 - **No key is written,** only the name of the variable that has it, `GLYD_API_KEY`, which has to be set where the tool is started. With a
   key, the files of Continue and Hermes Agent are yours to write: the key would have to stand in them.
-- **After another model** is served, run it again: the file has the model's name and its context.
+- **After another model** is served, run it again: the file has the model's name and its context. `glyd connect` says when one is behind.
+- **From a terminal of your own.** In a shell of Glyd Code's agent `--write` and `--disconnect` are refused: the files of your tools are yours to change.
 
 Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
 
@@ -52,8 +58,8 @@ glyd connect codex --check
 
 asks the server what the tool will ask it, and answers in one line each: that a server is there, that it takes the key, that the tool's own file names this server and its
 model, that the context has room for an agent, and that the model calls a tool it is given, asked the way the tool asks. A line that is not right ends with what mends it, and the
-command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the last line's request is the only one the model answers. With the
-background service that request loads the model.
+command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the model answers for the last line alone: where its reply isn't that
+call it is asked again, three times at most, for a model that calls tools well slips now and then too. With the background service that loads the model.
 
 It has been run for each of the eight tools against a small LFM model on Linux ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/rtxa6000-connect-check-2026-12-30)).
 
@@ -261,6 +267,12 @@ The releases up to v0.43.0 do not have it.
 - **The model.** Where a `glyd serve` or the background service runs here already, its model is used. Else the model you name is loaded (and downloaded first,
   where it is not here), and let go when Glyd Code ends, or is killed. The first line says which model answers, at which level, and with how much context; the
   panel beside the conversation says it too, with the memory the model holds. Where `glyd code` itself is killed, Glyd Code and what it started end with it.
+- **With the background service.** Glyd Code shares one copy of the model with your other apps. The model gets the same chat length as in a service of Glyd Code's own, and stays in memory
+  while a window is open. Where the background service stops in the meantime, the window starts a service of its own and goes on there, which takes as long as the model needs to load; Glyd Code
+  asks again for an answer that was cut off. When you turn the background service on from Glyd Code itself, under *Health* or to connect an app, the window goes over to it: the answer that is
+  being written is finished first, then the model loads once more, and there is one copy of it again. Where more than one window is open, they keep the copy that they share until you have
+  closed them all, and a window that you opened with `--context` keeps its own until you close it. If the model can't be loaded there, the window keeps its own copy and says why. Glyd Code opens
+  on a service of its own where the background service is another version of Glyd, and says so.
 - **With no name,** `glyd code` opens on the model it worked on last. The first time it lists those on this computer that call tools and fit it, the one that suits
   an agent best first, and asks which. Where there is none, it offers the largest recent model of Glyd's catalog that runs well here and comes within an hour
   over a line of 100 Mbit/s, and says its name, its licence, how large the download is and about how long it takes over such a line. It asks as soon as that one is
@@ -291,7 +303,7 @@ The releases up to v0.43.0 do not have it.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
   forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
-- **Many chats in less memory.** *Compress chat memory*, under *More* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
+- **Many chats in less memory.** *Compress chat memory*, under *Memory and graphics cards* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
   16, with every value as it was. It is worth it with many people at once: with 16 of them it can be about a fifth less memory. For one request at a time it saves nothing, and for two
   very little, for room is set aside for values that do not compress. While it is on the model does not draft, so it is off unless you turn it on. The setting says what it saves with your
   model as it is set, or why it is not for that model. `glyd serve MODEL --kv lossless` and `kv = "lossless"` in the config file do the same, and `glyd fit MODEL
@@ -304,19 +316,25 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
-- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best for this computer*,
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best settings for this computer*,
   the model, its quality (the level), its chat length (the context), thinking and the token speed. Below them, under *All settings*, is everything else that the config file can
-  say, in groups: answers, memory and graphics cards, several people at once, pictures and sound, network and safety, records and updates, and other programs. A search finds each of
+  say, in groups: answers, memory and graphics cards, several people at once, images and audio, network and security, log and updates, and other apps. A search finds each of
   them. Each says what it does and when to change it, which value holds, where that comes from, what the default is, and the flag that sets the same.
   Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the model has to load again, you are
   asked first, and it is loaded once the reply that is being written has ended, unless you say now. What lets others do more, or keeps what people write, says so and asks. What you
-  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
-  default* takes one out again, and *All back to the default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
+  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Reset to
+  default* takes one out again, and *Reset all to default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
   cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
-- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, taken out of memory, kept there, or
-  removed, which says first how much room that frees and asks. *Find a model by its name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
+- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, unloaded, always kept loaded, or
+  removed, which says first how much room that frees and asks. *Find a model by name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
+- **Connect your apps.** On the same screen: the apps from the top of this page that Glyd finds on this computer, and whether they use your models already. *Connect* shows the lines that go into the app's
+  own settings file, and writes them when you say yes; *Copy* takes the command that starts it, ready to paste in a terminal; *Test* has the model use a tool the way that app asks for it; *Disconnect* gives the file back as it was. An app keeps working when you
+  close Glyd Code, because it uses Glyd's background service: where that isn't set up yet, it's asked about first. An app that was set up for another port, model or chat length says
+  that it needs an update. Apps whose settings Glyd doesn't change have their lines to copy.
+- **Tool servers (MCP).** There too: *Add a tool server* takes the command that starts one, or its address, and shows the whole of it with what it can do before anything starts. You can add it turned
+  off, turn it on and off, and remove it. They're kept in `~/.config/glyd/code/opencode.json`, as plain text with the values you enter for them. `/mcps` shows how each is doing.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program
@@ -327,7 +345,7 @@ The releases up to v0.43.0 do not have it.
   `glyd service` read the file as it is.
 - **Tokens per second.** While the model writes, its speed runs beside the answer, thinking included; the line under a finished answer keeps it, and the side panel shows the last
   one. It counts from the first token to the last, without the wait before it and without the time a tool runs. Where it cannot be told, as with several answers at once, there is none.
-  `/settings`, *Session*, *Speed of an answer* turns it off in the terminal, and *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
+  *Show token speed*, in Glyd's own settings, turns it off.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
 - **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set

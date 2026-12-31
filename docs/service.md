@@ -105,6 +105,15 @@ A model whose section says `load_on_startup = true` (llama.cpp's preset key) is 
 before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
 like the others: unloaded when idle by its keep-alive unless it is pinned too.
 
+### Models that an agent works on
+
+`glyd code` works on this service where it runs, and so do the tools that you connected with `glyd connect` or on Glyd Code's screen. Their models are loaded with a chat length for an
+agent: up to 65,536 tokens, the longest that fits. A chat length that you set yourself (`context`) stays as you set it, and a model that no agent works on is loaded as before. A
+model that is loaded with less already is loaded again when an agent asks for it, but not while it answers somebody.
+
+While a window of Glyd Code is open, the models it works on are not unloaded for being idle; a request's `keep_alive: 0` does not unload them either. Another model that needs their
+room still gets it, as always. When the last window closes, their keep-alive begins; the service and the models of other programs are not touched.
+
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
@@ -190,7 +199,7 @@ progress, deletes one, loads and unloads one, and follows every change.
 | `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.8:27b`, `granite4.2:3b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`, but for a download that a person says yes to on Glyd Code's screen (below). |
 | `DELETE /api/delete` (Ollama's), `POST /v1/glyd/delete` | `{"model": NAME}`: the model's files taken out of the store (the Hub cache's directories of its repos, and their packed copies), as `glyd rm NAME` does, by the names the store knows. A model that is loaded and idle is unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409). |
 | `POST /v1/glyd/load` | `{"model": NAME, "keep_alive": T}`: the model loaded; the answer comes when it is ready (`{"loaded": true, "secs": ...}`). `keep_alive` as in a request (below). |
-| `POST /v1/glyd/settings` | the settings a screen shows, and a change of one, which is kept in the config file (Glyd Code's own screen asks it): `{"do": "show", "model": NAME}`, `fits` for the longest context, `check` and `save` with `key` and `value`. From this computer's own address alone, whatever `--allow-remote-manage` says. |
+| `POST /v1/glyd/settings` | the settings a screen shows, and a change of one, which is kept in the config file (Glyd Code's own screen asks it): `{"do": "show", "model": NAME}`, `fits` for the longest context, `check` and `save` with `key` and `value`. `{"do": "health"}` is what `glyd doctor` finds, `{"do": "mend", "mend": NAME}` says what Glyd would mend and does it where the answer's `shown` is sent back as `yes` (`start`, `login`, `kernels`, `downloads`, `resume`, `look`, `download`, `install`), `{"do": "logs"}` is the last lines of the logs without what people wrote. From this computer's own address alone, whatever `--allow-remote-manage` says. |
 | `POST /v1/glyd/unload` | `{"model": NAME}` or `{"all": true}`: what `glyd stop` sends. |
 | `GET /v1/glyd/events` | Server-sent events, one JSON object each: first `status` (what `/v1/glyd/service` says), then each change as it happens (below). Behind the API key, as `/v1` is; it needs no secret. |
 
@@ -255,8 +264,8 @@ What it opens, and what it does not:
 - A pull by such a client still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
 - Any program or user of this computer that reaches the port can then pull and delete models, as with Ollama. Leave it off on a computer you share.
 
-Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model
-where it is not loaded, then unloads it (`keep_alive` "0s") before the delete.
+Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, then unloads
+the model (`keep_alive` "0s") before the delete.
 
 ## Variants
 

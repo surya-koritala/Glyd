@@ -1,0 +1,3 @@
+- With Glyd's background service, Glyd Code gives a model the same chat length as without it (up to 65,536 tokens, unless you set one), and so it does for the apps you connected. An open window keeps its model in memory, and closing it leaves the service and the models of your other apps alone.
+- Where the background service stops while Glyd Code is open, the window goes on with a service of its own, and an answer that was cut off is asked for again.
+- `/api/show` on the background service no longer loads a model to describe it. Programs that list the models of an Ollama server ask it for each one.

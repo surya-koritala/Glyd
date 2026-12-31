@@ -47,7 +47,7 @@ export async function look(at: Where, name: string, get: (url: string, init: Req
     if (answer.ok && typeof said?.id === "string") return said
     return { trouble: said?.error?.message ?? `Glyd answered ${answer.status}` }
   } catch (error) {
-    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
+    return { trouble: `Glyd isn't responding: ${error instanceof Error ? error.message : error}` }
   }
 }
 
@@ -91,9 +91,9 @@ export async function pull(
     }
     line(rest)
     if (trouble) return { trouble }
-    return done ? undefined : { trouble: "The download ended before the model was here. What came is kept: choose it again to go on." }
+    return done ? undefined : { trouble: "The download stopped before it was finished. Choose it again to pick up where it left off." }
   } catch (error) {
-    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
+    return { trouble: `Glyd isn't responding: ${error instanceof Error ? error.message : error}` }
   }
 }
 
@@ -114,12 +114,22 @@ export async function download(
   return pull({ base: at.base, model: at.model, ...(at.key && { key: at.key }), ...(typeof ticket === "string" && { ticket }) }, signal, shown, get)
 }
 
+/**
+ * What a download that was stopped has left on this computer, of its `all` bytes. Only whole parts of a file are gone on from, which is less than has come: so Glyd looks what is
+ * still missing. None: nobody can say. `wait`: until what was on its way has ended.
+ */
+export async function kept(at: Where, all: number, ask: (at: Where, name: string) => Promise<{ readonly bytes: number } | { trouble: string }> = look, wait = 1_000): Promise<number | undefined> {
+  await new Promise((done) => setTimeout(done, wait))
+  const now = await ask(at, at.model)
+  return "trouble" in now || !all ? undefined : Math.max(0, all - now.bytes)
+}
+
 /** Bytes as a download's size is given. */
 export const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`)
 
 /** What a download is, said before it begins. */
 export const about = (one: More) =>
   `${one.repo}${one.released ? `, released ${one.released}` : ""}${one.license ? `, license ${one.license}` : ""}. It runs ${one.runs}.\n` +
-  `${size(one.bytes)} to download into ${one.into}, which takes about ${one.takes}.`
+  `${size(one.bytes)} download, about ${one.takes}. It's saved in ${one.into}.`
 
 export * as GlydMore from "./glyd-more.js"

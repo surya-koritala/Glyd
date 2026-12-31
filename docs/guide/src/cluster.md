@@ -28,7 +28,7 @@ curl $OPENAI_BASE_URL/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY
 | Anthropic's libraries | `http://127.0.0.1:9750`: Messages, and its count of tokens | the key as the API key or as the token |
 | Ollama's | `http://127.0.0.1:9750`: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version` | the key in the `Authorization` header: `Bearer KEY` |
 
-`glyd connect` prints the lines that set up Claude Code, Open WebUI, Continue, OpenCode and others, each ready to paste, with the address and
+`glyd connect TOOL` prints the lines that set up Claude Code, Open WebUI, Continue, OpenCode and others, each ready to paste, with the address and
 the model of the machine it is asked on:
 
 ```bash

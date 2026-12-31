@@ -3,7 +3,7 @@
 //! list has those of the last time, out of a file of this account's. One is downloaded only when it is asked for by its name.
 
 use super::{in_a_query, which, Asker, Stop, ANSWER};
-use crate::service::Role;
+use crate::service::{Behind, Role};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,8 +22,7 @@ struct Looked {
 
 pub(super) struct Downloads {
     asker: Asker,
-    /// The service's port.
-    port: u16,
+    service: Arc<Behind>,
     cache: PathBuf,
     /// Where what was found is kept for the next time.
     kept: PathBuf,
@@ -49,8 +48,8 @@ fn kept(at: &Path, secret: &str) -> Vec<Value> {
 }
 
 impl Downloads {
-    pub(super) fn new(asker: Asker, port: u16, cache: PathBuf, kept: PathBuf) -> Downloads {
-        Downloads { asker, port, cache, kept, looked: Mutex::default() }
+    pub(super) fn new(asker: Asker, service: Arc<Behind>, cache: PathBuf, kept: PathBuf) -> Downloads {
+        Downloads { asker, service, cache, kept, looked: Mutex::default() }
     }
 
     fn looked(&self) -> MutexGuard<'_, Looked> {
@@ -59,15 +58,17 @@ impl Downloads {
 
     /// The bytes of the graphics card's memory that a model has when the service has unloaded those it holds. None: it holds none there.
     fn room(&self) -> Option<u64> {
-        let list = self.asker.ask(Role::Service, self.port, "/v1/models", None, ANSWER).ok()?;
+        let list = self.asker.ask(Role::Service, self.service.port(), "/v1/models", None, ANSWER).ok()?;
         let loaded = list["data"].as_array()?.iter().filter(|m| m["status"] == "loaded").filter_map(|m| m["id"].as_str());
-        room_of(loaded.filter_map(|id| self.asker.ask(Role::Service, self.port, &format!("/v1/glyd/info?model={}", in_a_query(id)), None, ANSWER).ok()))
+        room_of(
+            loaded.filter_map(|id| self.asker.ask(Role::Service, self.service.port(), &format!("/v1/glyd/info?model={}", in_a_query(id)), None, ANSWER).ok()),
+        )
     }
 
     /// The models of the last look that are still not here and that the disk has room for.
     fn of_last_time(&self) -> Vec<Value> {
         let before = kept(&self.kept, &self.asker.secret);
-        let list = self.asker.ask(Role::Service, self.port, "/v1/models", None, ANSWER).unwrap_or_default();
+        let list = self.asker.ask(Role::Service, self.service.port(), "/v1/models", None, ANSWER).unwrap_or_default();
         let here: Vec<&str> = list["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
         let disk = which::room_on_the_disk(&self.cache);
         let there = |m: &Value| m["bytes"].as_u64().is_some_and(|b| which::goes_on(disk, b)) && m["id"].as_str().is_some_and(|id| !here.contains(&id));
@@ -83,7 +84,7 @@ impl Downloads {
 
     fn look(&self) -> Result<(), String> {
         if let Some(by) = crate::net::offline() {
-            return Err(format!("nothing is downloaded offline ({by})"));
+            return Err(format!("Glyd is offline ({by}), so nothing can be downloaded"));
         }
         let before = self.of_last_time();
         self.looked().before = before;
@@ -109,7 +110,7 @@ impl Downloads {
         if let Some(s) = crate::hub::busy() {
             return Err(format!("the Hugging Face Hub {}", crate::hub::no_more(s)));
         }
-        ranked.map_err(|_| "it could not be worked out what this computer runs".to_string())?;
+        ranked.map_err(|_| "Glyd couldn't work out what this computer can run".to_string())?;
         let why = why.into_inner().unwrap_or_else(|e| e.into_inner());
         why.map_or(Ok(()), Err)
     }
@@ -165,7 +166,7 @@ impl Downloads {
     fn one(&self, typed: &str) -> Result<which::Offer, String> {
         let name = named(typed);
         if let Some(by) = crate::net::offline() {
-            return Err(format!("nothing is downloaded offline ({by})"));
+            return Err(format!("Glyd is offline ({by}), so nothing can be downloaded"));
         }
         let manifest = crate::models::Manifest::load();
         let (repo, _) = crate::service::hub_model(&name, &manifest).map_err(|(_, why)| why)?;
@@ -189,16 +190,16 @@ impl Downloads {
         let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
         let fits = match which::one_named(&wanted, &name, room).map_err(words)? {
             Ok(fits) => fits,
-            Err(why) => return Err(format!("{name} does not run on this computer: {why}")),
+            Err(why) => return Err(format!("{name} doesn't run on this computer: {why}")),
         };
         let (fits, bytes) = which::as_downloaded(&wanted, fits, &entry, room)
             .map_err(words)?
-            .ok_or_else(|| format!("{name} calls no tools, and a coding agent does all of its work through them: glyd run {name} chats with it"))?;
+            .ok_or_else(|| format!("{name} can't use tools, and a coding agent needs them for everything it does. To chat with it: glyd run {name}"))?;
         if bytes == 0 {
-            return Err(format!("{} is on this computer already.", fits.name));
+            return Err(format!("{} is already on this computer.", fits.name));
         }
         if !which::goes_on(which::room_on_the_disk(&self.cache), bytes + fits.grows) {
-            return Err(format!("{} is a download of {}, and the disk has not that much room.", fits.name, crate::models::size(bytes)));
+            return Err(format!("{} is a {} download, and there isn't enough room on the disk.", fits.name, crate::models::size(bytes)));
         }
         Ok(which::Offer::of(fits, &entry, bytes, &self.cache))
     }
@@ -208,7 +209,7 @@ impl Downloads {
 fn said(o: &which::Offer) -> Value {
     json!({
         "id": o.fits.name, "repo": o.repo, "released": o.released, "license": o.license, "bytes": o.bytes, "into": o.into,
-        "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, which::LINE)),
+        "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbps", which::how_long(o.bytes, which::LINE)),
     })
 }
 
@@ -244,7 +245,7 @@ impl crate::service::More for Downloads {
         let name = v["model"].as_str().unwrap_or("");
         match self.looked().list().iter().any(|m| m["id"] == name) {
             true => Ok(name.to_string()),
-            false => Err(format!("{name} is none of the models offered here for a download: glyd pull has any")),
+            false => Err(format!("{name} isn't one of the models offered here. glyd pull downloads any model.")),
         }
     }
 
@@ -271,7 +272,7 @@ mod tests {
         let manifest = crate::models::Manifest::load();
         let e = manifest.families.iter().flat_map(|f| &f.models).next().unwrap();
         let plan = json!({"level": "linnet", "context": 32_768, "parameters": 8e9, "placement": {"kind": "gpu"}, "degrade": {"loads": true, "steps": []}});
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"), PathBuf::from("more"));
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), PathBuf::from("more"));
         let fits = which::Fits::of(which::Whose::Agent, "fam:8b", &plan).unwrap();
         *d.looked() = Looked { begun: true, on: true, found: vec![which::Offer::of(fits, e, 4_500_000_000, &d.cache)], ..Looked::default() };
         let d = Arc::new(d);
@@ -282,11 +283,11 @@ mod tests {
         assert_eq!(one["repo"], e.repo);
         assert_eq!(
             (one["takes"].as_str(), one["runs"].as_str()),
-            (Some("6 minutes at 100 Mbit/s"), Some("on the graphics card, with a context of 32,768 tokens"))
+            (Some("6 minutes at 100 Mbps"), Some("on the graphics card, with a chat length of 32,768 tokens"))
         );
         assert_eq!(d.wanted(br#"{"model":"fam:8b:linnet"}"#).as_deref(), Ok("fam:8b:linnet"));
         for other in [&br#"{"model":"fam:8b"}"#[..], b"{}", b"words"] {
-            assert!(d.wanted(other).unwrap_err().contains("none of the models offered"));
+            assert!(d.wanted(other).unwrap_err().contains("isn't one of the models offered"));
         }
     }
 
@@ -321,7 +322,7 @@ mod tests {
         next.before = Vec::new();
         assert_eq!(ids(&next), of(&[("new:70b", 9), ("fam:8b", 7)]));
         // (closed while it still looks: what was there and what was found by then are kept)
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"), at.clone());
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), at.clone());
         *d.looked() = Looked { begun: true, on: true, before: l.list(), ..Looked::default() };
         d.found(offer("new:70b", 70.0, 9));
         assert_eq!(kept(&at, "mine"), d.looked().list());

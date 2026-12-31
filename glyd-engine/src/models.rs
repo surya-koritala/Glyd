@@ -696,23 +696,10 @@ fn dir_bytes(dir: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| taken(&e.path(), &m)),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| crate::unfinished::taken(&e.path(), &m)),
             _ => 0,
         })
         .sum()
-}
-
-/// The bytes of the disk that the file `at` takes: its length, but for a download of Glyd's that is not whole. That is as long as the whole from its start, with what has not come a
-/// hole in it: where the system does not say what a file takes, the ranges that are noted beside it count.
-fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
-    if at.extension().is_none_or(|x| x != "incomplete") {
-        return m.len();
-    }
-    #[cfg(unix)]
-    let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
-    #[cfg(not(unix))]
-    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
-    had.min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.

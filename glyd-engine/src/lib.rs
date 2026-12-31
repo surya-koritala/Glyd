@@ -142,6 +142,7 @@ pub mod heldcheck;
 pub mod hub;
 #[cfg(feature = "dev")]
 pub mod intake;
+mod jsonc;
 #[cfg(feature = "dev")]
 pub mod kcheck;
 #[cfg(feature = "dev")]
@@ -283,6 +284,7 @@ pub mod tower_check;
 pub mod trace;
 pub mod tune;
 pub mod ui;
+pub mod unfinished;
 pub mod update_check;
 pub mod variant;
 pub mod vendor;

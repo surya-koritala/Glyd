@@ -37,7 +37,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
   const again = (current?: string) => dialog.replace(() => <DialogGlydModels at={props.at} back={props.back} current={current} />)
   const told = (title: string, done: { words: string } | Trouble) =>
     "trouble" in done ? dialog.replace(() => <DialogGlydWays title={title} words={done.trouble} ways={[]} onWay={() => {}} onNo={() => again()} />) : (toast.show({ variant: "success", message: done.words }), again())
-  const state = (one: Holding) => (one.status === "loaded" ? (one.pinned ? "in memory, always" : "in memory") : one.status === "loading" ? "loading" : "")
+  const state = (one: Holding) => (one.status === "loaded" ? (one.pinned ? "always loaded" : "loaded") : one.status === "loading" ? "loading" : "")
 
   function tended(one: Holding) {
     const title = GlydName.plain(one.id)
@@ -50,7 +50,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
           <DialogGlydWays
             title={title}
             words={asked.words}
-            ways={[{ when: "yes", label: asked.label ?? "Remove it" }]}
+            ways={[{ when: "yes", label: asked.label ?? "Remove" }]}
             onWay={async () => {
               dialog.replace(() => <Wait title={title} words="Removing" />)
               told(title, await tend("remove", one.id, true))
@@ -59,17 +59,17 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
           />
         ))
       }
-      dialog.replace(() => <Wait title={title} words={way === "load" ? "Glyd loads it into memory" : "One moment"} />)
+      dialog.replace(() => <Wait title={title} words={way === "load" ? "Loading" : "One moment"} />)
       told(title, await (way === "pin" ? pin(one.id, !one.pinned) : tend(way as "load" | "unload", one.id)))
     }
     dialog.replace(() => (
       <DialogGlydWays
         title={title}
-        words={[one.id, one.own ? `Your own, over ${one.from}.` : `${one.size} on the disk.`, state(one) && `It is ${state(one)}.`].filter(Boolean).join("\n")}
+        words={[one.id, one.own ? `Your own, based on ${one.from}.` : `${one.size} on disk.`, state(one) && `It's ${state(one)}.`].filter(Boolean).join("\n")}
         ways={[
-          loaded ? { when: "unload", label: "Take it out of memory" } : { when: "load", label: "Load it into memory" },
-          { when: "pin", label: one.pinned ? "No longer keep it in memory" : "Always keep it in memory" },
-          { when: "remove", label: "Remove it from this computer" },
+          loaded ? { when: "unload", label: "Unload" } : { when: "load", label: "Load" },
+          { when: "pin", label: one.pinned ? "Don't always keep loaded" : "Always keep loaded" },
+          { when: "remove", label: "Remove from this computer" },
         ]}
         onWay={(way) => void run(way.when)}
         onNo={() => again(one.id)}
@@ -78,7 +78,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
   }
 
   function find(typed?: string, trouble?: string) {
-    const title = "Find a model by its name"
+    const title = "Find a model by name"
     dialog.replace(() => (
       <DialogPrompt
         title={title}
@@ -86,7 +86,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
         description={() => (
           <box>
             <text fg={theme.text.muted} wrapMode="word">
-              A name from Hugging Face, or the address of its page. Glyd looks whether it runs here before anything is downloaded.
+              Enter a name from Hugging Face, or the address of its page. Glyd checks whether it runs on this computer before anything is downloaded.
             </text>
             <Show when={trouble}>{(why) => <text fg={theme.text.feedback.error.base} wrapMode="word">{why()}</text>}</Show>
           </box>
@@ -96,7 +96,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
         onConfirm={async (name) => {
           const at = props.at
           if (!at || name.trim() === "") return again()
-          dialog.replace(() => <Wait title={title} words={`Glyd looks whether ${name.trim()} runs here`} />)
+          dialog.replace(() => <Wait title={title} words={`Checking whether ${name.trim()} runs on this computer`} />)
           const found = await look(at, name)
           if ("trouble" in found) return find(name, found.trouble)
           dialog.replace(() => (
@@ -139,18 +139,18 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
       const made = await own(all, yes)
       if ("trouble" in made) return make(all, made.trouble)
       if (made.done) return told(title, made)
-      dialog.replace(() => <DialogGlydWays title={title} words={made.words} ways={[{ when: "yes", label: made.label ?? "Replace it" }]} onWay={() => void done(all, true)} onNo={() => again()} />)
+      dialog.replace(() => <DialogGlydWays title={title} words={made.words} ways={[{ when: "yes", label: made.label ?? "Replace" }]} onWay={() => void done(all, true)} onNo={() => again()} />)
     }
     dialog.replace(() => (
       <DialogGlydWays
         title={title}
-        words="Another model's answers in a way of your own: which model is it over?"
+        words="Make your own version of a model. Which one should it be based on?"
         ways={models.map((item) => ({ when: item.id, label: `${GlydName.plain(item.id)}  ${item.id}` }))}
         onWay={(way) =>
-          ask("Its name: letters, numbers and dashes. You choose it by this name afterwards.", "my-helper", one.name ?? "", (name) =>
-            ask("What it is told each time, before your own words. Empty for nothing.", "Answer in one short paragraph.", one.system ?? "", (system) =>
-              ask("How freely it writes, from 0 (careful) to 2. Empty for the model's own.", "0.3", one.temperature ?? "", (temperature) =>
-                ask("An adapter (LoRA) that was trained for this model: a folder or a name on Hugging Face. Empty for none.", "", one.adapter ?? "", (adapter) =>
+          ask("Give it a name, with letters, numbers, and dashes. That's the name you'll pick it by.", "my-helper", one.name ?? "", (name) =>
+            ask("Instructions it gets every time, before your message. Leave it empty for none.", "Answer in one short paragraph.", one.system ?? "", (system) =>
+              ask("Creativity, from 0 (careful) to 2. Leave it empty for the model's default.", "0.3", one.temperature ?? "", (temperature) =>
+                ask("An adapter (LoRA) trained for this model: a folder or a name on Hugging Face. Leave it empty for none.", "", one.adapter ?? "", (adapter) =>
                   void done({ name, from: way.when, system, temperature, adapter }, false),
                 ),
               ),
@@ -163,7 +163,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
   }
 
   return (
-    <Show when={list()} fallback={<Wait title="Your models" words="Glyd looks what is here" />}>
+    <Show when={list()} fallback={<Wait title="Your models" words="Loading your models" />}>
       {(now) => (
         <DialogSelect
           title="Your models"
@@ -178,7 +178,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
               description: one.id,
               footer: [state(one), one.own ? "your own" : one.size].filter(Boolean).join(", "),
             })),
-            { title: "Find a model by its name", value: " find", category: "More", searchText: "download hugging face gguf", description: undefined, footer: "" },
+            { title: "Find a model by name", value: " find", category: "More", searchText: "download hugging face gguf", description: undefined, footer: "" },
             { title: "Make your own", value: " make", category: "More", searchText: "variant system prompt adapter lora", description: undefined, footer: "" },
             { title: "Back", value: " back", category: "More", searchText: "", description: undefined, footer: "" },
           ]}

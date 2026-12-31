@@ -1,0 +1,1 @@
+- A download that was cut off is counted by what has come of it: in `glyd ls`, in the list of your models in Glyd Code, and where Glyd says how much there is to download. It is no longer refused for want of room on the disk that its own part already has.

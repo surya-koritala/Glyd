@@ -566,7 +566,7 @@ starts the sampling and it stops a minute after the last, so a server no page wa
 ## Connecting tools
 
 The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 is busy and no port was asked for, the server takes the next free one up to 8020 and says which at its start).
-`glyd connect` finds the server that runs here (8000 to 8020, then Ollama's 11434, or `--port N`) and prints the lines each tool needs, with its real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
+`glyd connect` finds the servers that run here (8000 to 8020, then Ollama's 11434, or `--port N`) and lists the tools it knows, with those that are connected to one. `glyd connect TOOL` prints the lines that a tool needs, with the real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
 
 | tool | what it is given | `glyd connect` |
 | :--- | :--- | :--- |
@@ -1476,8 +1476,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 
 `n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
 model's (it is loaded if it is not), and without a name a loaded model's. `POST /api/show` through the service is the answer of the model its body names, as
-`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too), loaded if it is not: each model's capabilities, defaults and template
-are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
+`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too): each model's capabilities, defaults and template
+are its own server's (`a_models_info_and_properties_are_read_by_its_name`). A model that is not loaded is not loaded for it: the answer is made from its files, with what its chat
+template can do and the context it was made for, without the defaults (`parameters` is empty). A model that has no chat template is loaded to be asked, as before.
 
 ### Memory
 

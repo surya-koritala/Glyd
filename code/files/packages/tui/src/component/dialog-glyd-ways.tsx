@@ -5,7 +5,7 @@ import { useTheme } from "../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import type { Way } from "../util/glyd-settings"
 
-/** A question in words, with its answers below one another; the last one goes back. */
+/** A question in words, with its answers below one another; the last one goes back. `no`: what that one is called, or false where another answer does the same. */
 export function DialogGlydWays(props: {
   title: string
   words?: string
@@ -13,12 +13,16 @@ export function DialogGlydWays(props: {
   ways: readonly Way[]
   onWay: (way: Way) => void
   onNo: () => void
+  no?: string | false
 }) {
   const theme = useTheme().surface("dialog")
   const [active, setActive] = createSignal(0)
   const dialog = useDialog()
   onMount(() => dialog.setSize("large"))
-  const all = () => [...props.ways.map((way) => ({ label: way.label, run: () => props.onWay(way) })), { label: props.ways.length ? "Not now" : "Back", run: props.onNo }]
+  const all = () => [
+    ...props.ways.map((way) => ({ label: way.label, run: () => props.onWay(way) })),
+    ...(props.no === false ? [] : [{ label: props.no ?? (props.ways.length ? "Not now" : "Back"), run: props.onNo }]),
+  ]
   const move = (by: number) => setActive((at) => (at + by + all().length) % all().length)
   Keymap.createLayer(() => ({
     mode: "modal",

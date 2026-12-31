@@ -15,6 +15,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(crate) const RANGE: u64 = 32 << 20;
+
+/// Which ranges of the download `part` (`NAME.incomplete`, `size` bytes when it is whole) are here, by Glyd's own note beside it (`NAME.ranges`), and their bytes.
+pub(crate) fn ranges_here(part: &Path, size: u64, range: u64) -> (Vec<bool>, u64) {
+    let mut have = vec![false; size.div_ceil(range).max(1) as usize];
+    for c in std::fs::read(part.with_extension("ranges")).unwrap_or_default().chunks_exact(4) {
+        if let Some(h) = have.get_mut(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize) {
+            *h = true;
+        }
+    }
+    // (the last one is shorter)
+    let bytes = have.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| (size - i as u64 * range).min(range)).sum();
+    (have, bytes)
+}
+
 const TRIES: u32 = 5;
 
 /// Why the Hub did not give what was asked.
@@ -436,7 +450,7 @@ fn cut_off_in(snap: &Path) -> Option<String> {
 }
 
 /// The end of the name of the file beside a download that says which file of the repo it is.
-const NOTE: &str = "of";
+pub(crate) const NOTE: &str = "of";
 
 /// What `glyd pull` takes for the rest of `repo`, whose download was stopped (`name`: the model's own): the name, with the quantization where one GGUF file of several was chosen.
 /// None where the folder does not say which file it was: the name alone would download another one.
@@ -891,10 +905,17 @@ impl Hub {
         self.repo_dir(&remote.repo).join("snapshots").join(&remote.commit)
     }
 
-    /// Of `wanted` (a subset of the remote's files), the bytes not in the snapshot yet.
+    /// Of `wanted` (a subset of the remote's files), the bytes still to come: of a file whose download was cut off, those that it goes on with. 0: every file is there.
     pub fn missing(&self, remote: &Remote, wanted: &[Entry]) -> u64 {
-        let snap = self.snapshot(remote);
-        wanted.iter().filter(|e| std::fs::metadata(snap.join(&e.path)).map_or(true, |m| m.len() != e.size)).map(|e| e.size).sum()
+        let (snap, blobs) = (self.snapshot(remote), self.repo_dir(&remote.repo).join("blobs"));
+        let still = |e: &Entry| {
+            let part = blobs.join(format!("{}.incomplete", e.blob));
+            let begun = std::fs::metadata(&part).is_ok_and(|m| m.len() == e.size);
+            let kept = if begun { ranges_here(&part, e.size, self.range).1 } else { 0 };
+            // (one whose ranges are all here has yet to be checked: it is not there)
+            (e.size - kept).max(e.size.min(1))
+        };
+        wanted.iter().filter(|e| std::fs::metadata(snap.join(&e.path)).map_or(true, |m| m.len() != e.size)).map(still).sum()
     }
 
     /// The `wanted` files of `remote` in the cache, each downloaded unless it is there (a file of the size the Hub gave), `progress(done, total)` called as bytes arrive (done counts the
@@ -1037,26 +1058,23 @@ impl Hub {
             .truncate(false)
             .open(&part)
             .map_err(|e| other(format!("{}: {e}", part.display())))?;
+        // (held while it grows, so that nobody takes it for one that was cut off: src/unfinished.rs. A second Glyd that downloads the same file goes on as ever. On Windows
+        // the open file says it, and a lock would keep that second one out)
+        #[cfg(unix)]
+        let _ = file.try_lock();
         let n = e.size.div_ceil(self.range).max(1) as usize;
-        let mut have = vec![false; n];
-        if file.metadata().map_err(other)?.len() == e.size {
-            if let Ok(b) = std::fs::read(&map_path) {
-                for c in b.chunks_exact(4) {
-                    let i = u32::from_le_bytes(c.try_into().unwrap()) as usize;
-                    if i < n {
-                        have[i] = true;
-                    }
-                }
-            }
+        let (have, kept) = if file.metadata().map_err(other)?.len() == e.size {
+            ranges_here(&part, e.size, self.range)
         } else {
             crate::os::sparse(&file);
             file.set_len(e.size).map_err(other)?;
             let _ = std::fs::remove_file(&map_path);
-        }
+            (vec![false; n], 0)
+        };
         // (which file it is: the blob's name is a hash, and of a repo's GGUF files somebody chose one: `rest_of`)
         let _ = std::fs::write(&note, &e.path);
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
+        self.is_here(done, kept);
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
         let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
             Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
@@ -2350,6 +2368,15 @@ pub(crate) mod tests {
         }
         std::fs::write(&part, &data).unwrap();
         std::fs::write(blobs.join(format!("{}.ranges", big.blob)), &map).unwrap();
+        let one = std::slice::from_ref(big);
+        assert_eq!(hub.missing(&remote, one), 10_000 - 4 * 1024);
+        // (the last range is a short one, one that is written down twice is one, and a file whose ranges are all here is not there before it was checked)
+        let noted = |which: &[u32]| {
+            std::fs::write(blobs.join(format!("{}.ranges", big.blob)), which.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            hub.missing(&remote, one)
+        };
+        assert_eq!([noted(&[9]), noted(&[9, 9, 77]), noted(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])], [9 * 1024, 9 * 1024, 1]);
+        std::fs::write(blobs.join(format!("{}.ranges", big.blob)), &map).unwrap();
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[1].1);
@@ -2410,6 +2437,7 @@ pub(crate) mod tests {
         assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && kept == 3, "{kept} ranges kept");
         let note = blobs.join(format!("{}.{NOTE}", big.blob));
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "model.safetensors", "which file it is");
+        assert_eq!(hub.missing(&remote, std::slice::from_ref(&big)), 97 * 1024, "what is still to come is what the next download asks for");
         // the next download (not told to stop) asks for the ranges that are not kept, and the file is whole
         stop.store(false, Ordering::SeqCst);
         m.log.lock().unwrap().clear();

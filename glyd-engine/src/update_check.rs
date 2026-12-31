@@ -141,12 +141,16 @@ fn this_program() -> Option<PathBuf> {
     std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p))
 }
 
+/// The release later than this program that is staged beside its install.
+pub fn staged() -> Option<String> {
+    let exe = this_program()?;
+    staged_in(&install_dir(&exe)?, &exe.file_name()?.to_string_lossy()).filter(|v| newer(v, env!("CARGO_PKG_VERSION")))
+}
+
 /// The line `glyd ps` says where a release later than this program is staged beside its install.
 pub fn staged_line() -> Option<String> {
-    let exe = this_program()?;
-    let v = staged_in(&install_dir(&exe)?, &exe.file_name()?.to_string_lossy())?;
-    let this = env!("CARGO_PKG_VERSION");
-    newer(&v, this).then(|| format!("An update is staged: glyd {v} is downloaded and checked (this is {this}); glyd update puts it in place, in one step."))
+    let (v, this) = (staged()?, env!("CARGO_PKG_VERSION"));
+    Some(format!("An update is staged: glyd {v} is downloaded and checked (this is {this}); glyd update puts it in place, in one step."))
 }
 
 /// `glyd update --download LATEST` started in the background, where this program is an install of install.sh's or install.ps1's (a package manager's glyd is

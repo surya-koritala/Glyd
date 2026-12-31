@@ -336,12 +336,12 @@ pub(crate) fn handover_key() -> Result<[u8; 32], String> {
 
 /// The account's secret as `glyd serve` reads it for a request that manages it (a test's server has one of its own).
 #[cfg(not(test))]
-fn account_secret() -> Option<String> {
+pub(crate) fn account_secret() -> Option<String> {
     read_secret()
 }
 
 #[cfg(test)]
-fn account_secret() -> Option<String> {
+pub(crate) fn account_secret() -> Option<String> {
     Some(tests::SECRET.to_string())
 }
 
@@ -876,9 +876,14 @@ pub fn weights_in(dir: &Path) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// The weight files of `spec`'s model on this computer: those of its packed copy at its level where it has one (what its server loads), else those of
-/// its release in the Hub's cache `cache` (the newest snapshot's); files of a megabyte or more, each once, with their sizes.
+/// The weight files of `spec`'s model on this computer (`model_dir`); files of a megabyte or more, each once, with their sizes.
 pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u64)> {
+    model_dir(cache, packed, spec).map(|dir| weights_in(&dir)).unwrap_or_default()
+}
+
+/// The folder of `spec`'s model on this computer: that of its packed copy at its level where it has one (what its server loads), else that of its release in the Hub's cache `cache` (the
+/// newest snapshot's).
+fn model_dir(cache: &Path, packed: &Path, spec: &Spec) -> Option<PathBuf> {
     let key = model_key(spec.serve.as_deref().unwrap_or(&spec.arg));
     let (repo, level) = crate::levels::split_tag(key.split('@').next().unwrap_or(key));
     let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
@@ -886,14 +891,12 @@ pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         layout.is_some_and(|l| crate::levels::layout_of(store::layout_word(name.rsplit('-').next().unwrap_or(""))) == Some(l))
     });
-    if let Some(dir) = copy {
-        return weights_in(&dir);
+    if copy.is_some() {
+        return copy;
     }
     let snapshots = cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
-    let newest = std::fs::read_dir(&snapshots)
-        .ok()
-        .and_then(|rd| rd.flatten().filter(|e| e.path().is_dir()).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path()));
-    newest.map(|dir| weights_in(&dir)).unwrap_or_default()
+    let all = std::fs::read_dir(&snapshots).ok()?.flatten().filter(|e| e.path().is_dir());
+    all.max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path())
 }
 
 /// A model that sleeps (`Pool::with_sleep`): unloaded from the GPU, its weight files held in the computer's memory until it is asked for again.
@@ -1180,6 +1183,10 @@ pub trait Launcher: Send + Sync {
     fn says(&self, _spec: &Spec, _room: Option<u64>) -> Option<serde_json::Value> {
         None
     }
+    /// `says` of `spec` as it would be loaded for an agent (`for_agents`).
+    fn says_for_an_agent(&self, spec: &Spec, room: Option<u64>) -> Option<serde_json::Value> {
+        self.says(spec, room)
+    }
     /// The weight files `spec`'s server reads when it loads, with their sizes: what the service holds in the computer's memory while the model sleeps
     /// (`Pool::with_sleep`). None of them where they are not known.
     fn files(&self, _spec: &Spec) -> Vec<(PathBuf, u64)> {
@@ -1321,7 +1328,7 @@ pub fn worker_flags(a: &Args) -> Vec<(String, Option<String>)> {
 /// on its own (it drains on SIGTERM) before it is killed (`--stop-timeout`, llama.cpp's router's; zero: killed at once).
 pub struct Processes {
     pub stop: Duration,
-    /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`): `glyd code`'s own.
+    /// Whether each of them ends with this service in whatever way that ends (`code::when_starter_ends`).
     pub held: bool,
     /// The value of GLYD_DEGRADE that they are started with. None: this service's own.
     pub degrade: Option<&'static str>,
@@ -1675,6 +1682,8 @@ struct Entry {
     /// What was free before its load and the pool's moves then (`Pool::moves`), until its first request is done: its footprint is measured again then, once
     /// what its first request made is in it, where no model loaded or left meanwhile.
     warm: Option<(u64, u64)>,
+    /// It was loaded for an agent (`for_agents`), or has all that an agent would be given.
+    agents: bool,
 }
 
 #[derive(Default)]
@@ -1798,6 +1807,8 @@ pub struct Pool {
     moves: std::sync::atomic::AtomicU64,
     /// The computer's memory that holds the weight files of models that sleep (`--sleep-memory`; 0: none sleeps).
     sleep_budget: u64,
+    /// The models that agents work on (the background service's alone).
+    agents: Arc<for_agents::Agents>,
 }
 
 /// The index of the entry to unload to make room: the least recently used one nothing is using.
@@ -1840,7 +1851,34 @@ impl Pool {
             events: Arc::default(),
             moves: Default::default(),
             sleep_budget: 0,
+            agents: Arc::default(),
         }
+    }
+
+    /// The pool of the background service, whose launcher goes by `agents` too.
+    fn with_agents(mut self, agents: Arc<for_agents::Agents>) -> Pool {
+        self.agents = agents;
+        self
+    }
+
+    /// Whether `e` stays however long it is idle: a pinned model, and one that an open window of Glyd Code works on.
+    fn stays(&self, st: &State, e: &Entry) -> bool {
+        st.pinned(e) || self.agents.hold(&e.spec.arg)
+    }
+
+    /// Whether the model with this key is loaded, and not for an agent.
+    fn loaded_plain(&self, key: &str) -> bool {
+        self.lock().entries.iter().any(|e| e.spec.arg == key && !e.agents)
+    }
+
+    fn is_the_agents(&self, key: &str) {
+        self.lock().entries.iter_mut().filter(|e| e.spec.arg == key).for_each(|e| e.agents = true);
+    }
+
+    /// The models with these keys were in use until now: the time that they stay when idle begins.
+    fn let_go_of(&self, keys: &HashSet<String>) {
+        let now = Instant::now();
+        self.lock().entries.iter_mut().filter(|e| keys.contains(model_key(&e.spec.arg))).for_each(|e| e.last_used = now);
     }
 
     /// The pool with `bytes` of the computer's memory for models that sleep (#451, vLLM's sleep level 1 as a service of processes has it): a model
@@ -2187,6 +2225,7 @@ impl Pool {
                     open: vec![(id, now)],
                     reduced,
                     warm,
+                    agents: self.agents.want(&key),
                 });
                 let gpu = st.footprints.get(&key).copied();
                 let ctx = reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to}));
@@ -2301,7 +2340,7 @@ impl Pool {
                     Keep::For(k) => e.keep = Some(k),
                 }
                 // (a request that says 0 has its model unloaded as it ends; a keep-alive of 0 from elsewhere is the reaper's, at its next look)
-                let now_out = keep == Keep::For(Some(Duration::ZERO)) && st.entries[i].in_flight == 0 && !st.pinned(&st.entries[i]);
+                let now_out = keep == Keep::For(Some(Duration::ZERO)) && st.entries[i].in_flight == 0 && !self.stays(&st, &st.entries[i]);
                 let stale = st.entries[i].in_flight == 0 && st.stale.remove(&lease.key);
                 if now_out || stale {
                     gone = Some(st.entries.remove(i));
@@ -2479,12 +2518,12 @@ impl Pool {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
             let now = Instant::now();
-            // (each model by its own keep-alive: its last request's, else its section's, else the service's; a pinned model stays)
+            // (each model by its own keep-alive: its last request's, else its section's, else the service's; a pinned model stays, and one that an open window works on)
             let idle = |e: &Entry, pinned: bool| {
                 let keep = if pinned { None } else { self.keep_alive_of(e) };
                 keep.is_some_and(|keep| e.in_flight == 0 && now.duration_since(e.last_used) >= keep)
             };
-            let out: Vec<bool> = st.entries.iter().map(|e| idle(e, st.pinned(e))).collect();
+            let out: Vec<bool> = st.entries.iter().map(|e| idle(e, self.stays(&st, e))).collect();
             let mut out = out.into_iter();
             let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|_| out.next().unwrap_or(false));
             st.entries = kept;
@@ -2531,7 +2570,7 @@ impl Pool {
                 let idle = now.duration_since(e.last_used);
                 let (pinned, keep) = (st.pinned(e), self.keep_alive_of(e));
                 // (when it is unloaded: its keep-alive after its last request, once it is idle; none for a pinned model, one with no end, or one in use)
-                let unload_in = keep.filter(|_| !pinned && e.in_flight == 0).map(|k| k.saturating_sub(idle));
+                let unload_in = keep.filter(|_| !self.stays(&st, e) && e.in_flight == 0).map(|k| k.saturating_sub(idle));
                 serde_json::json!({
                     "name": e.spec.name, "model": e.spec.arg, "loaded_secs": now.duration_since(e.started).as_secs(), "idle_secs": idle.as_secs(),
                     "in_flight": e.in_flight, "requests": e.requests, "gpu_bytes": st.footprints.get(&e.spec.arg),
@@ -2560,6 +2599,10 @@ impl Pool {
     /// Each loaded model's name and the key it is loaded under.
     fn loaded_as(&self) -> Vec<(String, String)> {
         self.lock().entries.iter().map(|e| (e.spec.name.clone(), e.spec.arg.clone())).collect()
+    }
+
+    fn loaded_keys(&self) -> Vec<String> {
+        self.lock().entries.iter().map(|e| e.spec.arg.clone()).collect()
     }
 
     pub fn loaded(&self) -> Vec<String> {
@@ -2643,8 +2686,13 @@ impl Pool {
             .iter()
             .map(|e| {
                 let pinned = st.pinned(e);
-                let left =
-                    self.keep_alive_of(e).filter(|_| !pinned).map(|k| if e.in_flight > 0 { k } else { k.saturating_sub(now.duration_since(e.last_used)) });
+                let left = self.keep_alive_of(e).filter(|_| !self.stays(&st, e)).map(|k| {
+                    if e.in_flight > 0 {
+                        k
+                    } else {
+                        k.saturating_sub(now.duration_since(e.last_used))
+                    }
+                });
                 let size = st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
                 serde_json::json!({
                     "name": e.spec.name, "model": e.spec.name, "size": size, "digest": "",
@@ -3191,6 +3239,8 @@ struct Server {
     saving: Mutex<()>,
     /// `glyd tune` at work for a screen (`trying`).
     trying: Mutex<Option<trying::Trying>>,
+    health: Mutex<health::Health>,
+    connecting: Mutex<connecting::Connecting>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3213,6 +3263,9 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod connecting;
+pub(crate) mod for_agents;
+mod health;
 mod holdings;
 mod settings;
 mod trying;
@@ -3627,10 +3680,22 @@ impl Server {
         self.models().spec(name, &self.manifest, &(self.local)(), &crate::config::ident).ok()
     }
 
-    /// `POST /api/show` of a variant: its base's answer (loaded for it, as any `/api/show` through the service is), with the variant's Modelfile, its
-    /// parameters, its system prompt and its base as `parent_model`.
+    /// `POST /api/show` of a model that is not loaded, from its files (`ollama::show_of_files`): it is not loaded to be described. None: it is loaded, and says it itself, or its files do not
+    /// say it.
+    fn show_of_files(&self, spec: &Spec) -> Option<String> {
+        if self.pool.is_loaded(&spec.arg) {
+            return None;
+        }
+        let dir = model_dir(&crate::hub::hub_cache(), &store::packed_root(), spec)?;
+        crate::server::ollama::show_of_files(spec.serve.as_deref().unwrap_or(&spec.arg), &dir)
+    }
+
+    /// `POST /api/show` of a variant: its base's answer, with the variant's Modelfile, its parameters, its system prompt and its base as `parent_model`.
     fn show_variant(&self, s: &mut Stream, spec: &Spec, v: &crate::variant::Variant, autoload: Option<bool>) {
-        let lease = match self.pool.acquire_asked(spec, autoload) {
+        if let Some(said) = self.show_of_files(spec) {
+            return shown_as(s, serde_json::from_str(&said).unwrap_or_default(), v);
+        }
+        let lease = match self.lease(spec, autoload, false) {
             Ok(l) => l,
             Err((code, why)) => return ollama_error(s, code, &why),
         };
@@ -3648,22 +3713,11 @@ impl Server {
         )
         .map_err(|e| e.words("the model's server", lease.port));
         self.pool.release(lease);
-        let mut show: serde_json::Value = match got {
-            Ok((200, body)) => serde_json::from_str(&body).unwrap_or_default(),
-            Ok((code, body)) => return respond(s, code, "application/json", &body),
-            Err(e) => return ollama_error(s, 503, &e),
-        };
-        show["modelfile"] = v.modelfile().into();
-        show["parameters"] = v.parameters_text().into();
-        show["system"] = v.system.clone().into();
-        show["details"]["parent_model"] = v.from.clone().into();
-        if let Some(t) = &v.template {
-            show["model_info"]["tokenizer.chat_template"] = t.clone().into();
+        match got {
+            Ok((200, body)) => shown_as(s, serde_json::from_str(&body).unwrap_or_default(), v),
+            Ok((code, body)) => respond(s, code, "application/json", &body),
+            Err(e) => ollama_error(s, 503, &e),
         }
-        if let Some(l) = &v.license {
-            show["license"] = l.clone().into();
-        }
-        respond(s, 200, "application/json", &show.to_string());
     }
 
     /// The repos a pull or a delete works on, taken for it: false (and none taken) where another pull or delete works on one of them now.
@@ -3802,7 +3856,7 @@ impl Server {
         let missing = hub.missing(&remote, &wanted);
         if let Some(shown) = most.filter(|&shown| missing > shown) {
             let [now, shown] = [missing, shown].map(crate::ui::gb);
-            return Err((409, format!("{name} is a download of {now} by now, and {shown} were shown: look at it again, and say yes to that")));
+            return Err((409, format!("{name} is a {now} download now, and you were shown {shown}. Look at it again, then say yes.")));
         }
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
         let gb = crate::ui::gb;
@@ -3830,7 +3884,7 @@ impl Server {
             return Err((
                 507,
                 format!(
-                    "the disk holding {} has {} left, and {} are to be downloaded: free some space, or keep the models on another drive (HF_HOME)",
+                    "the disk holding {} has {} left, and the download needs {}: free up some space, or keep your models on another drive (HF_HOME)",
                     hub.cache().display(),
                     gb(f),
                     gb(missing)
@@ -3854,7 +3908,7 @@ impl Server {
                         (403, format!("{}. {}", r.what, r.fix))
                     }
                     e @ (crate::hub::HubError::Network(_) | crate::hub::HubError::Busy(_)) => {
-                        (502, format!("the download of {} stopped ({e}): pull it again, and it goes on where it stopped", remote.repo))
+                        (502, format!("the download of {} stopped ({e}): start it again, and it picks up where it left off", remote.repo))
                     }
                     crate::hub::HubError::Other(m) => (500, m),
                 })?;
@@ -4215,7 +4269,8 @@ impl Server {
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
                 let (t0, slept) = (Instant::now(), self.pool.status(&spec.arg) == "sleeping");
-                match self.pool.acquire(&spec) {
+                let window = from_a_window(&req) || serde_json::from_slice::<serde_json::Value>(&req.body).is_ok_and(|v| v["window"] == true);
+                match self.lease(&spec, Some(true), window) {
                     Ok(lease) => {
                         self.pool.release_with(lease, keep);
                         let body =
@@ -4243,19 +4298,15 @@ impl Server {
                 respond(&mut s, 200, "application/json", "{\"stopping\":true}");
                 self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            // (the background service: a window holds the models it works on, and no more than that)
+            ("POST", WINDOW) if self.windows.get().is_none() => self.held_by_a_window(&mut s),
             (method @ ("GET" | "POST"), WINDOW) => match self.windows.get() {
                 None => error(&mut s, 404, "this service is not one that glyd code started"),
                 Some(w) if method == "GET" => respond(&mut s, 200, "application/json", &w.json().to_string()),
                 Some(w) if !w.joined() => error(&mut s, 503, "the last window of glyd code has closed, and this service ends"),
                 Some(w) => {
                     respond_kept(&mut s, 200, "application/json", "{\"held\":true}", true);
-                    // (nothing more is said on it: it ends when the window does, killed or not)
-                    s.tcp().set_read_timeout(None).ok();
-                    let mut b = [0u8; 64];
-                    while match s.read(&mut b) {
-                        Ok(n) => n > 0,
-                        Err(e) => e.kind() == std::io::ErrorKind::Interrupted,
-                    } {}
+                    until_closed(&mut s);
                     w.left();
                 }
             },
@@ -4330,7 +4381,10 @@ impl Server {
                 if let (Some(v), "/api/show") = (&spec.variant, p) {
                     return self.show_variant(&mut s, &spec, v, autoload_of(query));
                 }
-                match self.pool.acquire_asked(&spec, autoload_of(query)) {
+                if let Some(said) = (p == "/api/show").then(|| self.show_of_files(&spec)).flatten() {
+                    return respond(&mut s, 200, "application/json", &said);
+                }
+                match self.lease(&spec, autoload_of(query), from_a_window(&req)) {
                     Ok(mut lease) => {
                         let sent = match &spec.variant {
                             Some(v) => with_body(&req, v.apply(p, &req.body)),
@@ -4363,7 +4417,7 @@ impl Server {
                     return match self
                         .models()
                         .spec(&name, &self.manifest, &local, &crate::config::ident)
-                        .and_then(|sp| self.pool.acquire_asked(&sp, autoload_of(query)))
+                        .and_then(|sp| self.lease(&sp, autoload_of(query), from_a_window(&req)))
                     {
                         Ok(lease) => {
                             self.pass(&mut s, &req, lease.port);
@@ -4517,7 +4571,7 @@ impl Screen {
         if v["do"] != "download" {
             return None;
         }
-        let Some(more) = more else { return Some(Err((404, "no model can be downloaded from here".into()))) };
+        let Some(more) = more else { return Some(Err((404, "Models can't be downloaded from here.".into()))) };
         let model = match more.wanted(body) {
             Ok(model) => model,
             Err(why) => return Some(Err((404, why))),
@@ -4525,7 +4579,7 @@ impl Screen {
         let now = more.bytes(&model);
         if now.is_none() || v["bytes"].as_u64() != now {
             let size = now.map_or("not known".to_string(), crate::ui::gb);
-            return Some(Err((409, format!("The size of {model} is {size} by now, which is not what was shown: look at it again, and say yes to that."))));
+            return Some(Err((409, format!("{model} is a {size} download now, which isn't what you were shown. Look at it again, then say yes."))));
         }
         let ticket = random_hex(32);
         let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
@@ -4546,24 +4600,26 @@ impl Screen {
     /// their answer to it (`keep`, `back`). While there is one, no setting is looked at or saved: a service that saves takes the whole file as it is.
     fn answer(&self, body: &[u8]) -> Option<Result<serde_json::Value, String>> {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        // (the tool servers are in Glyd Code's own settings: no service has a part in them)
+        if let Some(said) = crate::code::tool_servers::answer(&v, &crate::code::tool_servers::folder()) {
+            return Some(said);
+        }
         let change = self.kept.as_ref().and_then(|k| k.look());
         let kept = self.kept.as_ref();
         Some(match (v["do"].as_str().unwrap_or(""), change) {
             ("file", None) => Ok(serde_json::json!({"object": "glyd.settings.file", "changed": false})),
             ("file", Some(c)) => {
                 let (title, text) = c.words(&kept.map_or(String::new(), |k| crate::os::tilde(k.path())));
-                let keep = serde_json::json!({"when": "keep", "label": "Keep it"});
+                let keep = serde_json::json!({"when": "keep", "label": "Keep the changes"});
                 // (with no earlier state there is none to put back)
-                let ways = if c.first { vec![keep] } else { vec![serde_json::json!({"when": "back", "label": "Put it back"}), keep] };
+                let ways = if c.first { vec![keep] } else { vec![serde_json::json!({"when": "back", "label": "Undo the changes"}), keep] };
                 Ok(
                     serde_json::json!({"object": "glyd.settings.file", "changed": true, "title": title, "text": text, "lines": c.short(), "sum": c.sum, "ways": ways}),
                 )
             }
-            ("keep", _) => {
-                kept.map_or(Ok(()), |k| k.keep(v["sum"].as_str().unwrap_or(""))).map(|()| serde_json::json!({"words": "The settings file is kept as it is."}))
-            }
-            ("back", _) => kept.map_or(Ok(()), |k| k.put_back()).map(|()| serde_json::json!({"words": "That change is out of the settings file."})),
-            ("check" | "save", Some(_)) => Err("The settings file has a change that you have not answered for: say first whether to keep it.".into()),
+            ("keep", _) => kept.map_or(Ok(()), |k| k.keep(v["sum"].as_str().unwrap_or(""))).map(|()| serde_json::json!({"words": "The changes are kept."})),
+            ("back", _) => kept.map_or(Ok(()), |k| k.put_back()).map(|()| serde_json::json!({"words": "The changes are undone."})),
+            ("check" | "save", Some(_)) => Err("Your settings file has a change you haven't decided on yet. Choose whether to keep it first.".into()),
             _ => return None,
         })
     }
@@ -4586,21 +4642,276 @@ pub(crate) fn answer_all(l: &TcpListener, code: u16, why: &str) {
     }
 }
 
-/// Where a `Way` leads: the server's port and role, and the key it asks for, if any.
+/// The server behind a `Way`. The port that the way's program knows is always the same; what stands behind it may be another, where the one that was there has ended.
+pub(crate) struct Behind {
+    port: std::sync::atomic::AtomicU16,
+    /// What starts another in its place (`Behind::or`): one at a time, the requests that find nothing wait for it.
+    again: Option<Again>,
+    turn: Mutex<()>,
+    /// The connection by which this window holds the background service, with that service's port (`held_for_a_window`). One that was started again is held again.
+    held: Mutex<Option<(u16, TcpStream)>>,
+    /// The port of the window's own service, for as long as that is what stands here, and how the window moves from it to the background service.
+    own: Option<(u16, Moves)>,
+    gate: Gate,
+    /// The model that is moving, once neither has it for sure.
+    moves: Mutex<Option<String>>,
+    /// The downloads on their way: they end with the service that has them.
+    pulls: std::sync::atomic::AtomicUsize,
+}
+
+/// Moves the model from the window's own service to the background service: the port and the hold of that one, where the model is there now. Err: why not, for the person; the window's own
+/// has it then. (Nothing: there is no background service to move to, and nothing to say of it.) It is given what takes the model's name, which it says before the own one lets go of it.
+pub(crate) type Moves = Box<dyn Fn(&dyn Fn(&str)) -> Result<(u16, TcpStream), String> + Send + Sync>;
+
+/// The requests for the model on their way: while it moves none begins, and it moves once those that had begun are answered.
+#[derive(Default)]
+struct Gate {
+    /// How many are on their way, and whether it is shut.
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Through it, once it is open: it counts for as long as what this gives is there.
+    fn enter(&self) -> Through<'_> {
+        let mut s = self.changed.wait_while(self.lock(), |s| s.1).unwrap_or_else(|e| e.into_inner());
+        s.0 += 1;
+        Through { gate: self, shuts: false }
+    }
+
+    /// Through it where it is open. None: it is shut.
+    fn pass(&self) -> Option<Through<'_>> {
+        let mut s = self.lock();
+        (!s.1).then(|| {
+            s.0 += 1;
+            Through { gate: self, shuts: false }
+        })
+    }
+
+    /// It is shut for as long as what this gives is there, from when nobody is on the way any more.
+    fn shut(&self) -> Through<'_> {
+        let mut s = self.changed.wait_while(self.lock(), |s| s.1).unwrap_or_else(|e| e.into_inner());
+        s.1 = true;
+        drop(self.changed.wait_while(s, |s| s.0 > 0).unwrap_or_else(|e| e.into_inner()));
+        Through { gate: self, shuts: true }
+    }
+}
+
+/// One more, for as long as this is there.
+struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn of(n: &'a std::sync::atomic::AtomicUsize) -> Counted<'a> {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct Through<'a> {
+    gate: &'a Gate,
+    shuts: bool,
+}
+
+impl Drop for Through<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.lock();
+        match self.shuts {
+            true => s.1 = false,
+            false => s.0 -= 1,
+        }
+        self.gate.changed.notify_all();
+    }
+}
+
+/// Starts a server, and says its port. Err: why there is none.
+pub(crate) type Again = Box<dyn Fn() -> Result<u16, String> + Send + Sync>;
+
+/// How long a service that has ended is waited for: one that is started again, by an update or by hand, is back within this.
+const BACK_SOON: Duration = Duration::from_secs(8);
+
+impl Behind {
+    /// The one on `port`, and none in its place.
+    pub(crate) fn at(port: u16) -> Arc<Behind> {
+        Arc::new(Behind {
+            port: port.into(),
+            again: None,
+            turn: Mutex::default(),
+            held: Mutex::default(),
+            own: None,
+            gate: Gate::default(),
+            moves: Mutex::default(),
+            pulls: 0.into(),
+        })
+    }
+
+    /// The one on `port`, or what `again` starts where that has ended. `held`: the connection by which the window holds it, where it is the background service.
+    pub(crate) fn or(port: u16, held: Option<TcpStream>, again: Again) -> Arc<Behind> {
+        let held = Mutex::new(held.map(|h| (port, h)));
+        Arc::new(Behind {
+            port: port.into(),
+            again: Some(again),
+            turn: Mutex::default(),
+            held,
+            own: None,
+            gate: Gate::default(),
+            moves: Mutex::default(),
+            pulls: 0.into(),
+        })
+    }
+
+    /// The window's own on `port`, which it can move from (`Behind::over`); once it has, `again` starts another where the background service has ended.
+    pub(crate) fn own(port: u16, moves: Moves, again: Again) -> Arc<Behind> {
+        let (held, own) = (Mutex::default(), Some((port, moves)));
+        Arc::new(Behind {
+            port: port.into(),
+            again: Some(again),
+            turn: Mutex::default(),
+            held,
+            own,
+            gate: Gate::default(),
+            moves: Mutex::default(),
+            pulls: 0.into(),
+        })
+    }
+
+    /// Whether this window is on a service of its own that it can go over from.
+    fn can_go(&self) -> bool {
+        self.own.as_ref().is_some_and(|(own, _)| *own == self.port())
+    }
+
+    /// Over to the background service, which the person turned on from this window: the answers that are being written end where they began, and what is asked meanwhile waits. None: the
+    /// window is not on a service of its own. Err: why it stays there.
+    fn over(&self) -> Option<Result<(), String>> {
+        let (own, moves) = self.own.as_ref()?;
+        let _one = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.port() != *own {
+            return None;
+        }
+        if self.pulls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Some(Err("a model is still downloading".into()));
+        }
+        let _shut = self.gate.shut();
+        let moving = |name: Option<&str>| *self.moves.lock().unwrap_or_else(|e| e.into_inner()) = name.map(str::to_string);
+        let how = moves(&|name| moving(Some(name))).map(|(port, held)| {
+            *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((port, held));
+            self.port.store(port, std::sync::atomic::Ordering::SeqCst);
+        });
+        moving(None);
+        Some(how)
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `reach`, with the background service held by this window: before a request goes to it, for that loads the model as a window needs it.
+    fn conn(&self, secret: &str, role: Role, key: Option<&str>) -> Result<(TcpStream, u16), String> {
+        let (s, port) = self.reach(secret, role)?;
+        if let Some((_, held)) = self.held.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(p, _)| *p == port) {
+            if closed(held) {
+                // (a service that will not be held answers all the same)
+                if let Ok(new) = held_for_a_window(port, secret, key) {
+                    *held = new;
+                }
+            }
+        }
+        Ok((s, port))
+    }
+
+    /// A connection on which the server proved `secret`, with its port. Where it has ended it is given a moment to come back, and then another is started. Err: why there is none.
+    fn reach(&self, secret: &str, role: Role) -> Result<(TcpStream, u16), String> {
+        let port = self.port();
+        let to = |p: u16| proved_conn(("127.0.0.1", p), secret, role);
+        let why = match to(port) {
+            Ok(s) => return Ok((s, port)),
+            Err(e) => e,
+        };
+        let words = |e: NotSent, port: u16| format!("the model does not answer: {}", e.words("Glyd's server", port));
+        // (one that takes the connection and is slow to say who it is has not ended)
+        let ended = match &why {
+            NotSent::Silent(_) => TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), CHALLENGE_TIME).is_err(),
+            NotSent::Unproved | NotSent::Closed | NotSent::Older => true,
+            NotSent::Failed(_) => false,
+        };
+        // (the window's own service is no other's to replace: it ends with the window alone)
+        let own = self.own.as_ref().is_some_and(|(own, _)| *own == port);
+        let Some(again) = self.again.as_ref().filter(|_| ended && !own) else { return Err(words(why, port)) };
+        let _one = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // (another request may have seen to it meanwhile)
+        let until = Instant::now() + BACK_SOON;
+        loop {
+            let now = self.port();
+            if let Ok(s) = to(now) {
+                return Ok((s, now));
+            }
+            if now != port || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let new = again()?;
+        self.port.store(new, std::sync::atomic::Ordering::SeqCst);
+        to(new).map(|s| (s, new)).map_err(|e| words(e, new))
+    }
+}
+
+/// Whether the other end of `s`, on which nothing is said, has closed it.
+pub(crate) fn closed(s: &TcpStream) -> bool {
+    let _ = s.set_nonblocking(true);
+    match s.peek(&mut [0u8; 1]) {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Where a `Way` leads: the server and its role, and the key it asks for, if any.
 struct Towards {
-    port: u16,
+    behind: Arc<Behind>,
     role: Role,
     secret: String,
     key: Option<String>,
     own: Option<String>,
     more: Option<Arc<dyn More>>,
     screen: Option<Screen>,
+    /// The person has turned the background service on from this window, and that is not over yet.
+    turned_on: std::sync::atomic::AtomicBool,
+    /// The window goes over to it: what the service said of the mend, and once that is over how it came out.
+    moving: Mutex<Option<(serde_json::Value, Arc<Mutex<Option<Moved>>>)>>,
 }
 
+/// How `Behind::over` came out.
+type Moved = Option<Result<(), String>>;
+
+/// What the person reads while the window goes over.
+const GOES_OVER: &str = "Moving your model over. Glyd Code finishes the answer it's writing, then the model loads again";
+
 impl Way {
-    /// (`more`: a service's alone, which has a model once it is downloaded; `screen`: its program has one, for a person, with the settings file that is held for them)
-    pub(crate) fn open(
+    /// (a server that stays where it is)
+    #[cfg(test)]
+    fn open(
         port: u16,
+        role: Role,
+        secret: &str,
+        key: Option<&str>,
+        more: Option<Arc<dyn More>>,
+        screen: Option<Option<Arc<crate::own_settings::Kept>>>,
+    ) -> std::io::Result<Way> {
+        Way::to(Behind::at(port), role, secret, key, more, screen)
+    }
+
+    /// (`more`: a service's alone, which has a model once it is downloaded; `screen`: its program has one, for a person, with the settings file that is held for them)
+    pub(crate) fn to(
+        behind: Arc<Behind>,
         role: Role,
         secret: &str,
         key: Option<&str>,
@@ -4610,7 +4921,17 @@ impl Way {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
         let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept, chosen: Mutex::default() });
-        let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
+        let to = Arc::new(Towards {
+            behind,
+            role,
+            secret: secret.into(),
+            key: key.map(str::to_string),
+            own: Some(own.clone()),
+            more,
+            screen,
+            turned_on: false.into(),
+            moving: Mutex::default(),
+        });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
             match l.accept() {
@@ -4631,9 +4952,14 @@ impl Towards {
     /// A request of the screen's to the service's settings, signed here. A change is made to the state of the file that the person knows, and is known once it is made.
     fn saved_here(&self, client: &mut Stream, body: &[u8], kept: &crate::own_settings::Kept) {
         let mut v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if let Some(said) = self.how_far(&v) {
+            return respond(client, 200, "application/json", &said.to_string());
+        }
         if let Some(o) = v.as_object_mut() {
             o.insert("known".into(), kept.known_sum().into());
             o.insert("of".into(), kept.path().display().to_string().into());
+            // (what a person is told before they turn the background service on: whether this window goes over to it)
+            o.insert("moves".into(), self.behind.can_go().into());
         }
         // (until its answer is here, and the change with it known; no longer than the program waits for it)
         // (a choice of what `glyd tune` found is written by that, as long as it takes; a look at how far it is changes nothing)
@@ -4648,13 +4974,21 @@ impl Towards {
                 kept.changing(left)
             }
         });
-        let body = v.to_string();
-        let auth = control_auth(&self.secret, self.port, "POST", SETTINGS, &body, now_secs());
-        let to = ("127.0.0.1", self.port);
+        let (body, asked) = (v.to_string(), v);
+        let port = match self.behind.conn(&self.secret, self.role, self.key.as_deref()) {
+            Ok((_, port)) => port,
+            Err(why) => return error(client, 502, &why),
+        };
+        let auth = control_auth(&self.secret, port, "POST", SETTINGS, &body, now_secs());
+        let to = ("127.0.0.1", port);
         let said = send_proved(to, &self.secret, self.role, "POST", SETTINGS, Some(&body), self.key.as_deref(), Some(&auth), Duration::from_secs(900));
         match said {
             Ok((code, text)) => {
                 let mut v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                if code == 200 && v["object"] == "glyd.mend" {
+                    self.goes_over(&asked, &mut v);
+                    return respond(client, 200, "application/json", &v.to_string());
+                }
                 if code != 200 || v["object"] != "glyd.settings.saved" {
                     return respond(client, code, "application/json", &text);
                 }
@@ -4663,8 +4997,74 @@ impl Towards {
                 }
                 respond(client, 200, "application/json", &v.to_string())
             }
-            Err(e) => error(client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", self.port))),
+            Err(e) => error(client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", port))),
         }
+    }
+
+    /// `said` is the service's answer to `asked`, a mend of the person's screen. Where that has turned the background service on, this window goes over to it: that begins here, the mend is
+    /// said to be at work until it is over (`how_far`), and nothing is asked twice.
+    fn goes_over(&self, asked: &serde_json::Value, said: &mut serde_json::Value) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let turns_on = asked["mend"] == "start" || asked["mend"] == "login" && asked["on"] == true;
+        if turns_on && !asked["yes"].is_null() && said["ask"] != true {
+            self.turned_on.store(true, SeqCst);
+        }
+        if said["running"] == true || !self.turned_on.swap(false, SeqCst) || said["done"] != true || self.behind.own.is_none() {
+            return;
+        }
+        let (out, behind) = (Arc::new(Mutex::new(None)), self.behind.clone());
+        let to = out.clone();
+        let goes = std::thread::Builder::new().name("over".into()).spawn(move || {
+            let how = behind.over();
+            *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(how);
+        });
+        if goes.is_ok() {
+            *self.moving.lock().unwrap_or_else(|e| e.into_inner()) = Some((said.clone(), out));
+            (said["running"], said["done"], said["words"]) = (true.into(), false.into(), serde_json::json!([GOES_OVER]));
+        }
+    }
+
+    /// The answer to `GET /v1/models` while the model moves: what the window's own service lists, with the model on its way. (A screen looks every few seconds: one that waited for its answer
+    /// would say that Glyd is not responding, and one that read "loaded" would ask on.)
+    fn list_while_it_moves(&self) -> serde_json::Value {
+        let to = ("127.0.0.1", self.behind.port());
+        let said = send_proved(to, &self.secret, self.role, "GET", "/v1/models", None, self.key.as_deref(), None, Duration::from_secs(2));
+        let list = said.ok().filter(|(code, _)| *code == 200).and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok());
+        let mut list = list.filter(|v| v["data"].is_array()).unwrap_or_else(|| serde_json::json!({"object": "list", "data": []}));
+        let moves = self.behind.moves.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let all = list["data"].as_array_mut().expect("a list has its models");
+        for m in all.iter_mut().filter(|m| m["status"] == "loaded" || moves.as_deref().is_some_and(|n| m["id"] == n)) {
+            m["status"] = "loading".into();
+        }
+        // (a level that the service packed itself is listed only while it is in memory)
+        if let Some(name) = moves.filter(|n| !all.iter().any(|m| m["id"] == n.as_str())) {
+            all.push(serde_json::json!({"id": name, "object": "model", "owned_by": "glyd", "status": "loading"}));
+        }
+        list
+    }
+
+    /// How far the mend is, where that is this window's own to say: it goes over to the background service. None: it does not.
+    fn how_far(&self, asked: &serde_json::Value) -> Option<serde_json::Value> {
+        if asked["do"] != "mend" || !asked["mend"].is_null() {
+            return None;
+        }
+        let mut moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        let (said, out) = moving.as_ref()?;
+        let mut v = said.clone();
+        let Some(how) = out.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            (v["running"], v["done"], v["words"]) = (true.into(), false.into(), serde_json::json!([GOES_OVER]));
+            return Some(v);
+        };
+        let words = match how {
+            Some(Ok(())) => "Glyd Code uses it too now.".to_string(),
+            Some(Err(why)) if !why.is_empty() => format!("Glyd Code keeps its own copy of the model for now: {}.", why.trim_end_matches('.')),
+            _ => String::new(),
+        };
+        if let Some(l) = v["words"].as_array_mut().filter(|_| !words.is_empty()) {
+            l.push(words.into());
+        }
+        *moving = None;
+        Some(v)
     }
 
     /// One request from `client` and its answer, as it comes. The server is told at once where the client leaves.
@@ -4677,6 +5077,8 @@ impl Towards {
             return error(&mut client, 401, "this address is for the program that glyd code opened, and the request has not its key");
         }
         let mut lines = self.key.as_ref().map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
+        // (a request that manages the service is signed for the port it goes to, which is known once there is a connection)
+        let mut signed = false;
         let path = req.path.split('?').next().unwrap_or("").to_string();
         let offered = self.screen.as_ref().is_some_and(|s| s.offered.swap(false, std::sync::atomic::Ordering::SeqCst));
         if path == SCREEN {
@@ -4704,16 +5106,24 @@ impl Towards {
                 None => {}
             }
             if !matches!(self.role, Role::Service) {
-                let why = "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.";
+                let asked: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let why = match asked["do"].as_str() {
+                    Some("tools" | "connect" | "disconnect" | "works") => {
+                        "This model runs in a server of its own (glyd serve), so other apps can't be connected from here. Use glyd connect in a terminal."
+                    }
+                    Some("health" | "mend" | "logs") => {
+                        "This model runs in a server of its own (glyd serve), which does not look after the rest: glyd doctor says in a terminal how this computer stands."
+                    }
+                    _ => "This model runs in a server of its own (glyd serve), which reads its settings when it starts. Change them with glyd config set, and start it again.",
+                };
                 return error(&mut client, 409, why);
             }
             if let Some(kept) = self.screen.as_ref().and_then(|s| s.kept.as_ref()) {
                 return self.saved_here(&mut client, &req.body, kept);
             }
             // (signed here, as below: the program has not the account's secret)
-            req.path = path;
-            let auth = control_auth(&self.secret, self.port, "POST", &req.path, &String::from_utf8_lossy(&req.body), now_secs());
-            lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
+            req.path = path.clone();
+            signed = true;
         }
         if let Some(more) = self.more.as_ref().filter(|_| req.path == MORE) {
             if req.method != "POST" {
@@ -4734,22 +5144,41 @@ impl Towards {
             if let Some(ticket) = asked["ticket"].as_str() {
                 match self.screen.as_ref().and_then(|s| s.takes(ticket, body["model"].as_str().unwrap_or(""))) {
                     Some(bytes) => body["chosen"] = bytes.into(),
-                    None => return error(&mut client, 403, "this download is not one that was said yes to just now: choose it again"),
+                    None => return error(&mut client, 403, "This download wasn't one you just said yes to. Choose it again."),
                 }
             }
-            let body = body.to_string();
             req.path = "/v1/glyd/pull".into();
-            let auth = control_auth(&self.secret, self.port, "POST", &req.path, &body, now_secs());
-            lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
-            req.body = body.into_bytes();
+            req.body = body.to_string().into_bytes();
+            signed = true;
         }
-        let up = proved_conn(("127.0.0.1", self.port), &self.secret, self.role);
-        let mut up = match up {
-            Ok(up) => up,
-            Err(e) => return error(&mut client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", self.port))),
+        // (it waits where the model is moving, and the model does not move before this has its answer)
+        // (a download does not hold it back: with one on its way it does not move at all)
+        let pulls = (req.path == "/v1/glyd/pull").then(|| Counted::of(&self.behind.pulls));
+        // (nor does the speed of the answer that is being written, which loads nothing)
+        let speed = path == "/v1/glyd/status" && autoload_of(req.path.split_once('?').map_or("", |(_, q)| q)) == Some(false);
+        let lists = req.method == "GET" && path == "/v1/models";
+        let through = match pulls.is_some() || speed {
+            true => None,
+            false if lists => self.behind.gate.pass(),
+            false => Some(self.behind.gate.enter()),
         };
-        if write_on(&mut up, &req, self.port, &lines, &["authorization", "x-glyd-auth", SCREEN_KEY]).is_err() {
-            return error(&mut client, 502, &format!("the model does not answer: Glyd's server on port {} closed the connection", self.port));
+        if lists && through.is_none() {
+            return respond(&mut client, 200, "application/json", &self.list_while_it_moves().to_string());
+        }
+        let (mut up, port) = match self.behind.conn(&self.secret, self.role, self.key.as_deref()) {
+            Ok(up) => up,
+            Err(why) => return error(&mut client, 502, &why),
+        };
+        if signed {
+            let auth = control_auth(&self.secret, port, "POST", &req.path, &String::from_utf8_lossy(&req.body), now_secs());
+            lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
+        }
+        // (the background service holds the model for as long as this window is open)
+        if matches!(self.role, Role::Service) {
+            lines.push_str(&format!("{FROM_A_WINDOW}: 1\r\n"));
+        }
+        if write_on(&mut up, &req, port, &lines, &["authorization", "x-glyd-auth", SCREEN_KEY, FROM_A_WINDOW]).is_err() {
+            return error(&mut client, 502, &format!("the model does not answer: Glyd's server on port {port} closed the connection"));
         }
         let gone = client.tcp().try_clone().and_then(|c| Ok((c, up.try_clone()?)));
         if let Ok((mut c, up)) = gone {
@@ -4764,6 +5193,38 @@ impl Towards {
         pour(&mut up, &mut client);
         let _ = client.tcp().shutdown(Shutdown::Both);
     }
+}
+
+/// The header that a window of Glyd Code puts on its requests to the background service (`Towards`): the model is one that it works on. Without an open window it says nothing.
+pub(crate) const FROM_A_WINDOW: &str = "x-glyd-window";
+
+fn from_a_window(req: &Request) -> bool {
+    req.header(FROM_A_WINDOW).is_some()
+}
+
+/// The base's `/api/show` as the variant `v`'s.
+fn shown_as(s: &mut Stream, mut show: serde_json::Value, v: &crate::variant::Variant) {
+    show["modelfile"] = v.modelfile().into();
+    show["parameters"] = v.parameters_text().into();
+    show["system"] = v.system.clone().into();
+    show["details"]["parent_model"] = v.from.clone().into();
+    if let Some(t) = &v.template {
+        show["model_info"]["tokenizer.chat_template"] = t.clone().into();
+    }
+    if let Some(l) = &v.license {
+        show["license"] = l.clone().into();
+    }
+    respond(s, 200, "application/json", &show.to_string());
+}
+
+/// Waits until the other end of `s` closes it. (Nothing more is said on it: it ends when the program there does, killed or not.)
+fn until_closed(s: &mut Stream) {
+    s.tcp().set_read_timeout(None).ok();
+    let mut b = [0u8; 64];
+    while match s.read(&mut b) {
+        Ok(n) => n > 0,
+        Err(e) => e.kind() == std::io::ErrorKind::Interrupted,
+    } {}
 }
 
 fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
@@ -5184,6 +5645,8 @@ fn serve_with(
         models: std::sync::RwLock::new(Arc::new(models)),
         saving: Mutex::default(),
         trying: Mutex::default(),
+        health: Mutex::default(),
+        connecting: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),
@@ -5278,8 +5741,20 @@ pub(crate) fn port_of(a: &Args) -> Result<u16, String> {
     }
 }
 
+/// Why the words `pos` of a `glyd service` are refused in a shell of the agent's, where `key` is what the environment has for it: they change what runs in the background, or
+/// what starts at login. None: they look at it alone, or this is no such shell.
+fn agents(pos: &[String], key: Option<std::ffi::OsString>) -> Option<String> {
+    let word = pos.get(1)?.as_str();
+    let changes = matches!(word, "install" | "uninstall" | "start" | "stop" | "restart") || word == "login" && pos.len() > 2;
+    changes.then(|| crate::cmdtable::for_the_person(&format!("glyd service {word}"), key)).flatten()
+}
+
 /// `glyd service [--port N] [--host H] [--keep-alive 5m|never] [--max-loaded N] [--context N] [--users N]`: the service, in the foreground (what the user unit runs).
 pub fn run(a: &Args) -> i32 {
+    if let Some(why) = agents(&a.pos, std::env::var_os(crate::code::WAY_KEY)) {
+        eprintln!("{why}");
+        return 1;
+    }
     // (an `install`, `uninstall`, `status` or `stop` is a word after the command)
     match a.pos.get(1).map(String::as_str) {
         Some("install") => return install(a),
@@ -5413,12 +5888,18 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    let agents: Arc<for_agents::Agents> = Arc::default();
     let launcher: Box<dyn Launcher> = match for_agent {
         true => Box::new(crate::code::ForAgent::new(stop_grace)),
-        false => Box::new(Processes { stop: stop_grace, held: false, degrade: None }),
+        false => {
+            // (they end with this service however it ends: one that was killed left them behind, with the memory of the graphics card)
+            let plain = Processes { stop: stop_grace, held: true, degrade: None };
+            Box::new(for_agents::ByWho { plain: Box::new(plain), agent: Box::new(crate::code::ForAgent::new(stop_grace)), agents: agents.clone() })
+        }
     };
     let pool = Pool::new(launcher, Box::new(NvidiaSmi), Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout })
-        .with_sleep(sleep_memory);
+        .with_sleep(sleep_memory)
+        .with_agents(agents);
     let secret = match ensure_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -6704,7 +7185,7 @@ fn login(a: &Args) -> i32 {
 }
 
 /// Whether the installed service starts at login; None where it is not installed.
-fn at_login() -> Option<bool> {
+pub(crate) fn at_login() -> Option<bool> {
     if !installed() {
         return None;
     }
@@ -9488,7 +9969,9 @@ pub(crate) mod tests {
         let (addr, sv) = live_service(&Fakes::new(), None, None, true);
         let port = addr.port();
         let join = || held_for_a_window(port, SECRET, None);
-        assert!(matches!(join(), Err(NotSent::Failed(why)) if why.contains("glyd code")), "a service that glyd code did not start has no windows");
+        // (the background service is held for its models alone: it has no windows that it ends with)
+        assert_eq!((http(addr, "POST", WINDOW, &[], "{}").0, http(addr, "GET", WINDOW, &[], "").0), (403, 404));
+        drop(join().unwrap());
         let ends = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let windows = crate::code::Windows::new(ends.clone());
         let _ = sv.windows.set(windows.clone());
@@ -9781,11 +10264,11 @@ pub(crate) mod tests {
         is_off(post(MORE, "", serde_json::json!({"model": model, "chosen": whole})));
         is_off(post(MORE, &key, serde_json::json!({"model": model})));
         let (code, why) = begin("a guess");
-        assert!(code == 403 && why.contains("choose it again"), "{why}");
+        assert!(code == 403 && why.contains("Choose it again"), "{why}");
         // the yes itself is said on the screen alone, for a model of the list and the size that was shown
         assert_eq!((yes("", model, whole).0, yes(&way.key, model, whole).0, yes(&key, "org/another", whole).0), (403, 403, 404));
         let (code, why) = yes(&key, model, whole - 1);
-        assert!(code == 409 && why.contains("not what was shown"), "{why}");
+        assert!(code == 409 && why.contains("isn't what you were shown"), "{why}");
         assert!(nothing());
         // said yes to: fetched, and that was it
         let one = ticket(whole);
@@ -10786,6 +11269,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod way_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver};
 
     /// A `glyd serve` of the account that has `secret`: it proves itself on each connection, and gives the connection and its request to `then`. Its port, and what it
@@ -10861,6 +11345,222 @@ mod way_tests {
         assert!(!asked.lock().unwrap()[0].contains("Authorization"), "{:?}", asked.lock().unwrap());
     }
 
+    /// `body` posted to `path` of the way, with the key `screen` of its screen: the whole answer.
+    fn to(way: &Way, path: &str, screen: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {}\r\nX-Glyd-Screen: {screen}\r\n", way.key);
+        s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        text_of(s)
+    }
+
+    /// A service of the account that proves itself on `l`, from `begins` on, answers a request by its own `name`, and writes down whether each was signed for it.
+    fn serves(l: TcpListener, name: &'static str, begins: Instant) -> Arc<Mutex<Vec<String>>> {
+        serves_when(l, name, begins, Arc::new(true.into()))
+    }
+
+    /// `serves`, with each answer once `go` says so.
+    fn serves_when(l: TcpListener, name: &'static str, begins: Instant, go: Arc<std::sync::atomic::AtomicBool>) -> Arc<Mutex<Vec<String>>> {
+        let (port, asked) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(Vec::new())));
+        let all = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (all, go) = (all.clone(), go.clone());
+                std::thread::spawn(move || {
+                    let mut s = Stream::Plain(s);
+                    while let Ok(req) = read_request(&mut s, &crate::server::Times::default()) {
+                        if let Some(c) = req.path.split_once('?').and_then(|(_, q)| challenge_of(q)) {
+                            let secret = if Instant::now() < begins { "another's" } else { "mine" };
+                            let body = format!("{{\"proof\":\"{}\"}}", proof_of(Role::Service, secret, "127.0.0.1".parse().unwrap(), port, c));
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len());
+                            s.write_all((head + &body).as_bytes()).unwrap();
+                            continue;
+                        }
+                        let signed = mac_ok("mine", port, &req.method, &req.path, &req.body, req.header("x-glyd-auth"));
+                        all.lock().unwrap().push(format!("{} {signed} {}", req.path, req.header(FROM_A_WINDOW).is_some()));
+                        if req.path == WINDOW {
+                            respond_kept(&mut s, 200, "application/json", "{\"held\":true}", true);
+                            return until_closed(&mut s);
+                        }
+                        while !go.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        return s.write_all(&[OK, name.as_bytes()].concat()).unwrap();
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// The service behind a window ends: the next request finds one of the window's own, which is started once however many ask, and the address that the agent knows stays. What manages
+    /// the service is signed for the one that it goes to.
+    #[test]
+    fn a_way_goes_on_with_another_service_where_its_own_has_ended() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let new = Arc::new(Mutex::new(Vec::new()));
+        let (n, all) = (starts.clone(), new.clone());
+        let again: Again = Box::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            all.lock().unwrap().push(serves(l, "the new one", Instant::now()));
+            Ok(port)
+        });
+        // (port 1: nobody listens there, and the system gives it to no other test)
+        let behind = Behind::or(1, None, again);
+        let way = Way::to(behind.clone(), Role::Service, "mine", None, None, Some(None)).unwrap();
+        let key = {
+            let said = to(&way, SCREEN, "", "{}");
+            serde_json::from_str::<serde_json::Value>(said.split("\r\n\r\n").nth(1).unwrap()).unwrap()["key"].as_str().unwrap().to_string()
+        };
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the new one")));
+            }
+        });
+        assert!(t0.elapsed() >= BACK_SOON && starts.load(Ordering::SeqCst) == 1, "it is waited for first, and one is started");
+        assert!(behind.port() != 1);
+        // (the next one goes there at once)
+        let t0 = Instant::now();
+        assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the new one") && t0.elapsed() < Duration::from_secs(3));
+        assert!(to(&way, SETTINGS, &key, "{\"do\":\"show\"}").ends_with("the new one"));
+        let asked = new.lock().unwrap()[0].lock().unwrap().clone();
+        assert_eq!(asked.len(), 5);
+        assert!(asked[..4].iter().all(|a| a == "/v1/chat/completions?x=1 false true") && asked[4] == format!("{SETTINGS} true true"), "{asked:?}");
+    }
+
+    /// One that is back in a moment, as after an update, is the one that is gone on with; and one that is only slow has not ended.
+    #[test]
+    fn a_service_that_comes_back_or_is_slow_is_not_replaced() {
+        let none = || -> Again { Box::new(|| panic!("another one was started")) };
+        // (its port is another program's until it is back)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        serves(l, "the same one", Instant::now() + Duration::from_millis(1200));
+        let way = Way::to(Behind::or(port, None, none()), Role::Service, "mine", None, None, None).unwrap();
+        assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the same one"));
+        // (it takes the connection and says nothing)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let way = Way::to(Behind::or(l.local_addr().unwrap().port(), None, none()), Role::Service, "mine", None, None, None).unwrap();
+        assert!(text_of(ask(&way, &way.key, b"words")).starts_with("HTTP/1.1 502 "));
+    }
+
+    /// A background service that was started again between two messages is held again before the next one goes to it, and once.
+    #[test]
+    fn a_service_that_was_started_again_is_held_again_before_the_request() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let asked = serves(l, "it", Instant::now());
+        // (the hold of the one that was there before: its other end is gone)
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = TcpStream::connect(gone.local_addr().unwrap()).unwrap();
+        drop(gone.accept().unwrap());
+        let way = Way::to(Behind::or(port, Some(held), Box::new(|| panic!("another one was started"))), Role::Service, "mine", None, None, None).unwrap();
+        for _ in 0..2 {
+            assert!(text_of(ask(&way, &way.key, b"words")).ends_with("it"));
+        }
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|a| a.starts_with(WINDOW)).count(), 1, "{asked:?}");
+        assert!(asked[0] == format!("{WINDOW} true false"), "{asked:?}");
+    }
+
+    /// A window goes over from its own service to the background one: what is on its way there ends there, what comes meanwhile waits and goes to the other, at the same address; it goes over
+    /// once, and with the hold of the new one.
+    #[test]
+    fn a_window_goes_over_between_two_answers() {
+        // (its own service answers a request once it is told to)
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old = l.local_addr().unwrap().port();
+        let slow = serves_when(l, "the old one", Instant::now(), go.clone());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let new = l.local_addr().unwrap().port();
+        let asked = serves(l, "the new one", Instant::now());
+        let (moves, done) = (Arc::new(AtomicUsize::new(0)), slow.clone());
+        let n = moves.clone();
+        let looked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = looked.clone();
+        let behind = Behind::own(
+            old,
+            Box::new(move |moves: &dyn Fn(&str)| {
+                n.fetch_add(1, Ordering::SeqCst);
+                let asked = done.lock().unwrap().iter().filter(|a| !a.starts_with("/v1/models")).count();
+                assert_eq!(asked, 1, "the answer that was on its way has ended, and none has begun since");
+                moves("org/m");
+                let t0 = Instant::now();
+                while !seen.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                held_for_a_window(new, "mine", None).map(|h| (new, h)).map_err(|e| e.words("it", new))
+            }),
+            Box::new(|| panic!("another one was started")),
+        );
+        let way = Way::to(behind.clone(), Role::Service, "mine", None, None, None).unwrap();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| text_of(ask(&way, &way.key, b"words")));
+            while slow.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let over = s.spawn(|| behind.over());
+            std::thread::sleep(Duration::from_millis(200));
+            let second = s.spawn(|| text_of(ask(&way, &way.key, b"words")));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!over.is_finished() && !second.is_finished() && moves.load(Ordering::SeqCst) == 0, "it waits for the answer that is being written");
+            // (a look at the list does not wait, neither for that answer nor for the model)
+            let list = || {
+                let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                s.write_all(format!("GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", way.key).as_bytes())
+                    .unwrap();
+                let mut said = String::new();
+                s.read_to_string(&mut said).unwrap();
+                serde_json::from_str::<serde_json::Value>(said.split_once("\r\n\r\n").unwrap().1).unwrap()
+            };
+            assert_eq!(list()["object"], "list");
+            go.store(true, Ordering::SeqCst);
+            assert!(first.join().unwrap().ends_with("the old one"));
+            let until = Instant::now() + Duration::from_secs(20);
+            while list()["data"][0]["status"] != "loading" {
+                assert!(Instant::now() < until, "{}", list());
+            }
+            assert_eq!(list()["data"][0]["id"], "org/m");
+            looked.store(true, Ordering::SeqCst);
+            assert_eq!(over.join().unwrap(), Some(Ok(())));
+            assert!(second.join().unwrap().ends_with("the new one"));
+        });
+        assert_eq!((behind.port(), behind.can_go(), behind.over(), moves.load(Ordering::SeqCst)), (new, false, None, 1));
+        assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with(WINDOW)).count(), 1);
+    }
+
+    /// Where the model cannot move the window goes on with its own service, and nothing stays shut. With a download on its way it does not try.
+    #[test]
+    fn a_window_that_cannot_go_over_stays_where_it_is() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        serves(l, "the old one", Instant::now());
+        let behind = Behind::own(port, Box::new(|_: &dyn Fn(&str)| Err("no room for it there".into())), Box::new(|| panic!("another one was started")));
+        let way = Way::to(behind.clone(), Role::Service, "mine", None, None, None).unwrap();
+        assert!(behind.can_go() && !Behind::at(port).can_go());
+        assert_eq!(behind.over(), Some(Err("no room for it there".into())));
+        assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the old one"));
+        let one = Counted::of(&behind.pulls);
+        assert_eq!(behind.over(), Some(Err("a model is still downloading".into())));
+        drop(one);
+        assert_eq!(behind.over(), Some(Err("no room for it there".into())));
+        // (a window that is on the background service already has nowhere to go)
+        assert_eq!(Behind::at(port).over(), None);
+    }
+
+    /// Where no other can be started the person reads why.
+    #[test]
+    fn why_no_other_service_is_there_is_said() {
+        let way = Way::to(Behind::or(1, None, Box::new(|| Err("no room for it".into()))), Role::Service, "mine", None, None, None).unwrap();
+        let said = text_of(ask(&way, &way.key, b"words"));
+        assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("no room for it"), "{said}");
+    }
+
     /// The models that are not here: the way answers for them itself, and has the service download one of its list and nothing else.
     #[test]
     fn a_way_has_the_service_download_a_model_of_its_list_alone() {
@@ -10925,13 +11625,6 @@ mod way_tests {
     /// The key of the screen: given out once, to the first request on a way whose program has a screen, if that asks for it; and Glyd's settings to who has it.
     #[test]
     fn a_way_gives_its_screens_key_once_and_to_the_first() {
-        let to = |way: &Way, path: &str, screen: &str, body: &str| {
-            let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            let head = format!("POST {path} HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {}\r\nX-Glyd-Screen: {screen}\r\n", way.key);
-            s.write_all(format!("{head}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
-            text_of(s)
-        };
         let (port, asked) = proving("mine", |mut s, _| s.write_all(OK).unwrap());
         let way = Way::open(port, Role::Serve, "mine", None, None, Some(None)).unwrap();
         let said = to(&way, SCREEN, "", "{}");
@@ -10943,7 +11636,18 @@ mod way_tests {
             assert!(again.starts_with("HTTP/1.1 403 ") && !again.contains(&key), "{again}");
         }
         for wrong in ["", &way.key, &key[1..]] {
-            assert!(to(&way, SETTINGS, wrong, "{}").starts_with("HTTP/1.1 403 "), "{wrong}");
+            for body in [
+                "{}",
+                "{\"do\":\"health\"}",
+                "{\"do\":\"mend\",\"mend\":\"start\"}",
+                "{\"do\":\"logs\"}",
+                "{\"do\":\"tools\"}",
+                "{\"do\":\"tool_servers\"}",
+                "{\"do\":\"connect\",\"tool\":\"codex\"}",
+                "{\"do\":\"disconnect\",\"tool\":\"codex\"}",
+            ] {
+                assert!(to(&way, SETTINGS, wrong, body).starts_with("HTTP/1.1 403 "), "{wrong} {body}");
+            }
         }
         // (a server of one model has read its settings as it started)
         assert!(to(&way, SETTINGS, &key, "{}").starts_with("HTTP/1.1 409 "));
@@ -11050,6 +11754,20 @@ mod way_tests {
         }
         go.send(None).unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// In a shell of Glyd Code's agent the service is looked at and not changed.
+    #[test]
+    fn the_agents_shell_does_not_change_the_service() {
+        let said = |words: &str, key: Option<&str>| agents(&words.split(' ').map(str::to_string).collect::<Vec<_>>(), key.map(Into::into));
+        for words in ["service install", "service uninstall", "service start", "service stop", "service restart", "service login on", "service login off"] {
+            let why = said(words, Some("sk-way")).unwrap();
+            assert!(why.starts_with("glyd service ") && why.contains("for the person to do") && why.contains("Health") && !why.contains("sk-way"), "{why}");
+            assert_eq!((said(words, None), said(words, Some(""))), (None, None));
+        }
+        for words in ["service", "service status", "service login", "service pin a/x"] {
+            assert_eq!(said(words, Some("sk-way")), None, "{words}");
+        }
     }
 
     /// Where `glyd code` has ended, whatever is sent to its address has the one answer.

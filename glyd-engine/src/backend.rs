@@ -1045,6 +1045,13 @@ pub fn none_run() -> bool {
 }
 
 impl Listed {
+    /// The package that `glyd backend fetch` gets for the first GPU here that none of them runs on: the one worth most there, where it is not here yet.
+    pub fn to_fetch(&self) -> Option<&'static Made> {
+        let on = self.gpus.iter().find(|on| !self.found.chosen.iter().any(|(g, ..)| *g == on.gpu))?;
+        let best = ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok()).ok()?.first().map(|(m, _)| *m)?;
+        (place(best) == Place::Absent).then_some(best)
+    }
+
     /// What `glyd doctor` says of each GPU's kernels: whether one runs there, and the packages with what each is worth, the ones that failed with how.
     pub fn doctor(&self) -> Vec<(bool, String)> {
         let mut out = Vec::new();

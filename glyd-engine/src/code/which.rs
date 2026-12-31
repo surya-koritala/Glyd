@@ -68,6 +68,11 @@ impl Whose {
         })
     }
 
+    /// The model that was worked on last. None: there was none yet.
+    pub(crate) fn last(self) -> Option<String> {
+        std::fs::read_to_string(self.last_in()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
     /// `model` is the one that the next command with no name opens on.
     pub(crate) fn remember(self, model: &str) {
         let _ = std::fs::write(self.last_in(), model);
@@ -205,15 +210,15 @@ impl Fits {
     }
 
     pub(super) fn where_it_runs(&self) -> String {
-        let pace = self.pace.map_or(String::new(), |p| format!(", about {p:.0} tokens a second planned"));
+        let pace = self.pace.map_or(String::new(), |p| format!(", about {p:.0} tokens a second expected"));
         let place = match self.place {
-            Place::Card if self.slow => "on the graphics card, which is slow with a model of this size".to_string(),
+            Place::Card if self.slow => "on the graphics card, but slowly because of its size".to_string(),
             Place::Card => "on the graphics card".to_string(),
-            Place::Experts => format!("on the graphics card, with part of its experts in the computer's memory{pace}"),
-            Place::Memory => format!("in the computer's memory, in part or whole, which is slower{pace}"),
+            Place::Experts => format!("on the graphics card, with part of it in system memory{pace}"),
+            Place::Memory => format!("partly or fully in system memory, which is slower{pace}"),
             Place::Processor => format!("on this computer's processor, which is slow{pace}"),
         };
-        format!("{place}, with a context of {} tokens", crate::term::grouped(self.context))
+        format!("{place}, with a chat length of {} tokens", crate::term::grouped(self.context))
     }
 }
 
@@ -362,7 +367,7 @@ impl Offer {
     fn takes(&self) -> String {
         match self.mbit {
             Some(m) => format!("about {} on this connection", how_long(self.bytes, m)),
-            None => format!("about {} at {LINE:.0} Mbit/s", how_long(self.bytes, LINE)),
+            None => format!("about {} at {LINE:.0} Mbps", how_long(self.bytes, LINE)),
         }
     }
 
@@ -1470,7 +1475,7 @@ mod tests {
         assert_eq!(
             said_first(&first),
             "fam:35b-a3b:wren runs well on this computer, about 65 tokens a second, with part of it in the computer's memory.\n\
-             It is a download of 32.0 GB into /models, which takes about 43 minutes at 100 Mbit/s.\n(o/35b-a3b, released 2026-12-03, license apache-2.0)"
+             It is a download of 32.0 GB into /models, which takes about 43 minutes at 100 Mbps.\n(o/35b-a3b, released 2026-12-03, license apache-2.0)"
         );
         let said = [None, Some(""), Some("Y\n"), Some("n\n"), Some(" No"), Some("m\n"), Some("what?")].map(said_of);
         assert_eq!(said, [Said::No, Said::Yes, Said::Yes, Said::No, Said::No, Said::More, Said::What]);
@@ -1519,7 +1524,7 @@ mod tests {
         };
         let f = Fits::of(Agent, "fam:8b", &plan("gpu", json!([]))).unwrap();
         assert_eq!(f, fits("fam:8b:linnet", 8.0, 32_768, Card, Some(41.2)));
-        assert_eq!((f.grade(), f.where_it_runs().as_str()), (WELL, "on the graphics card, with a context of 32,768 tokens"));
+        assert_eq!((f.grade(), f.where_it_runs().as_str()), (WELL, "on the graphics card, with a chat length of 32,768 tokens"));
         // a lower level than the name's is its own name here; layers in the computer's memory wait for a yes that a service cannot ask for
         assert!(Fits::of(Agent, "fam:8b", &plan("gpu", json!([{"kind": "lower_level", "confirm": true}]))).is_some());
         assert_eq!(Fits::of(Agent, "fam:8b", &plan("dense_in_ram", json!([{"kind": "dense_in_ram", "confirm": true}]))), None);
@@ -1529,7 +1534,7 @@ mod tests {
             assert_eq!((f.place, f.grade()), (Experts, WELL));
             assert_eq!(
                 f.where_it_runs(),
-                "on the graphics card, with part of its experts in the computer's memory, about 41 tokens a second planned, with a context of 32,768 tokens"
+                "on the graphics card, with part of it in system memory, about 41 tokens a second expected, with a chat length of 32,768 tokens"
             );
         }
         let mut slow = plan("", json!([{"kind": "experts_in_ram", "confirm": true, "cost_percent": 80.0}]));
@@ -1552,7 +1557,7 @@ mod tests {
         let cpu = json!({"level": "penguin", "context": 8192, "parameters": 3.7e9, "placement": {"kind": "cpu"}, "tokens_per_second": null, "degrade": null});
         let f = Fits::of(Chat, "fam:3b", &cpu).unwrap();
         assert_eq!((f.place, f.grade()), (Processor, 0));
-        assert_eq!(f.where_it_runs(), "on this computer's processor, which is slow, with a context of 8,192 tokens");
+        assert_eq!(f.where_it_runs(), "on this computer's processor, which is slow, with a chat length of 8,192 tokens");
         // nothing loads
         assert_eq!(Fits::of(Agent, "fam:8b", &json!({"plan": null, "degrade": {"loads": false}})), None);
         // a chat is well served with less room than an agent's history needs
@@ -1696,7 +1701,7 @@ mod tests {
         let all = ["penguin", "kestrel", "linnet", "wren"];
         let (large, small, quick) = (look("large:27b", 27e9, &all), look("small:3b", 3.7e9, &all), look("small:3b", 3.7e9, &all[..2]));
         assert_eq!((quick.name.as_str(), quick.grade(), quick.place), ("small:3b:linnet", WELL, Card));
-        assert_eq!(quick.where_it_runs(), "on the graphics card, with a context of 8,192 tokens");
+        assert_eq!(quick.where_it_runs(), "on the graphics card, with a chat length of 8,192 tokens");
         // (the least slow of a slow one's levels; one that the name gives stays)
         assert_eq!((large.name.as_str(), large.grade(), small.name.as_str(), small.grade()), ("large:27b:wren", 0, "small:3b:wren", 0));
         assert_eq!(look("small:3b:kestrel", 3.7e9, &all).name, "small:3b:kestrel");
@@ -1842,8 +1847,8 @@ mod tests {
         let o = |context, bytes, beside| offered("new:8b:linnet", context, bytes, None, beside);
         let words =
             "The largest recent model of Glyd's catalog that this computer runs well and has room for, with a download of 45.0 GB at most, is new:8b:linnet \
-                     (org/8b, released 2026-08-07, license apache-2.0): on the graphics card, with a context of 65,536 tokens.\nIt is a download of 6.4 GB into \
-                     ~/.cache/huggingface/hub, which takes about 9 minutes at 100 Mbit/s.";
+                     (org/8b, released 2026-08-07, license apache-2.0): on the graphics card, with a chat length of 65,536 tokens.\nIt is a download of 6.4 GB into \
+                     ~/.cache/huggingface/hub, which takes about 9 minutes at 100 Mbps.";
         assert_eq!(o(65_536, 6_400_000_000, Beside::Nothing).words(), words);
         let mut larger = o(65_536, 6_400_000_000, Beside::Larger("huge:56b:kestrel".into(), 113_700_000_000));
         assert_eq!(larger.words(), format!("{words}\nglyd code huge:56b:kestrel is larger: a download of 113.7 GB, about 2.5 hours."));
@@ -1867,8 +1872,8 @@ mod tests {
             two.words(),
             "Two recent models of Glyd's catalog that this computer runs well and has room for, in ~/.cache/huggingface/hub:\n  \
              1  big:30b:wren: the larger one, a download of 18.0 GB, about 12 minutes on this connection.\n     org/8b, released 2026-08-07, license apache-2.0. \
-             It runs on the graphics card, with a context of 65,536 tokens.\n  2  small:3b: a small one that is ready sooner, a download of 3.0 GB, about 2 minutes on \
-             this connection.\n     org/8b, released 2026-08-07, license apache-2.0. It runs on the graphics card, with a context of 65,536 tokens."
+             It runs on the graphics card, with a chat length of 65,536 tokens.\n  2  small:3b: a small one that is ready sooner, a download of 3.0 GB, about 2 minutes on \
+             this connection.\n     org/8b, released 2026-08-07, license apache-2.0. It runs on the graphics card, with a chat length of 65,536 tokens."
         );
         assert_eq!(two.question(), "Which one is downloaded? 1, 2, or n for neither [1] ");
         let takes = |o: &Offer, said: &str| o.taken(Some(said)).map(|n| n.unwrap_or_default());

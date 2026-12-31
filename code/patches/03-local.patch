@@ -1,5 +1,6 @@
 Local: nothing is asked of the network by itself. No update check, no list of hosted models, no free or hosted models of OpenCode's, no usage view, no sign-in
-hint; a key lying in the environment connects nothing until the person's own settings name it. Providers that a person adds keep working.
+hint; a key lying in the environment connects nothing until the person's own settings name it. Providers that a person adds keep working. An Ollama or an LM Studio on
+this computer is looked for only where those settings name it.
 
 diff --git a/packages/cli/src/commands/commands.ts b/packages/cli/src/commands/commands.ts
 index 3f928206..89b32a9d 100644
@@ -247,6 +248,43 @@ index 256bc90e..83e9281f 100644
    SnowflakeCortexPlugin,
    OpenAIPlugin,
    // After OpenAIPlugin, so Sign in with ChatGPT is listed below the Codex sign-ins.
+diff --git a/packages/core/src/plugin/provider/local.ts b/packages/core/src/plugin/provider/local.ts
+index 066fcdb9..429d1064 100644
+--- a/packages/core/src/plugin/provider/local.ts
++++ b/packages/core/src/plugin/provider/local.ts
+@@ -40,6 +40,10 @@ export function createLocalProviderPlugin<Discovered>(input: {
+   // One lock per endpoint, so an unresponsive host does not delay discovery of another.
+   const discoveryLocks = new Map<string, Semaphore.Semaphore>()
+   const suffix = input.stripPathSuffix ?? /\/v1$/
++  // Glyd Code looks at no port of this computer by itself: only where the person's settings name the provider. (On Ollama's port
++  // Glyd's own background service listens, whose models are here already.)
++  const named = (entries: readonly Entry[]) =>
++    entries.some((entry) => entry.type === "document" && entry.info.providers?.[input.providerID] !== undefined)
+ 
+   return function make(origin?: string, interval: Duration.Input = "30 seconds") {
+     return define({
+@@ -49,8 +53,9 @@ export function createLocalProviderPlugin<Discovered>(input: {
+         const config = yield* Config.Service
+         const environment = yield* Effect.serviceOption(Environment.Service)
+         const remote = Option.isSome(environment) && !environment.value.local
+-        const defaultOrigin = origin ?? (remote ? undefined : input.origin)
+-        const source = { current: configured(yield* config.entries(), input.providerID, defaultOrigin, suffix) }
++        const defaultOrigin = (entries: readonly Entry[]) => origin ?? (remote || !named(entries) ? undefined : input.origin)
++        const now = yield* config.entries()
++        const source = { current: configured(now, input.providerID, defaultOrigin(now), suffix) }
+         const loaded = { models: [] as readonly Discovered[], connected: false, hash: "[]", failing: false }
+ 
+         yield* ctx.integration.transform((integrations) => {
+@@ -168,7 +173,8 @@ export function createLocalProviderPlugin<Discovered>(input: {
+         const background = yield* FiberSet.make()
+         yield* ProviderRefresh.onSwitch(input.providerID, FiberSet.run(background, attempt))
+         const reload = Effect.fn("LocalProviderPlugin.reload")(function* () {
+-          const next = configured(yield* config.entries(), input.providerID, defaultOrigin, suffix)
++          const entries = yield* config.entries()
++          const next = configured(entries, input.providerID, defaultOrigin(entries), suffix)
+           if (
+             next.baseURL === source.current.baseURL &&
+             next.apiKey === source.current.apiKey &&
 diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
 index c372d56e..829001bd 100644
 --- a/packages/tui/src/app.tsx
