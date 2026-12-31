@@ -235,6 +235,12 @@ impl Health {
         crate::unfinished::scan(&self.around.hub, now).into_iter().map(one).collect()
     }
 
+    /// The models of which only a part is here. (One that is whole can have another revision's download beside it.)
+    pub(super) fn begun(&self) -> Vec<String> {
+        let whole = |model: &str| self.around.hub.join(crate::models::dir_of_repo(model)).join("refs/main").exists();
+        crate::unfinished::scan(&self.around.hub, now_secs()).into_iter().map(|p| p.model).filter(|m| !whole(m)).collect()
+    }
+
     /// What is found here: the checks, the service, the update and the downloads. `begin`: looked for again, where nobody looks now.
     fn state(&mut self, begin: bool) -> Result<Value, No> {
         if begin && self.look.is_none() {
@@ -255,7 +261,7 @@ impl Health {
         let checks = || found["checks"].as_array().into_iter().flatten();
         // (a release that waits is nothing wrong: it has a place of its own)
         let wrong: Vec<Value> = checks().filter(|c| c["asks"] == true && c["id"] != "update").map(shown_wrong).collect();
-        let fine: Vec<&Value> = checks().filter(|c| c["asks"] != true && c["id"] != "update").map(|c| &c["title"]).collect();
+        let fine: Vec<&Value> = checks().filter(|c| is_fine(c)).map(|c| &c["title"]).collect();
         let title = match (self.found.is_some(), wrong.len()) {
             (false, _) if why.is_some() => "Glyd could not look how this computer stands".to_string(),
             (false, _) => "Glyd looks how this computer stands".into(),
@@ -384,7 +390,7 @@ impl Health {
                 let each: Vec<String> =
                     picked.iter().map(|p| format!("{}, {}, last written to {}", p.model, gb(p.bytes), ago(now_secs().saturating_sub(p.written)))).collect();
                 let words = format!(
-                    "What has come of {} is taken off this computer, and {} are free: {}. To have it later it has to be downloaded from the start.",
+                    "What has come of {} is taken off this computer, which frees {}: {}. To have it later it has to be downloaded from the start.",
                     if picked.len() == 1 { "this download" } else { "these downloads" },
                     gb(picked.iter().map(|p| p.bytes).sum()),
                     each.join("; ")
@@ -456,7 +462,8 @@ impl Health {
         let Some(m) = self.mending.as_mut() else { return json!({"object": "glyd.mend", "mend": null, "running": false}) };
         let over = m.run.over();
         let words = match over {
-            None => vec![m.during.clone()],
+            // (a download says how far it is)
+            None => vec![m.run.words().into_iter().rfind(|l| l.contains("% (") && l.ends_with(')')).unwrap_or_else(|| m.during.clone())],
             Some(true) => vec![m.after.clone()],
             Some(false) => m.run.words(),
         };
@@ -530,6 +537,13 @@ impl Health {
         }
         json!({"object": "glyd.logs", "files": files})
     }
+}
+
+/// Whether a finding is good news that means something to a person. (Doctor has more lines that ask nothing: what is not here, and how Glyd works.)
+fn is_fine(c: &Value) -> bool {
+    const TOLD: [&str; 9] = ["gpu", "driver", "kernels", "ram", "commit", "plan", "cache", "models", "hub"];
+    // (the line of a Mac's own graphics is a note, and all is well with it)
+    c["asks"] != true && TOLD.iter().any(|id| c["id"] == *id) && (c["status"] == "ok" || c["id"] == "gpu")
 }
 
 /// A finding that asks something of a person, as a screen shows it: `words`, and its one button (`mend`, `label`) or what they can do themselves. `detail`: what doctor's line says,
@@ -659,7 +673,7 @@ mod tests {
     struct Place {
         dir: PathBuf,
         addr: SocketAddr,
-        _sv: Arc<Server>,
+        sv: Arc<Server>,
         now: Arc<Mutex<(Background, Option<String>)>>,
     }
 
@@ -683,7 +697,7 @@ mod tests {
 case "$1 $2" in
   "doctor --json") cat '{at}/doctor' 2>/dev/null || {{ echo "glyd: no doctor here" >&2; exit 1; }}; exit 1;;
   "update --check") cat '{at}/look' 2>/dev/null || exit 1;;
-  "update --download") while [ ! -e '{at}/go' ]; do sleep 0.02; done; echo "==> glyd $3 is downloaded and checked";;
+  "update --download") echo "Downloading Glyd: 10% (10 MB of 105 MB)"; echo "Downloading Glyd: 40% (42 MB of 105 MB, 3s left)"; while [ ! -e '{at}/go' ]; do sleep 0.02; done; echo "==> glyd $3 is downloaded and checked";;
   "service login") echo "glyd: the system would not change it" >&2; exit 1;;
   *) echo "==> done: $*";;
 esac
@@ -702,7 +716,7 @@ esac
                 staged: Box::new(move || two.lock().unwrap().1.clone()),
                 named: Box::new(|p| Ok(format!("{}:Q4_K_M", p.model))),
             };
-            Place { dir, addr, _sv: sv, now }
+            Place { dir, addr, sv, now }
         }
 
         fn ask(&self, body: Value) -> (u16, Value) {
@@ -771,7 +785,10 @@ esac
     #[cfg(unix)]
     const DOCTOR: &str = r#"{"glyd_engine": "0.0.0", "environment": [{"name": "HF_HOME", "value": "/secret"}], "background": {"port": 11434, "running": true, "login": true},
         "checks": [
-            {"id": "cpu", "title": "Processor", "status": "ok", "asks": false, "wrong": null, "todo": null, "found": "x", "fix": null, "mend": null},
+            {"id": "hub", "title": "Hugging Face", "status": "ok", "asks": false, "wrong": null, "todo": null, "found": "x", "fix": null, "mend": null},
+            {"id": "gpu", "title": "Graphics card", "status": "note", "asks": false, "wrong": null, "todo": null, "found": "Apple M4", "fix": "x", "mend": null},
+            {"id": "cublas", "title": "cuBLAS", "status": "ok", "asks": false, "wrong": null, "todo": null, "found": "x", "fix": null, "mend": null},
+            {"id": "ram", "title": "Memory", "status": "note", "asks": false, "wrong": null, "todo": null, "found": "little", "fix": "x", "mend": null},
             {"id": "kernels", "title": "x", "status": "fail", "asks": true, "wrong": "It is missing.", "todo": null, "found": "y", "fix": null,
              "mend": {"name": "kernels", "package": "cuda13-ada", "bytes": 21000000}},
             {"id": "cache", "title": "Disk", "status": "note", "asks": true, "wrong": "It is nearly full.", "todo": "Make room.", "found": "3 GB free", "fix": "Free space", "mend": null},
@@ -801,7 +818,8 @@ esac
         p.ask(json!({"do": "health", "begin": true}));
         let v = p.end(json!({"do": "health"}));
         assert_eq!((&v["title"], &v["why"], &v["login"]["on"]), (&json!("2 things to look at"), &Value::Null, &json!(true)), "{v}");
-        assert_eq!(v["fine"], json!(["Processor"]));
+        // (what is not here, and what is short but asks nothing, is not called fine)
+        assert_eq!(v["fine"], json!(["Hugging Face", "Graphics card"]));
         let one = &v["wrong"][0];
         assert_eq!(
             (&one["words"], &one["mend"], &one["label"], &one["todo"]),
@@ -870,7 +888,15 @@ esac
         p.background(false, Some(true));
         assert!(p.why(json!({"do": "mend", "mend": "start"}), 409).contains("one at a time"));
         assert!(p.why(json!({"do": "mend", "mend": "look"}), 409).contains("one at a time"));
-        assert_eq!(p.ask(json!({"do": "health"})).1["mending"], json!({"mend": "download", "words": "Downloading Glyd 9.9.9"}));
+        // (what it is, until it has said how far it is)
+        let mut seen: Vec<Value> = Vec::new();
+        while seen.last().is_none_or(|w| w == "Downloading Glyd 9.9.9" || w == "Downloading Glyd: 10% (10 MB of 105 MB)") && seen.len() < 500 {
+            std::thread::sleep(Duration::from_millis(20));
+            let mending = p.ask(json!({"do": "health"})).1["mending"].clone();
+            assert_eq!(mending["mend"], "download");
+            seen.push(mending["words"].clone());
+        }
+        assert_eq!(seen.last().unwrap(), "Downloading Glyd: 40% (42 MB of 105 MB, 3s left)");
         p.put("go", "");
         assert_eq!(p.end(json!({"do": "mend"}))["words"], json!(["Glyd 9.9.9 is downloaded and checked."]));
         // in place: what restarts is said and is part of the yes
@@ -953,6 +979,11 @@ esac
         put(busy, 100, 0);
         put("models--org--a/blobs/whole", 10, 9);
         let v = p.ask(json!({"do": "health"})).1;
+        // (whole models may have another revision's download beside them)
+        p.put("hub/models--org--b/refs/main", "x");
+        let mut begun = p.sv.health.lock().unwrap_or_else(|e| e.into_inner()).begun();
+        begun.sort();
+        assert_eq!(begun, ["org/a", "org/c"]);
         let of = |file: &str| v["downloads"].as_array().unwrap().iter().find(|d| d["file"] == file).unwrap().clone();
         assert_eq!(
             [&of(ours)["free"], &of(ours)["resume"], &of(theirs)["free"], &of(theirs)["resume"]],

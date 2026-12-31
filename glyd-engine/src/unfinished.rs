@@ -42,6 +42,24 @@ fn room(m: &std::fs::Metadata, had: Option<u64>) -> u64 {
     had.unwrap_or(m.len()).min(m.len())
 }
 
+/// Glyd's own note beside the download `at`, of the ranges that have come.
+fn note(at: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(at.with_extension("ranges")).ok().filter(|m| m.is_file())
+}
+
+/// The bytes of the download `at` that its note counts.
+fn counted(at: &Path, m: &std::fs::Metadata) -> u64 {
+    crate::hub::ranges_here(at, m.len(), crate::hub::RANGE).1
+}
+
+/// The bytes of the disk that the file `at` of a model takes: its length, but for a download that is not whole.
+pub(crate) fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
+    match at.extension().is_some_and(|e| e == "incomplete") {
+        true => room(m, note(at).map(|_| counted(at, m))).min(m.len()),
+        false => m.len(),
+    }
+}
+
 /// The locks of the download `name` in the folder `of` of the Hub's folder `hub`, held until they are dropped: the one that Hugging Face's own programs take (`.locks`), and
 /// the download itself, which Glyd holds while it writes. None: somebody has one of them, or it cannot be told.
 fn held(hub: &Path, of: &str, name: &str) -> Option<Vec<std::fs::File>> {
@@ -74,8 +92,8 @@ fn held(hub: &Path, of: &str, name: &str) -> Option<Vec<std::fs::File>> {
 fn look(hub: &Path, of: &str, name: &str) -> Option<Part> {
     let at = hub.join(of).join("blobs").join(name);
     let m = std::fs::symlink_metadata(&at).ok().filter(|m| m.is_file())?;
-    let note = std::fs::symlink_metadata(at.with_extension("ranges")).ok().filter(|m| m.is_file());
-    let had = note.as_ref().map(|n| (n.len() / 4).saturating_mul(crate::hub::RANGE).min(m.len()));
+    let note = note(&at);
+    let had = note.as_ref().map(|_| counted(&at, &m));
     let written = [Some(&m), note.as_ref()].into_iter().flatten().filter_map(|m| seconds(m.modified())).max()?;
     Some(Part {
         file: format!("{of}/blobs/{name}"),
@@ -213,6 +231,22 @@ mod tests {
         h.put("models--org--two/blobs/cccc.incomplete", &[7; 5000], 3 * DAY);
         h.put("models--org--three/blobs/dddd.incomplete", &[7; 100], 60);
         h
+    }
+
+    /// A download is made as long as the whole at once: what has not come takes no room, and is not counted as a model's.
+    #[test]
+    fn what_has_not_come_is_not_counted() {
+        let h = Hub::new();
+        let size = |file: &str| taken(&h.at(file), &std::fs::metadata(h.at(file)).unwrap());
+        for (file, note) in [("m/blobs/a.incomplete", "m/blobs/a.ranges"), ("m/blobs/whole", "m/blobs/whole.ranges")] {
+            h.put(file, &[1; 9000], DAY);
+            std::fs::OpenOptions::new().write(true).open(h.at(file)).unwrap().set_len(64 << 20).unwrap();
+            h.put(note, b"", DAY);
+        }
+        assert!(size("m/blobs/a.incomplete") < 1 << 20, "{}", size("m/blobs/a.incomplete"));
+        assert_eq!(size("m/blobs/whole"), 64 << 20);
+        h.put("m/blobs/small.incomplete", b"x", DAY);
+        assert!(size("m/blobs/small.incomplete") <= 1);
     }
 
     #[test]

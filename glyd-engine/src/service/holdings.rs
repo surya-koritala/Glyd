@@ -24,12 +24,17 @@ impl Server {
             let pin = spec.as_ref().is_some_and(|s| self.pool.pin_set(key).unwrap_or(s.own.pin));
             (self.pool.status(key).to_string(), pin)
         };
+        let begun = self.health.lock().unwrap_or_else(|e| e.into_inner()).begun();
+        let room = |l: &crate::models::Local| match begun.contains(&l.repo) {
+            true => format!("{} so far", size(l.bytes)),
+            false => size(l.bytes),
+        };
         let mut data: Vec<Value> = local
             .iter()
             .map(|l| {
                 let id = local_id(l);
                 let (status, pinned) = state(&id);
-                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": size(l.bytes), "status": status, "pinned": pinned})
+                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": room(l), "status": status, "pinned": pinned})
             })
             .collect();
         data.extend(self.variants().iter().map(|v| {

@@ -685,7 +685,7 @@ fn dir_bytes(dir: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| crate::unfinished::taken(&e.path(), &m)),
             _ => 0,
         })
         .sum()
