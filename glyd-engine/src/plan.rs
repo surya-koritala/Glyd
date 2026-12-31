@@ -10417,7 +10417,8 @@ pub mod sizing {
         let asked = a.has("context") || a.has("ctx");
         let ctx = a.either("context", "ctx", crate::support::default_context(row, model_max)).map_err(|e| Refusal::new(e.msg, "--context 8192"))?;
         crate::support::context_check(name, row, model_max, asked.then_some(ctx))?;
-        let tries: Vec<usize> = if !asked && row.default_ctx.is_some() && dir.is_some_and(|d| crate::gguf_held::of(d).is_some()) {
+        let as_it_is = !asked && row.default_ctx.is_some() && dir.is_some_and(|d| crate::gguf_held::of(d).is_some());
+        let tries: Vec<usize> = if as_it_is {
             // (a GGUF as the file has it: the longest that fits, as its lossy levels have it, and the row's where none of these does)
             held_contexts(ctx, model_max.min(row.max_ctx.unwrap_or(usize::MAX)))
         } else if asked || row.default_ctx.is_some() {
@@ -10430,8 +10431,8 @@ pub mod sizing {
         for ctx in tries {
             let plan = |wider: u64| size_dynamic_at(a, name, table, dir, c, row, devs, host, reach, ctx, users, wider);
             match plan(0) {
-                // (a context nobody named takes no user's place: the row's own is the last that is tried)
-                Ok(p) if p.users < users && ctx != last => continue,
+                // (a GGUF's longer context takes no user's place: the row's own is the last that is tried)
+                Ok(p) if as_it_is && p.users < users && ctx != last => continue,
                 Ok(p) => return Ok(own_head(a, name, dir, c, devs, several_dynamic(a, name, c, devs, p, plan)?)),
                 Err(r) => {
                     first.get_or_insert(r);
