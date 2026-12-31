@@ -216,7 +216,7 @@ impl Call<'_> {
 
     /// `work` done on the connection `s`, which is closed under it once the call is no longer `on`; what goes on is told meanwhile in the words of `now`.
     fn over<T>(&self, s: &TcpStream, now: &(dyn Fn() -> String + Sync), work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let s = s.try_clone().map_err(|e| e.to_string())?;
+        let s = crate::os::another(s).map_err(|e| e.to_string())?;
         let cut = AtomicBool::new(false);
         let r = std::thread::scope(|t| {
             let (_done, ended) = std::sync::mpsc::channel::<()>();
@@ -459,7 +459,7 @@ impl Host {
         let mut s = self.conn(role, port)?;
         let at = s.peer_addr().map_err(|e| e.to_string())?;
         let auth = signed.then(|| service::control_auth(&self.asker.secret, port, "POST", path, body, service::now_secs()));
-        let same = s.try_clone().map_err(|e| e.to_string())?;
+        let same = crate::os::another(&s).map_err(|e| e.to_string())?;
         let (code, text) =
             call.over(&same, now, || service::send_on(&mut s, at, "POST", path, Some(body), self.asker.key.as_deref(), auth.as_deref(), call.until))?;
         let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
@@ -551,7 +551,7 @@ impl Host {
             false => body["chat_template_kwargs"] = js!({"enable_thinking": false}),
         }
         let s = self.conn(place.role, place.port)?;
-        let same = s.try_clone().map_err(|e| e.to_string())?;
+        let same = crate::os::another(&s).map_err(|e| e.to_string())?;
         let (made, begun) = (AtomicUsize::new(0), Instant::now());
         let now = || match made.load(Ordering::Relaxed) {
             0 if !place.loaded => format!("{} is loading or reads the prompt, {} s", place.name, begun.elapsed().as_secs()),

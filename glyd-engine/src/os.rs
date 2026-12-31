@@ -384,6 +384,42 @@ pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -
     win::inherited(l, || c.spawn())
 }
 
+/// A socket that a second handle is made of (`another`).
+pub trait Socket: Sized {
+    #[doc(hidden)]
+    fn doubled(&self) -> std::io::Result<Self>;
+    #[cfg(windows)]
+    #[doc(hidden)]
+    fn number(&self) -> std::os::windows::io::RawSocket;
+}
+
+macro_rules! sockets {
+    ($($s:ty),*) => {$(
+        impl Socket for $s {
+            // (the one place that may: what it gives is made this process's own by `another`)
+            #[allow(clippy::disallowed_methods)]
+            fn doubled(&self) -> std::io::Result<Self> {
+                self.try_clone()
+            }
+            #[cfg(windows)]
+            fn number(&self) -> std::os::windows::io::RawSocket {
+                std::os::windows::io::AsRawSocket::as_raw_socket(self)
+            }
+        }
+    )*};
+}
+sockets!(std::net::TcpStream, std::net::TcpListener);
+
+/// A second handle of the connection or the listener `s`, this process's alone as the first is: what it starts is not given it, and a connection ends as it is closed here. std's `try_clone`
+/// asks Windows for the same, and Windows gives one that every program gets which is started while it is open; clippy.toml keeps that call out of the engine.
+pub fn another<S: Socket>(s: &S) -> std::io::Result<S> {
+    let own = s.doubled()?;
+    // (a program that another thread starts in the moment between the two calls gets it all the same: Windows has no call that does both)
+    #[cfg(windows)]
+    win::not_inherited(own.number())?;
+    Ok(own)
+}
+
 /// The number `l` has in a program that `spawn_holding` started with it.
 pub fn number_of(l: &std::net::TcpListener) -> u64 {
     #[cfg(unix)]
@@ -784,6 +820,16 @@ pub mod win {
         out
     }
 
+    /// The socket `n` of this process kept from the processes it starts.
+    pub fn not_inherited(n: std::os::windows::io::RawSocket) -> std::io::Result<()> {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // SAFETY: a handle of this process's own, open here; the call changes a flag of it.
+        match unsafe { SetHandleInformation(n as *mut c_void, HANDLE_FLAG_INHERIT, 0) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
     /// `spawn` run while `socket` is one that a process started now gets too.
     pub fn inherited<T>(socket: &impl std::os::windows::io::AsRawSocket, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -926,6 +972,39 @@ pub mod win {
         };
         let said = &text[..(bytes as usize / 2).min(text.len())];
         (r == 0).then(|| said.split(|&c| c == 0).map(|l| String::from_utf16_lossy(l).trim().to_string()).filter(|l| !l.is_empty()).collect())
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A program that is started while a connection has a second handle does not get it: the connection ends as it is closed here, and not as that program ends; and a listener's port is
+    /// nobody's once it is closed.
+    #[test]
+    fn a_started_program_has_no_handle_of_a_connection_or_a_listener() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let mut c = TcpStream::connect(at).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (second, listener) = (super::another(&s).unwrap(), super::another(&l).unwrap());
+        assert_eq!((second.peer_addr().unwrap(), listener.local_addr().unwrap()), (c.local_addr().unwrap(), at));
+        let mut waits = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+        waits.args(if cfg!(windows) { &["-n", "8", "127.0.0.1"][..] } else { &["7"] });
+        let mut program = waits.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        drop((s, second));
+        let since = Instant::now();
+        assert_eq!(c.read(&mut [0; 1]).unwrap(), 0, "the connection's end");
+        assert!(since.elapsed() < Duration::from_secs(3), "it ends as it is closed: {:?}", since.elapsed());
+        drop((l, listener));
+        assert!(TcpStream::connect_timeout(&at, Duration::from_secs(3)).is_err(), "nobody listens there any more");
+        assert!(program.try_wait().unwrap().is_none(), "the program ran all the while");
+        let _ = program.kill();
+        let _ = program.wait();
     }
 }
 

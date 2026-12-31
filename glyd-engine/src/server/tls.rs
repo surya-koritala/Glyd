@@ -323,7 +323,7 @@ impl Tls {
     /// left, so a client that sends its handshake a byte at a time is let go at `until`), in a place among the handshakes in flight (`Handshakes::place`); then
     /// the stream it is read and written through.
     pub fn blocking(&self, sock: std::net::TcpStream, until: Instant) -> io::Result<Blocking> {
-        let place = self.shakes.place(sock.peer_addr().ok().map(|a| a.ip()), sock.try_clone().ok()).ok_or_else(|| io::Error::other(BUSY))?;
+        let place = self.shakes.place(sock.peer_addr().ok().map(|a| a.ip()), crate::os::another(&sock).ok()).ok_or_else(|| io::Error::other(BUSY))?;
         let mut b = Blocking { tls: rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?, sock };
         let r = b.handshake(until);
         if place.stop.stopped.load(Ordering::SeqCst) {
@@ -1071,7 +1071,7 @@ pub(crate) mod tests {
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (mut srv, _) = l.accept().unwrap();
         let shut = Handshakes::new(1, 0);
-        let p = shut.place(ip("127.0.0.1"), srv.try_clone().ok()).unwrap();
+        let p = shut.place(ip("127.0.0.1"), crate::os::another(&srv).ok()).unwrap();
         srv.set_read_timeout(Some(S(20))).unwrap();
         let t = Instant::now();
         let reader = std::thread::spawn(move || srv.read(&mut [0u8; 8]).map(|n| (n, t.elapsed())));

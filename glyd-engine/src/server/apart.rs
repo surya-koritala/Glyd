@@ -772,7 +772,7 @@ pub fn listen(sh: &Arc<Shared>, tx: &Sender<Job>, at: SocketAddr) -> Result<Sock
 
 /// One connection to the reading side: the greeting, the order, and the blocks it asks for. The tokens read for it.
 fn serve(sh: &Shared, tx: &Sender<Job>, tcp: TcpStream, key: [u8; 32], at: SocketAddr) -> Result<usize, String> {
-    let watch = tcp.try_clone().map_err(|e| e.to_string())?;
+    let watch = crate::os::another(&tcp).map_err(|e| e.to_string())?;
     let mut s = Timed::new(tcp, Default::default());
     let p = greet_answers(&mut s, key, at)?;
     let order = Order::read(&mut s, &p, sh.window.saturating_sub(1).min(super::kvfile::MAX_TOKENS))?;

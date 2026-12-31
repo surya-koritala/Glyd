@@ -488,7 +488,8 @@ pub fn publish(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<std::n
     let taken = subs.clone();
     let heard = topic.clone();
     accept(listener, "PUB", move |s| {
-        let (Ok(out), Ok(mut wire), prefixes, gone) = (s.try_clone(), s.try_clone(), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
+        let (Ok(out), Ok(mut wire), prefixes, gone) =
+            (crate::os::another(&s), crate::os::another(&s), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
         else {
             return;
         };

@@ -9936,7 +9936,7 @@ pub(crate) mod tests {
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
         // a head that goes a byte every 100 ms: each read is in time, the whole is not
         let mut c = TcpStream::connect(addr).unwrap();
-        let mut w = c.try_clone().unwrap();
+        let mut w = crate::os::another(&c).unwrap();
         let drip = std::thread::spawn(move || {
             for b in b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".iter() {
                 if w.write_all(&[*b]).is_err() {
@@ -10250,7 +10250,7 @@ pub(crate) mod tests {
         let addr = listen_timed(Times::default(), tx);
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+        let mut r = std::io::BufReader::new(crate::os::another(&c).unwrap());
         // reads one answer with a Content-Length: (status, its head, its body)
         let mut one = || {
             let mut head = String::new();
@@ -10761,7 +10761,7 @@ pub(crate) mod tests {
     /// A connection whose request is written on a thread of its own while this one reads the answer (a server that answers before it has read it all must be read from at once); what came back.
     fn send_raw(addr: std::net::SocketAddr, write: impl FnOnce(&mut dyn Conn) + Send + 'static) -> String {
         let mut c = TcpStream::connect(addr).unwrap();
-        let mut w = c.try_clone().unwrap();
+        let mut w = crate::os::another(&c).unwrap();
         let t = std::thread::spawn(move || write(&mut w));
         let mut out = Vec::new();
         let _ = c.read_to_end(&mut out);

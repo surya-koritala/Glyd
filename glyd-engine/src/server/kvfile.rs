@@ -655,7 +655,7 @@ mod tests {
             std::thread::spawn(move || {
                 for c in listener.incoming().flatten() {
                     let Ok(up) = std::net::TcpStream::connect(to) else { continue };
-                    let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                    let (mut c2, mut up2) = (crate::os::another(&c).unwrap(), crate::os::another(&up).unwrap());
                     let answered = answered.clone();
                     std::thread::spawn(move || {
                         use std::io::Read;

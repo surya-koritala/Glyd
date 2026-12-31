@@ -4952,7 +4952,7 @@ impl Way {
             turned_on: false.into(),
             moving: Mutex::default(),
         });
-        let l = held.try_clone()?;
+        let l = crate::os::another(&held)?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
             match l.accept() {
                 Ok((s, _)) => {
@@ -4984,7 +4984,7 @@ impl Towards {
         // (until its answer is here, and the change with it known; no longer than the program waits for it)
         // (a choice of what `glyd tune` found is written by that, as long as it takes; a look at how far it is changes nothing)
         let chosen = v["do"] == "try" && v["answer"].as_str().is_some_and(|a| a != "stop");
-        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save" || chosen);
+        let asker = crate::os::another(client.tcp()).ok().filter(|_| v["do"] == "save" || chosen);
         let _made = asker.map(|c| {
             let mut c = Stream::Plain(c);
             let left = move || client_left(&mut c);
@@ -5200,7 +5200,7 @@ impl Towards {
         if write_on(&mut up, &req, port, &lines, &["authorization", "x-glyd-auth", SCREEN_KEY, FROM_A_WINDOW]).is_err() {
             return error(&mut client, 502, &format!("the model does not answer: Glyd's server on port {port} closed the connection"));
         }
-        let gone = client.tcp().try_clone().and_then(|c| Ok((c, up.try_clone()?)));
+        let gone = crate::os::another(client.tcp()).and_then(|c| Ok((c, crate::os::another(&up)?)));
         if let Ok((mut c, up)) = gone {
             let _ = std::thread::Builder::new().name("way".into()).spawn(move || {
                 // (it says nothing more: this ends as it leaves, or as its answer has ended)
@@ -9787,7 +9787,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || {
                 for c in l.incoming().flatten() {
                     let Ok(up) = TcpStream::connect(addr) else { continue };
-                    let (mut back, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                    let (mut back, mut up2) = (crate::os::another(&c).unwrap(), crate::os::another(&up).unwrap());
                     std::thread::spawn(move || {
                         let mut b = [0u8; 4096];
                         while let Ok(n @ 1..) = up2.read(&mut b) {
@@ -10392,7 +10392,7 @@ pub(crate) mod tests {
         // a streamed pull, left once the 25 ranges the storage answers are in (its line of progress says so)
         mock.hold_from(held_from);
         let s = open(r#"{"model":"org/model"}"#);
-        let reached = std::io::BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok).any(|l| {
+        let reached = std::io::BufReader::new(crate::os::another(&s).unwrap()).lines().map_while(Result::ok).any(|l| {
             let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
             v["status"] == "pulling model.safetensors" && v["completed"].as_u64().is_some_and(|n| n >= held_from as u64)
         });
@@ -11315,7 +11315,7 @@ mod way_tests {
                         }
                         let own: Vec<String> = req.headers.iter().filter(|(k, _)| k != "Host").map(|(k, v)| format!("{k}: {v}")).collect();
                         all.lock().unwrap().push(format!("{} {} {}", req.method, req.path, own.join(" ")));
-                        return then(s.tcp().try_clone().unwrap(), req);
+                        return then(crate::os::another(s.tcp()).unwrap(), req);
                     }
                 });
             }

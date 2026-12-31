@@ -1,0 +1,1 @@
+- On Windows a connection to Glyd ends as Glyd closes it, whatever other programs it has started meanwhile.

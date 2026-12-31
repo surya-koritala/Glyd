@@ -118,7 +118,7 @@ struct Broker {
 fn serve_one(s: TcpStream, b: &Broker) {
     let (kept, key) = (&b.kept, b.key.as_ref());
     s.set_write_timeout(Some(PATIENCE)).ok();
-    let Ok(reads) = s.try_clone() else { return };
+    let Ok(reads) = crate::os::another(&s) else { return };
     let mut r = BufReader::new(Until(reads, Instant::now() + PATIENCE).take(80 << 10));
     let (code, how, body) = match crate::server::read_head(&mut r) {
         Ok(None) => return,

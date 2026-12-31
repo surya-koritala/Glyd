@@ -1984,7 +1984,7 @@ pub(crate) mod tests {
     }
 
     fn serve(mock: &Mock, mut s: TcpStream) {
-        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut r = BufReader::new(crate::os::another(&s).unwrap());
         let mut line = String::new();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
             return;
@@ -2527,7 +2527,7 @@ pub(crate) mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for mut s in listener.incoming().flatten() {
-                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut r = BufReader::new(crate::os::another(&s).unwrap());
                 let mut h = String::new();
                 while r.read_line(&mut h).is_ok_and(|n| n > 2) {
                     h.clear();
