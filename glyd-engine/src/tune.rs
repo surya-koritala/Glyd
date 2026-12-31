@@ -429,6 +429,8 @@ fn costs(c: &Held, now: &Held, speeds: (f64, Option<f64>)) -> String {
             45.0..=55.0 => "half the chat length".to_string(),
             22.0..=28.0 => "a quarter of the chat length".to_string(),
             72.0..=78.0 => "three quarters of the chat length".to_string(),
+            // (rounded it would be all of it)
+            99.0.. => "a chat a little shorter".to_string(),
             _ => format!("{:.0}% of the chat length", share.max(1.0)),
         });
     }
@@ -1312,6 +1314,7 @@ mod tests {
             ["as fast, a quarter of the chat length", "as fast, three quarters of the chat length", "as fast, 10% of the chat length"]
         );
         assert_eq!(costs(&held(65_536, true), &held(65_536, true), (80.0, Some(100.0))), "20% slower");
+        assert_eq!([65_472, 64_000].map(share), ["as fast, a chat a little shorter", "as fast, 98% of the chat length"]);
         // (also above 16,384 tokens, and where nobody set a length: shorter is shorter)
         let all = [of(40_960, 2), of(32_768, 2)];
         let came = speeds(&[100.0, 300.0]);
