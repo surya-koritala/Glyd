@@ -344,6 +344,16 @@ impl Ui {
 pub struct Moving {
     shared: Arc<(Mutex<Line>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// It is one of `WAITING`.
+    counted: bool,
+}
+
+/// How many moving lines there are for a person at the terminal, those kept back behind a question among them.
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a person at the terminal is told by a moving line what is done now, or is reading a question: what the work itself would say of its steps is then in the way.
+pub fn waiting() -> bool {
+    WAITING.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 struct Line {
@@ -374,15 +384,25 @@ impl Moving {
     /// On the terminal of the standard error, where it is one; else nothing is printed.
     pub fn start(text: &str) -> Moving {
         match Ui::new().tty {
-            true => Moving::on_the_terminal(text),
-            false => Moving::silent(),
+            true => Moving::on_the_terminal(text).counted(),
+            false => Moving::unseen(),
         }
     }
 
     /// Nothing is printed: of work behind a question.
     pub fn silent() -> Moving {
+        Moving::unseen().counted()
+    }
+
+    fn unseen() -> Moving {
         let line = Line { text: String::new(), over: true, shown: false, out: Box::new(|_| {}) };
-        Moving { shared: Arc::new((Mutex::new(line), Condvar::new())), thread: None }
+        Moving { shared: Arc::new((Mutex::new(line), Condvar::new())), thread: None, counted: false }
+    }
+
+    fn counted(mut self) -> Moving {
+        WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.counted = true;
+        self
     }
 
     fn on_the_terminal(text: &str) -> Moving {
@@ -416,7 +436,7 @@ impl Moving {
                 }
             }
         };
-        Moving { shared, thread: std::thread::Builder::new().name("moving-line".into()).spawn(turns).ok() }
+        Moving { shared, thread: std::thread::Builder::new().name("moving-line".into()).spawn(turns).ok(), counted: false }
     }
 
     fn line(&self) -> std::sync::MutexGuard<'_, Line> {
@@ -438,6 +458,9 @@ impl Moving {
 
 impl Drop for Moving {
     fn drop(&mut self) {
+        if self.counted {
+            WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.line().over = true;
         self.shared.1.notify_all();
         if let Some(t) = self.thread.take() {

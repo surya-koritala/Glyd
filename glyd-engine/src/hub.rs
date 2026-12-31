@@ -104,6 +104,43 @@ pub struct Entry {
     pub sha256: Option<String>,
 }
 
+/// Whether this process keeps the listings it was given (`keep_listings`).
+static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LISTINGS: Listings = Listings::new();
+
+/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: a command that plans one model (`glyd fit`) or looks for a person's first asks for the same one many times, each
+/// a round trip that the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
+pub fn keep_listings() {
+    KEEPS.store(true, Ordering::Relaxed);
+}
+
+/// A listing and when it was given; none while it is asked for the first time.
+type Listed = Arc<Mutex<Option<(std::time::Instant, Remote)>>>;
+
+/// The listings that were given, by what was asked.
+struct Listings(Mutex<std::collections::BTreeMap<String, Listed>>);
+
+impl Listings {
+    /// How long one is good for: a person's answer to a question may lie between two uses, and a repo that changed since is seen the next time.
+    const GOOD_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+    const fn new() -> Listings {
+        Listings(Mutex::new(std::collections::BTreeMap::new()))
+    }
+
+    /// The listing of `key`, by `ask` where none is held: those who want the same one meanwhile wait for its answer. A refusal or an error is not held.
+    fn get(&self, key: &str, ask: impl FnOnce() -> Res<Remote>) -> Res<Remote> {
+        let one = self.0.lock().unwrap_or_else(|p| p.into_inner()).entry(key.to_string()).or_default().clone();
+        let mut held = one.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, r)) = held.as_ref().filter(|(at, _)| at.elapsed() < Listings::GOOD_FOR) {
+            return Ok(r.clone());
+        }
+        let r = ask()?;
+        *held = Some((std::time::Instant::now(), r.clone()));
+        Ok(r)
+    }
+}
+
 /// A repo at one commit.
 #[derive(Clone, Debug)]
 pub struct Remote {
@@ -502,8 +539,16 @@ impl Hub {
         glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
     }
 
-    /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for.
+    /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for. Asked once for a while where this process
+    /// keeps what it was told (`keep_listings`).
     pub fn list(&self, repo: &str, revision: &str) -> Res<Remote> {
+        match KEEPS.load(Ordering::Relaxed) {
+            true => LISTINGS.get(&format!("{} {repo} {revision} {}", self.endpoint, self.token.is_some()), || self.list_now(repo, revision)),
+            false => self.list_now(repo, revision),
+        }
+    }
+
+    fn list_now(&self, repo: &str, revision: &str) -> Res<Remote> {
         let v = self.json(&format!("{}/api/models/{repo}/revision/{}?blobs=true", self.endpoint, revision_in_address(revision)?))?;
         let commit = v.get("sha").and_then(Value::as_str).ok_or_else(|| other(format!("{repo}: the Hub named no commit")))?.to_string();
         let mut files = Vec::new();
@@ -1523,6 +1568,39 @@ fn own_dirs(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A listing is asked for once by however many want it at a time, each repo's apart; a refusal is asked for again, and so is one that is old.
+    #[test]
+    fn a_listing_that_is_kept_is_asked_for_once() {
+        let of = |repo: &str| Remote {
+            repo: repo.into(),
+            revision: "main".into(),
+            commit: "c".repeat(40),
+            files: Vec::new(),
+            dtypes: Vec::new(),
+            license: Default::default(),
+            gated: None,
+        };
+        let (kept, asked) = (Listings::new(), AtomicUsize::new(0));
+        let ask = |repo: &str| {
+            kept.get(repo, || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(of(repo))
+            })
+        };
+        std::thread::scope(|s| (0..8).for_each(|_| drop(s.spawn(|| assert_eq!(ask("a/b").unwrap().repo, "a/b")))));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!((ask("a/c").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/c", 2));
+        // (refused, then there: what it said first is not what it says for good)
+        assert!(matches!(kept.get("a/d", || Err(HubError::Denied(404))), Err(HubError::Denied(404))));
+        assert_eq!((ask("a/d").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/d", 3));
+        // (one that was given longer ago than it is good for)
+        let one = kept.0.lock().unwrap()["a/b"].clone();
+        let Some(old) = std::time::Instant::now().checked_sub(Listings::GOOD_FOR + Duration::from_secs(1)) else { return };
+        one.lock().unwrap().as_mut().unwrap().0 = old;
+        assert_eq!((ask("a/b").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/b", 4));
+    }
 
     /// The token as the Hub's own tools take it, and the flag `--hf-token` first of all: the flag, HF_TOKEN, HUGGING_FACE_HUB_TOKEN, the saved login; a blank one is none.
     #[test]

@@ -24,7 +24,7 @@ mod named;
 mod which;
 
 use named::Model;
-pub(crate) use which::{first_of, runs_here};
+pub(crate) use which::{first_of, runs_here, Asked};
 use which::{Wanted, Whose};
 
 /// The context an agent is given where the person names none, and the next one tried where the model or the GPU does not hold it. (OpenCode shortens its

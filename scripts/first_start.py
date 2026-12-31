@@ -16,6 +16,7 @@ import http.server
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,9 @@ class Hub(http.server.BaseHTTPRequestHandler):
     """The Hub's answers that Glyd reads: a repo's files with their sizes, and the files."""
 
     protocol_version = "HTTP/1.1"
-    files, asked = {}, []
+    files, asked, listing = {}, [], []
+    # (each answer takes a round trip, as over a person's line: a question that comes soon only where nothing is asked twice)
+    trip = 0.1
 
     def log_message(self, *_):
         pass
@@ -43,16 +46,11 @@ class Hub(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         Hub.asked.append(path)
+        time.sleep(Hub.trip)
         body, status, more = None, 200, {}
         for repo in NAMES:
             if path.startswith(f"/api/models/{repo}") and path[len(f"/api/models/{repo}") :] in ("", "/revision/main", f"/revision/{COMMIT}"):
-                siblings = []
-                for name, data in Hub.files.items():
-                    one = {"rfilename": name, "size": len(data), "blobId": hashlib.sha1(data).hexdigest()}
-                    if name.endswith(".safetensors"):
-                        one["lfs"] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
-                    siblings.append(one)
-                body = json.dumps({"id": repo, "sha": COMMIT, "gated": False, "siblings": siblings}).encode()
+                body = json.dumps({"id": repo, "sha": COMMIT, "gated": False, "siblings": Hub.listing}).encode()
             elif path.startswith(f"/{repo}/resolve/"):
                 body = Hub.files.get(path[len(f"/{repo}/resolve/") :].split("/", 1)[1])
                 more = {"X-Repo-Commit": COMMIT}
@@ -71,6 +69,26 @@ class Hub(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # (a command that ends closes what it had open)
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+def listed(files):
+    """The files as the Hub's listing has them."""
+    out = []
+    for name, data in files.items():
+        one = {"rfilename": name, "size": len(data), "blobId": hashlib.sha1(data).hexdigest()}
+        if name.endswith(".safetensors"):
+            one["lfs"] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        out.append(one)
+    return out
 
 
 class Computer:
@@ -101,7 +119,10 @@ class Computer:
         return r.returncode, r.stdout, r.stderr
 
     def person(self, said, size="64x40"):
-        code, shown, missing = as_a_person.run([self.glyd], said, size=size, seconds=300, env=self.env)
+        self.times = []
+        code, shown, missing = as_a_person.run([self.glyd], said, size=size, seconds=300, env=self.env, times=self.times)
+        # (a line that is drawn again and again in its place is as many lines, each as wide as it is)
+        self.lines = [as_a_person.plain(line) for line in re.split(rb"[\r\n]+", shown)]
         return code, as_a_person.plain(shown), missing
 
     def downloaded(self):
@@ -127,7 +148,8 @@ def main():
     config = json.loads(Hub.files["config.json"])
     config["max_position_embeddings"] = a.context
     Hub.files["config.json"] = json.dumps(config).encode()
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+    Hub.listing = listed(Hub.files)
+    server = Server(("127.0.0.1", 0), Hub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     computer = lambda: Computer(glyd, server.server_port)
 
@@ -136,13 +158,12 @@ def main():
     check("without a terminal `glyd` lists its commands, asks nothing and ends well", code == 0 and not out and "glyd help --all" in err and not Hub.asked, err)
 
     question = "Download it and chat? [Y/n, or m for more models]"
-    began = time.monotonic()
     code, shown, missing = new.person([("--see", question), ("--type", "\\x03")])
-    # (measured apart: the console's start and its end are in it, so it is no less than what the person waits)
-    took = time.monotonic() - began
-    check(f"the question comes within {a.within:g} seconds ({took:.1f})", missing is None and took <= a.within, shown)
+    took = new.times[0] if new.times else None
+    listings = [p for p in Hub.asked if p.endswith("/revision/main")]
+    check(f"the question comes within {a.within:g} seconds ({took and round(took, 1)}; {len(listings)} listings asked of the Hub)", missing is None and took <= a.within, shown)
     check("it says the model, its size and that it runs here", all(w in shown for w in ("larger:1b", "on this computer", "It is a download of")), shown)
-    wide = [line for line in shown.splitlines() if len(line) > 64]
+    wide = [line for line in new.lines if len(line) > 64]
     check("no line is wider than the terminal", not wide, "\n".join(wide))
 
     code, shown, missing = new.person([("--see", question), ("--type", "n\\r")])
@@ -162,6 +183,11 @@ def main():
     code, shown, missing = other.person([("--see", question), ("--type", "\\r"), *leave])
     here = other.downloaded()
     check("Enter downloads the first pick and opens it", missing is None and code == 0 and here and all("Larger" in p for p in here), f"{shown}\n{here}")
+
+    Hub.asked.clear()
+    code, out, err = new.alone("fit", "larger:1b", "--json")
+    times = Hub.asked.count("/api/models/stand/Larger/revision/main")
+    check(f"`glyd fit` asks for a model's listing once ({times})", code == 0 and times == 1, "\n".join(Hub.asked) + err)
 
     code, out, err = new.alone("ls", "--all")
     lines = {line.split()[0]: line for line in out.splitlines() if line.strip()}

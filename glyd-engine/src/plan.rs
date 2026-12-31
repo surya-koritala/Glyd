@@ -471,6 +471,14 @@ impl Machine {
         crate::dev::keeping_context(|| gpus_read(crate::dev::Dev::probe_asked()).map(Machine::of_gpus))
     }
 
+    /// The bytes that are free on this computer's GPUs, all of them together and on the one with the most, and whether that is the computer's own memory (a Mac's): with nothing measured, where `read` times a GPU's memory on its
+    /// first use here, a second each. None: there is no GPU, or none that could be read.
+    pub(crate) fn free_on_gpus() -> Option<(u64, u64, bool)> {
+        let gpus = crate::dev::keeping_context(|| gpus_read(crate::dev::Dev::probe_asked())).ok().filter(|g| !g.is_empty())?;
+        let shared = crate::vendor::here().vendor == Vendor::Apple || gpus.iter().any(|g| g.shares.is_some());
+        Some((gpus.iter().map(|g| g.free).sum(), gpus.iter().map(|g| g.free).max()?, shared))
+    }
+
     /// This computer as the CPU backend plans for it (`--device cpu`): its memory and cores, and no GPU, none of which is looked at (a look makes a
     /// context on each, which holds some of its memory).
     pub fn cpu_only() -> Machine {

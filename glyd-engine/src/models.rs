@@ -1319,10 +1319,18 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
         Vec::new()
     };
     // (how each runs here, by the plan of `glyd fit`, those that are here with nothing asked of the network; and the size of each that is not here)
-    let bytes_of = |n: &str| m.families.iter().flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e.bytes))).find(|x| x.0 == n)?.1;
+    let entry_of =
+        |n: &str| m.families.iter().flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e))).find(|x| x.0 == n).map(|x| x.1);
+    let bytes_of = |n: &str| entry_of(n)?.bytes;
     let runs = if a.has("all") {
-        let here = local.iter().map(|l| (crate::service::local_id(l), true));
-        crate::code::runs_here(&here.chain(missing.iter().map(|x| (x.0.clone(), false))).collect::<Vec<_>>())
+        let here = local.iter().map(|l| crate::code::Asked { name: crate::service::local_id(l), here: true, parameters: None });
+        // (one that runs from published packs is taken at fewer bits than four)
+        let not_here = missing.iter().map(|(n, _)| crate::code::Asked {
+            name: n.clone(),
+            here: false,
+            parameters: entry_of(n).filter(|e| e.packs.is_none()).and_then(|e| e.parameters),
+        });
+        crate::code::runs_here(&here.chain(not_here).collect::<Vec<_>>())
     } else {
         Default::default()
     };
