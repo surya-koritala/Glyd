@@ -1404,7 +1404,17 @@ pub fn costs_json(model: &str, a: &crate::args::Args) -> Result<Value> {
         let e = (one.load)(
             &dir,
             &m,
-            &crate::dynamic::split::OneGpuLoad { o, level: p.layout, draft: None, head: None, experts: None, saved: None, embed: false, rest: None },
+            &crate::dynamic::split::OneGpuLoad {
+                o,
+                level: p.layout,
+                draft: None,
+                head: None,
+                experts: None,
+                saved: None,
+                embed: false,
+                layered: false,
+                rest: None,
+            },
         )?;
         let held = crate::conv::Gen::held(&e).ok_or_else(|| Error("the engine did not say what it holds".into()))?;
         Some(Allocated::now(held, crate::conv::Gen::capacity(&e)))

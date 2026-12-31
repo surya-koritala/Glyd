@@ -1888,15 +1888,26 @@ pub struct PerLayerIn {
     pub norm: Norm,
     /// The token's own part from its table `ple_embed` (Gemma 4's); false: the context's part alone (EmbeddingGemma 2's).
     pub own: bool,
+    /// Where that table is held (`TableAt`; a model without one: `Gpu`).
+    pub table: TableAt,
 }
 
-/// The derived form, `own` said only where it is false: Gemma 4's descriptions read as they did before the field.
+impl PerLayerIn {
+    /// The refusal of a model with a table of its own cut over GPUs or machines: every stage's layers read the tokens' rows and the scaled embedding, which the first alone makes.
+    pub const SPLIT_NOT_RUN: &'static str =
+        "per-layer inputs from a table by token (Gemma 4 E2B and E4B) on more than one GPU or machine: this release runs them whole on one GPU";
+}
+
+/// The derived form, `own` said only where it is false and `table` only where it is not `Gpu`: the other descriptions read as they did before the fields.
 impl std::fmt::Debug for PerLayerIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("PerLayerIn");
         s.field("dim", &self.dim).field("layers", &self.layers).field("vocab", &self.vocab).field("norm", &self.norm);
         if !self.own {
             s.field("own", &self.own);
+        }
+        if self.table != TableAt::Gpu {
+            s.field("table", &self.table);
         }
         s.finish()
     }

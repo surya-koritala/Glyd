@@ -222,6 +222,7 @@ pub mod os;
 pub mod otel;
 pub mod others;
 mod own_folder;
+pub(crate) mod own_settings;
 pub mod pack;
 #[cfg(feature = "dev")]
 pub mod packcheck;
@@ -280,6 +281,7 @@ pub mod tower;
 #[cfg(feature = "dev")]
 pub mod tower_check;
 pub mod trace;
+pub mod tune;
 pub mod ui;
 pub mod update_check;
 pub mod variant;

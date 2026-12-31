@@ -232,6 +232,8 @@ pub mod lists {
     pub const MEAN_SILU: StepList = StepList::of(&[Divide(0), Round, SiluProduct, Store(0)]);
     /// An output's gate: slot 1 times the sigmoid of slot 0, rounded.
     pub const SIGMOID_GATE: StepList = StepList::of(&[Sigmoid, Round, Mul(1), Store(1)]);
+    /// A layer's per-layer input: the token's own part (slot 0) times the first number, rounded, plus the context's part (slot 1), rounded, times the second number.
+    pub const LAYER_INPUT: StepList = StepList::of(&[Scale(0), Round, Add(1), Round, Scale(1), Store(7)]);
 }
 
 /// A slot's memory: its first value, and the values from a row to the next and from a row's group to the next (0: every row's, every group's the same). kernels/row_steps.cu's `RowMem`.
@@ -547,6 +549,7 @@ impl RowKern {
                 compiled::<crate::kt::row_one_e2b8_0_0>(dev)?,
                 compiled::<crate::kt::row_one_210_0_0>(dev)?,
                 compiled::<crate::kt::row_one_2100109_0_0>(dev)?,
+                compiled::<crate::kt::row_one_e22801230108_0_0>(dev)?,
                 compiled::<crate::kt::row_each_223_0>(dev)?,
                 compiled::<crate::kt::row_each_24724_0>(dev)?,
                 compiled::<crate::kt::row_each_e2240f_0>(dev)?,
@@ -565,6 +568,7 @@ impl RowKern {
                 compiled::<crate::kt::row_each_210_0>(dev)?,
                 compiled::<crate::kt::row_each_2100109_0>(dev)?,
                 compiled::<crate::kt::row_each_22240112_0>(dev)?,
+                compiled::<crate::kt::row_each_e22801230108_0>(dev)?,
             ],
             sms: dev.sms as u32,
             many: crate::tune!("GLYD_ENGINE_ROW_EIGHTS").and_then(|v| v.parse().ok()).unwrap_or(dev.sms as u64),

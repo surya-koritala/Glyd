@@ -9,7 +9,9 @@
 //! checkpoints' n-gram table), or in FP8 with E8M0 block scales beside it (`X.scale`: DeepSeek-V4.1's Engram tables, E4M3 rows and a scale a run of 32), its
 //! rows decoded as they are gathered: the rows staged are bf16 either way (v0.34.2's decode; the FP8 decode the GPU's load makes, `glyd_gpu::fp8::dequant`).
 //! GLYD_TABLES=gpu or =host (a development build's, or `force` in a check) holds every such table on the GPU (a stored form as the bf16 it decodes to), or on
-//! the host.
+//! the host. The per-layer inputs' table by token (`kinds::PerLayerIn::own`, Gemma 4's) is such a table too: a token's row holds every layer's values, copied into In
+//! where the pass begins, as the embedding's into X (`Dyn::layered_host`), or read there by the ids on the GPU where the plan has it there, lossless (`LoadPlan::layered`,
+//! `Placing::layered`), so that a step need not wait for the token before it.
 
 use super::held::HeldPart;
 use super::ngram::NgramRows;
@@ -42,6 +44,12 @@ pub fn force(at: Option<TableAt>) {
 thread_local! {
     /// The token embedding of the engines this thread loads is on the GPU in the host's place, as where the plan has room for it (`plan::sizing::with_embedding`): for checks.
     pub(crate) static EMBED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "dev")]
+thread_local! {
+    /// `EMBED_HERE` of the per-layer inputs' table (`ModelDesc::layer_table`).
+    pub(crate) static LAYERED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The placement a check (`force`) or GLYD_TABLES (gpu, host) asks of every table read by rows; None: the description's.
@@ -86,6 +94,10 @@ pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
     if d.head.is_some() && at(d.desc.embed.table) {
         out.push(d.embed.clone());
     }
+    // (the per-layer inputs' table by token, Gemma 4's: the model's role `ple_embed`; on the GPU too where the plan has room for it)
+    if d.desc.embed.per_layer.is_some_and(|p| p.own && at(p.table)) {
+        out.extend(layer_names(&d));
+    }
     // (an averaged n-gram embedding's tables, LongCat-Flash-Lite's: the model's role `ngram`)
     if d.desc.embed.ngram.is_some_and(|g| at(g.table)) {
         out.extend(mean_names(&d));
@@ -102,7 +114,7 @@ pub fn host_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
     out
 }
 
-/// The n-gram blocks' tables of the description of the config.json `c` (parsed once), wherever they are held (with the block scales of one stored in FP8): a
+/// The n-gram blocks' tables of the description of the config.json `c` (parsed once), and its per-layer inputs' table by token, wherever they are held (with the block scales of one stored in FP8): a
 /// token reads a few rows of each, not the table (the planner's count of the parameters a token reads, `plan::Shape::tables`). Empty for a config no
 /// description reads.
 pub fn ngram_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
@@ -119,7 +131,13 @@ pub fn ngram_names(c: &crate::runtime::config::ModelConfig) -> Vec<String> {
         .collect();
     let scales: Vec<String> = names.iter().filter_map(|t| d.scales.get(t).cloned()).collect();
     let mean = if d.desc.embed.ngram.is_some() { mean_names(&d) } else { Vec::new() };
-    names.into_iter().chain(scales).chain(mean).collect()
+    let layered = if d.desc.embed.per_layer.is_some_and(|p| p.own) { layer_names(&d) } else { Vec::new() };
+    names.into_iter().chain(scales).chain(mean).chain(layered).collect()
+}
+
+/// The table by token of a description's per-layer inputs (`kinds::PerLayerIn::own`: the model's role `ple_embed`), by name.
+pub(crate) fn layer_names(d: &crate::runtime::describe::Described) -> Vec<String> {
+    d.extra.iter().filter(|(r, _)| r == "ple_embed").flat_map(|(_, s)| s.names()).collect()
 }
 
 /// The tables of a description's averaged n-gram embedding (`kinds::NgramMean`: the model's role `ngram`), by name.
@@ -514,10 +532,11 @@ pub(super) fn mean_row_ids(g: &crate::runtime::kinds::NgramMean, tokens: &[u32],
     out
 }
 
-/// What a stage reads of its tables on the host each pass: the embedding's rows (a chunk's, pinned) where it holds the embedding there, and each n-gram block's
-/// whose table is there (`Staged`).
+/// What a stage reads of its tables on the host each pass: the embedding's rows (a chunk's, pinned) where it holds the embedding there, the per-layer inputs' where
+/// it holds their table there, and each n-gram block's whose table is there (`Staged`).
 pub(super) struct Hosted {
     embed: Option<Pinned>,
+    layered: Option<Pinned>,
     ngram: Vec<Staged>,
     /// The tokens of the pass whose blocks' rows are gathered by their operations (`Staged::owed`).
     tokens: RefCell<Vec<u32>>,
@@ -559,6 +578,7 @@ impl Hosted {
     /// drafts with a head of the model, which reads the next token's row), passes of up to `chunk` rows; None where it holds none there.
     pub(super) fn new(p: &Part, layers: (usize, usize), chunk: usize) -> Result<Option<Hosted>> {
         let embed = p.host_table(p.d.embed).map(|t| Pinned::new(chunk * t.row_bytes)).transpose()?;
+        let layered = p.d.layer_table().and_then(|k| p.host_table(k)).map(|t| Pinned::new(chunk * t.row_bytes)).transpose()?;
         let mut ngram = Vec::new();
         for op in p.d.layers[layers.0..layers.1].iter().flatten() {
             let Op::NgramRows(x) = op else { continue };
@@ -612,8 +632,9 @@ impl Hosted {
             let rows = Pinned::new(chunk * row)?;
             ngram.push(Staged { op: *x, mult, sizes: sizes[..heads].to_vec(), offsets, map, rows, last, owed: Cell::new(false) });
         }
-        Ok((embed.is_some() || !ngram.is_empty()).then_some(Hosted {
+        Ok((embed.is_some() || layered.is_some() || !ngram.is_empty()).then_some(Hosted {
             embed,
+            layered,
             ngram,
             tokens: RefCell::default(),
             #[cfg(feature = "dev")]
@@ -632,6 +653,12 @@ impl Part {
 }
 
 impl Dyn {
+    /// Whether the per-layer inputs' table is on the host, for checks.
+    #[cfg(feature = "dev")]
+    pub(crate) fn table_on_host(&self) -> bool {
+        self.hosted.as_ref().is_some_and(|h| h.layered.is_some())
+    }
+
     /// Whether this stage reads a table on the host (its rows need each pass's tokens on the host: no step is launched before the tokens it reads are there).
     pub(super) fn reads_host_tables(&self) -> bool {
         self.hosted.is_some()
@@ -641,14 +668,47 @@ impl Dyn {
     /// the pinned rows are read by before the next pass writes them (waited for by `ngram_last`); false where the embedding is the GPU's.
     pub(super) unsafe fn embed_host(&self, tokens: &[u32]) -> Result<bool> {
         let (Some(t), Some(rows)) = (self.big.host_table(self.big.d.embed), self.hosted.as_ref().and_then(|h| h.embed.as_ref())) else { return Ok(false) };
+        self.rows_host("the embedding", t, rows, tokens, super::Slot::X)
+    }
+
+    /// The tokens' rows of the per-layer inputs' table (`ModelDesc::layer_table`) from the host into In, where every layer's operation reads its part
+    /// (`Op::LayerInput`): as `embed_host`; false where the table is the GPU's, or the model has none.
+    pub(super) unsafe fn layered_host(&self, tokens: &[u32]) -> Result<bool> {
+        let Some(k) = self.big.d.layer_table() else { return Ok(false) };
+        let (Some(t), Some(rows)) = (self.big.host_table(k), self.hosted.as_ref().and_then(|h| h.layered.as_ref())) else { return Ok(false) };
+        self.rows_host("the per-layer inputs' table", t, rows, tokens, super::Slot::In)
+    }
+
+    /// The rows `tokens` of the table `t` gathered into the pinned `rows` and copied up into the slot `to` on the stream; true.
+    unsafe fn rows_host(&self, what: &str, t: &HostTable, rows: &Pinned, tokens: &[u32], to: super::Slot) -> Result<bool> {
         let bytes = tokens.len() * t.row_bytes;
         if bytes > rows.bytes {
-            return err(format!("{} rows of the embedding, where a pass stages {}", tokens.len(), rows.bytes / t.row_bytes));
+            return err(format!("{} rows of {what}, where a pass stages {}", tokens.len(), rows.bytes / t.row_bytes));
         }
         let ids: Vec<u64> = tokens.iter().map(|&x| x as u64).collect();
         t.gather(&ids, std::slice::from_raw_parts_mut(rows.ptr as *mut u8, bytes))?;
-        copy_h2d_async(self.big.slot(super::Slot::X), rows.ptr, bytes, self.dev.stream)?;
+        copy_h2d_async(self.big.slot(to), rows.ptr, bytes, self.dev.stream)?;
         Ok(true)
+    }
+
+    /// The rows of `n` tokens whose ids are at `ids` on the GPU (int64), from the tables the GPU holds, on the stream: the embedding's into X, and those of the per-layer
+    /// inputs' table into In where the model has one. For a step launched before the host has its tokens; a model with either table on the host launches none (`reads_host_tables`).
+    ///
+    /// # Safety
+    /// `ids` holds n tokens on the device, written before on the stream; a pass holds n rows.
+    pub(super) unsafe fn rows_by_ids(&self, embed: &crate::ffi::Pack, ids: u64, n: usize) -> Result<()> {
+        self.lib.rows(embed, ids, n as i64, self.big.slot(super::Slot::X), self.dev.stream)?;
+        self.layered_by_ids(ids, n)
+    }
+
+    /// `rows_by_ids` of the per-layer inputs' table alone; nothing where the model has none or the host holds it.
+    ///
+    /// # Safety
+    /// As `rows_by_ids`.
+    pub(super) unsafe fn layered_by_ids(&self, ids: u64, n: usize) -> Result<()> {
+        let Some(k) = self.big.d.layer_table().filter(|&k| self.big.host_table(k).is_none()) else { return Ok(()) };
+        let Some(t) = self.big.mats[k].packed_opt().map(|p| p.pack) else { return err("the per-layer inputs' table is not packed") };
+        self.lib.rows(&t, ids, n as i64, self.big.slot(super::Slot::In), self.dev.stream)
     }
 
     /// The pass's n-gram rows from their tables on the host (`tokens`: the pass's, each sequence's rows in a pass of several), staged in pinned memory for the

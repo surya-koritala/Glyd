@@ -1,2 +1,0 @@
-- `glyd cluster`: on a model with recurrent states a conversation's next turn goes on shortly before the last answer where the client changed that answer or left its reasoning out. The machines keep each session's states a second time for it, and `glyd fit --cluster` and `glyd cluster up` count them. A question asked again in other words is read from its start on these models.
-- `glyd-engine rangeworker`: `run_chunk` takes `mark` for a prompt's chunk, and `begin_session`'s `from` goes back to where the last one ended on a model with recurrent states.

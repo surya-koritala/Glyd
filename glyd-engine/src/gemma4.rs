@@ -1,6 +1,6 @@
 //! Gemma 4 (2026) text models' config (`ConfigG4`) and packed weights (its kernel table is src/kern/gemma4.rs's `KernG4`), which the description executor runs (src/dynamic/gemma4.rs),
 //! and the development commands that drive it (`g4check`, `g4score`, `g4prefill`, `g4spec`, ...). The hand-written engine was removed in R3b (#137), after `paritycheck`
-//! found the executor's rows the same bits. The mixture-of-experts 26B-A4B and the E models (per-layer embeddings, shared key-value layers) are refused.
+//! found the executor's rows the same bits. The mixture-of-experts 26B-A4B is refused.
 //!
 //! A layer (research/gemma4-for-the-engine.md): h = norm_in(x); x += norm_post_attn(attention(h)); h = norm_pre_ff(x); x += norm_post_ff(down(gelu(gate h) * up h)); x *= scalar.
 //! Sliding layers (5 of 6): head 256, keys and values of the last `window` positions (a ring), the full rotary at theta 1e4. Global layers: head 512, the keys' projection
@@ -143,10 +143,8 @@ impl ConfigG4 {
         if c.get("enable_moe_block").and_then(Value::as_bool) == Some(true) {
             return err("Gemma 4's mixture of experts (26B-A4B) is not in this engine yet");
         }
-        // (shared key-value layers and the double-wide MLP are the layer kinds' (`Attn::kv_from`): the executor runs them from the description's lowering)
-        if num("hidden_size_per_layer_input").unwrap_or(0) > 0 {
-            return err("Gemma 4's per-layer embeddings (E2B, E4B) are not in this engine yet");
-        }
+        // (shared key-value layers, the double-wide MLP and the per-layer inputs are the layer kinds' (`Attn::kv_from`, `Embed::per_layer`): the executor runs them from
+        // the description's lowering)
         let kinds: Vec<KindG4> = c
             .get("layer_types")
             .and_then(Value::as_array)

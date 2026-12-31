@@ -1,0 +1,261 @@
+A reply that was thinking alone, to the end of its room: the next step writes with the least thinking that the model can be asked for, and is told to. Such a reply
+does not use up the two continuations of an answer. Where three of them come all the same, the words say what a person can do.
+
+diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/context.ts
+--- a/packages/core/src/session/context.ts
++++ b/packages/core/src/session/context.ts
+@@ -102,6 +102,8 @@
+       }
+     | undefined
+   >
++  /** The model with the least thinking it can be asked for. Undefined: the session asks for no more than that, or the model offers no less. */
++  readonly leastThinking: (loaded: Loaded) => Effect.Effect<SessionRunnerModel.Resolved | undefined>
+   readonly request: SessionModelRequest.Interface
+ }
+ 
+@@ -186,6 +188,17 @@
+       return { agent, primary, selected }
+     })
+ 
++    const leastThinking = Effect.fn("SessionContext.leastThinking")(function* (loaded: Loaded) {
++      const { providerID, id, variant: chosen } = loaded.model.ref
++      const info = yield* model.get(providerID, id)
++      const variant = info && minimalVariant(info)
++      if (variant === undefined || variant === chosen) return undefined
++      return yield* resolveModel(
++        { ...loaded.session, model: Model.Ref.make({ providerID, id, variant }) },
++        { kind: "primary", agent: loaded.agent.id },
++      ).pipe(Effect.orElseSucceed(() => undefined))
++    })
++
+     const selectSession = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+       const session = yield* store.get(sessionID)
+       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
+@@ -323,7 +336,7 @@
+       }
+     })
+ 
+-    return Service.of({ select, load, replay, attachmentPaths, resolveModel, selectTitle, request })
++    return Service.of({ select, load, replay, attachmentPaths, resolveModel, selectTitle, leastThinking, request })
+   }),
+ )
+ 
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -1,7 +1,7 @@
+ export * as SessionRunnerLLM from "./llm.js"
+ 
+ import { Message } from "@opencode/ai/effect"
+-import { and, desc, eq, inArray, sql } from "drizzle-orm"
++import { and, desc, eq, sql } from "drizzle-orm"
+ import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+ import { Database } from "../../database/database.js"
+ import { Bus } from "../../bus.js"
+@@ -51,11 +51,21 @@
+ const CONTINUE_AFTER_OUTPUT_LIMIT =
+   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+ 
++const WRITE_AFTER_THINKING =
++  "Your last response used up its room on thinking and wrote nothing (stop reason: length). Do not think any further. Write your answer or make your next tool call now, and take one small step at a time."
++
+ const CONTINUE_AFTER_EMPTY_RESPONSE =
+   "Your previous response had no visible output. Continue and produce a visible response."
+ 
+ const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
+   message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
++
++/** A reply that its length ended while the model was still thinking: nothing of it is an answer. */
++const onlyThought = (message: SessionMessage.Info | undefined) =>
++  message?.type === "assistant" &&
++  message.finish === "length" &&
++  !hasVisibleAssistantOutput(message) &&
++  message.content.some((part) => part.type === "reasoning" && part.text.trim() !== "")
+ 
+ type DrainInput = Parameters<Interface["drain"]>[0]
+ 
+@@ -337,13 +347,20 @@
+           continue
+         }
+         // Only once the check has passed, so what the hook records can't start another compaction.
+-        const loaded =
++        const current =
+           compactedSinceStep && (yield* recordStep(sessionID, false))
+             ? yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load))
+             : checked
+         compactedSinceStep = false
+-        const estimate = loaded === checked ? checkedEstimate : SessionCompaction.estimatePrompt(loaded)
+-        yield* compaction.precompute(Effect.succeed(loaded), estimate)
++        const estimate = current === checked ? checkedEstimate : SessionCompaction.estimatePrompt(current)
++        yield* compaction.precompute(Effect.succeed(current), estimate)
++        // After a reply that was thinking alone, this one step has the least thinking: with as much again it would end the same way.
++        const less = onlyThought(
++          current.messages.findLast((message) => message.type === "user" || message.type === "assistant"),
++        )
++          ? yield* context.leastThinking(current)
++          : undefined
++        const loaded = less === undefined ? current : { ...current, model: less }
+         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
+         const endsTurnTool =
+           (yield* flags.enabled("codemode_agents")) &&
+@@ -475,25 +492,25 @@
+           }),
+           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
+             // The current response is included. User input or any other finish breaks the streak.
+-            const recent = yield* db
+-              .select({
+-                type: SessionMessageTable.type,
+-                finish: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.finish')`,
++            const turns = (yield* store.context(sessionID)).filter(
++              (message) => message.type === "user" || message.type === "assistant",
++            )
++            const streak = turns.slice(
++              turns.findLastIndex((message) => message.type !== "assistant" || message.finish !== "length") + 1,
++            )
++            // Replies that were thinking alone are counted apart: they do not use up the continuations of an answer.
++            const thoughts = streak.filter(onlyThought).length
++            const thought = onlyThought(streak.at(-1))
++            if (thought && thoughts >= 3) {
++              const choice = (yield* context.leastThinking(current)) !== undefined
++              return yield* new StepFailedError({
++                error: {
++                  type: "output-limit",
++                  message: `The model used up its room on thinking. ${choice ? "Choose less thinking under /variants, or ask" : "Ask"} for a smaller step.`,
++                },
+               })
+-              .from(SessionMessageTable)
+-              .where(
+-                and(
+-                  eq(SessionMessageTable.session_id, sessionID),
+-                  inArray(SessionMessageTable.type, ["user", "assistant"]),
+-                ),
+-              )
+-              .orderBy(desc(SessionMessageTable.seq))
+-              .limit(3)
+-              .all()
+-              .pipe(Effect.orDie)
+-            const exhausted =
+-              recent.length === 3 && recent.every((row) => row.type === "assistant" && row.finish === "length")
+-            if (exhausted)
++            }
++            if (streak.length - thoughts >= 3)
+               return yield* new StepFailedError({
+                 error: {
+                   type: "output-limit",
+@@ -501,7 +518,10 @@
+                 },
+               })
+             if (outcome.needsContinuation) return true
+-            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
++            yield* bus.publish(SessionEvent.Synthetic, {
++              sessionID,
++              text: thought ? WRITE_AFTER_THINKING : CONTINUE_AFTER_OUTPUT_LIMIT,
++            })
+             assistantMessageID = SessionMessage.ID.create()
+           }),
+           EmptyResponse: Effect.fn("SessionRunner.continueEmptyResponse")(function* () {
+diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
+--- a/packages/core/test/session-runner.test.ts
++++ b/packages/core/test/session-runner.test.ts
+@@ -248,6 +248,8 @@
+     }).pipe(Effect.andThen(Deferred.succeed(barrier.release, undefined)), Effect.asVoid)
+   return {
+     currentModel: model,
++    /** What the catalog says of the model: the variants it offers. */
++    modelInfo: undefined as Model.Info | undefined,
+     credentialID: undefined as Credential.ID | undefined,
+     compaction,
+     experimental: undefined as ConfigExperimental.Info | undefined,
+@@ -467,7 +469,7 @@
+       changes: () => Stream.never,
+     })
+     const promptModels = Layer.mock(Model.Service, {
+-      get: () => Effect.undefined,
++      get: () => Effect.sync(() => state.modelInfo),
+       all: () => Effect.succeed([]),
+       available: () => Effect.succeed([]),
+       default: () => Effect.undefined,
+@@ -7471,7 +7473,9 @@
+   for (const type of ["text", "reasoning"] as const) {
+     scenario(`continues ${type} after an output token limit`, function* (s) {
+       const nudge =
+-        "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
++        type === "text"
++          ? "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
++          : "Your last response used up its room on thinking and wrote nothing (stop reason: length). Do not think any further. Write your answer or make your next tool call now, and take one small step at a time."
+       const partial =
+         type === "text"
+           ? [
+@@ -7506,6 +7510,72 @@
+         Expected.assistant({ finish: "stop" }, [Expected.text("Finished")]),
+       ])
+       expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
++    })
++  }
++
++  const thinking = () =>
++    TestLLM.complete(
++      { reason: "length" },
++      StreamEvent.reasoningStart({ id: "thought" }),
++      StreamEvent.reasoningDelta({ id: "thought", text: "Still thinking" }),
++      StreamEvent.reasoningEnd({ id: "thought" }),
++    )
++  const choose = (s: { currentModel: LanguageModel; modelInfo: Model.Info | undefined; bus: Bus.Interface }, ids: string[]) => {
++    const [id, providerID] = [Model.ID.make(s.currentModel.id), Provider.ID.make(s.currentModel.provider)]
++    s.modelInfo = Model.Info.make({
++      ...Model.Info.default(providerID, id),
++      variants: ids.map((variant) => ({ id: Model.VariantID.make(variant) })),
++    })
++    return s.bus.publish(SessionEvent.ModelSelected, {
++      sessionID,
++      model: { id, providerID, variant: Model.VariantID.make("high") },
++    })
++  }
++  const variants = Effect.fnUntraced(function* <E, R>(messages: Effect.Effect<readonly SessionMessage.Info[], E, R>) {
++    return (yield* messages).flatMap((message) => (message.type === "assistant" ? [message.model.variant] : []))
++  })
++
++  scenario("has one step write with the least thinking after a reply that was thinking alone", function* (s) {
++    yield* choose(s, ["none", "low", "high"])
++    yield* s.llm.push(thinking(), TestLLM.toolCall("call-echo", "echo", { text: "hello" }), TestLLM.text("Done", "done"))
++
++    yield* s.runPrompt("Make the change")
++
++    expect(s.requests).toHaveLength(3)
++    expect(yield* variants(s.messages)).toEqual(["high", "none", "high"].map((id) => Model.VariantID.make(id)))
++  })
++
++  scenario("does not count thinking alone among the continuations of an answer", function* (s) {
++    yield* choose(s, ["none", "high"])
++    const cut = () =>
++      TestLLM.complete(
++        { reason: "length" },
++        StreamEvent.textStart({ id: "partial" }),
++        StreamEvent.textDelta({ id: "partial", text: "Partial" }),
++        StreamEvent.textEnd({ id: "partial" }),
++      )
++    yield* s.llm.push(thinking(), cut(), cut(), TestLLM.text("Done", "done"))
++
++    yield* s.runPrompt("Write it all")
++
++    expect(s.requests).toHaveLength(4)
++    expect((yield* s.context).at(-1)).toMatchObject(Expected.assistant({ finish: "stop" }, [Expected.text("Done")]))
++  })
++
++  for (const offered of [["none", "high"], []]) {
++    scenario(`says what to do where a model only thinks (${offered.length ? "less can be chosen" : "nothing to choose"})`, function* (s) {
++      yield* choose(s, offered)
++      yield* s.llm.push(thinking(), thinking(), thinking())
++
++      expect(yield* s.runPrompt("Make the change").pipe(Effect.flip)).toMatchObject({
++        error: {
++          type: "output-limit",
++          message: offered.length
++            ? "The model used up its room on thinking. Choose less thinking under /variants, or ask for a smaller step."
++            : "The model used up its room on thinking. Ask for a smaller step.",
++        },
++      })
++      expect(s.requests).toHaveLength(3)
+     })
+   }
+ 

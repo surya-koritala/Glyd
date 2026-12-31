@@ -1,1 +1,0 @@
-- A mixture of experts is whole on the GPU by itself only where every user keeps at least 8,192 tokens of context. With less, its experts go to the computer's memory where they fit there: slower, with the longer context. The plan says which `--context` has the whole model on the GPU, which is faster.

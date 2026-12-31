@@ -1939,7 +1939,7 @@ pub fn serve(a: &Args) -> i32 {
         return fail(&ui, &r);
     }
     // (and a load mode that is none, or a host tier of KV pages that is no size)
-    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
+    if let Err(r) = crate::load_mode::of(a).and(crate::plan::sizing::kv_check(a)).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
     if let Some(p) = group.as_ref().filter(|p| !p.leads()) {
@@ -2125,6 +2125,11 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, beside:
         }
         Ok(None) => {}
         Err(why) => return fail(ui, &Refusal::new(why, "The config file's [mcp] section says the tool servers (docs/config.md)")),
+    }
+    // (a server with a key proves by the account's secret that it is this account's before `glyd connect` and the others send the key to it: made here where the account has
+    // none, as on a computer where glyd service never ran; where it cannot be written the server serves, and they say that they cannot tell whose it is)
+    if api_key(a).is_some() {
+        let _ = crate::service::ensure_secret();
     }
     // (and the folder new weights are loaded from while it runs, #262)
     let weights = &crate::runtime::context::Context::current().weights;
@@ -3120,6 +3125,7 @@ fn draft_model(
         experts: None,
         saved: None,
         embed: false,
+        layered: false,
         rest: None,
     };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
@@ -3371,6 +3377,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    say_no_template(a, &name, &dir, None, ui);
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
@@ -3391,7 +3398,10 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
     let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
-    let bits = if split.is_some() { (plan.weights - plan.tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    // (nor with a table the plan has on the GPU, lossless whatever the level: its bytes in bf16 beside `bf16`)
+    let tables = plan.embed + plan.layered;
+    let whole = plan.bf16 + (tables as f64 * 16.0 / bits(Layout::Tiered)) as u64;
+    let bits = if split.is_some() { (plan.weights - plan.tables - tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
@@ -3421,7 +3431,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         "{name}: about {} on the GPU at the {} level (about {bits:.1} bits per weight, {exact}), in place of {} of bf16.",
         gib(on_gpu),
         level_name(layout),
-        gib(plan.bf16)
+        gib(whole)
     ));
     if c.recognised() {
         ui.borrow_mut().note(&format!("{name}: {}.", crate::runtime::generic::LABEL));
@@ -3475,6 +3485,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
+    crate::tune::started(a, &dir, &gpu.name).iter().for_each(|l| ui.borrow_mut().line(l));
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
     lap(start::TIMED);
@@ -3485,6 +3496,7 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     // (served, the users it holds are said once its step is made: `serve_lossy`)
     let distinct = used.iter().map(|g| g.ordinal).collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct > 1 { format!("{distinct} GPUs") } else { format!("the {}", used.first().map_or(gpu.name.as_str(), |g| g.name.as_str())) };
+    crate::plan::note_start(t0.elapsed().as_secs_f64());
     let line = format!(
         "Ready in {}: {name} on {on}, {}, {} tokens of context{}.",
         fmt_time(t0.elapsed().as_secs_f64()),
@@ -3806,6 +3818,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    say_no_template(a, &name, &dir, None, ui);
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().moving(&loading_status(&name, packed));
     crate::runtime::reference::set_threads(threads);
@@ -3926,6 +3939,25 @@ fn say_rounded(name: &str, dir: &Path, ui: &RefCell<Ui>) {
     if let Some(line) = store::rounded_words(name, dir) {
         ui.borrow_mut().tell(&line);
     }
+}
+
+/// The line of a model that writes text and has no chat template, neither in its files nor of the family's (`own`) nor by `--chat-template`, before it loads: what
+/// a chat is given to it as (`server::chat_text_of`), and what to do where it is a chat model whose folder lacks the file. A file that cannot be read is the load's to refuse.
+fn say_no_template(a: &Args, name: &str, dir: &Path, own: Option<&'static str>, ui: &RefCell<Ui>) {
+    // (an embedding model or a reranker writes no text)
+    if crate::runtime::context::Context::current().embedding.get().is_none() {
+        no_template(a, name, dir, own).iter().for_each(|l| ui.borrow_mut().line(l));
+    }
+}
+
+fn no_template(a: &Args, name: &str, dir: &Path, own: Option<&'static str>) -> Option<String> {
+    let none = template_file(a).is_none() && matches!(Chat::load_or(dir, own), Ok(None));
+    none.then(|| {
+        format!(
+        "{name} has no chat template in its files: a chat reaches it as plain lines (user: ...), and requests with tools are refused. If it is a chat model, \
+         a file of its release is missing from the folder: fetch the release whole (glyd pull ORG/NAME), or give the template with --chat-template FILE."
+    )
+    })
 }
 
 /// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
@@ -4136,6 +4168,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         experts,
         saved: saved.as_ref(),
         embed: plan.embed > 0,
+        layered: plan.layered > 0,
         rest: plan.rest,
     };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
@@ -4589,6 +4622,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (an embedding model or a reranker: known before the load, as `load`'s is)
     embedding_of(model, &dir, served)?;
     say_rounded(&name, &dir, ui);
+    say_no_template(a, &name, &dir, own_template(Some(family)), ui);
     crate::start::lap(crate::start::FILES);
     if let Some(p) = crate::dynamic::span::asked(a)? {
         return load_group(a, &p, model, family, served, &dir, ui);
@@ -4706,6 +4740,7 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);
+    crate::tune::started(a, &dir, &first.name).iter().for_each(|l| ui.borrow_mut().line(l));
     crate::plan::first_use(&mut e, c.num("vocab_size").unwrap_or(0));
     crate::start::lap(crate::start::TIMED);
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
@@ -4736,6 +4771,7 @@ fn dynamic_ready(a: &Args, e: crate::dynamic::split::Run, words: Words, r: &Read
     let mut defaults = sampler::generation_defaults(dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
+    crate::plan::note_start(r.t0.elapsed().as_secs_f64());
     let line = format!(
         "Ready in {}: {name} on {}, {} of weights, {} tokens of context{}.",
         fmt_time(r.t0.elapsed().as_secs_f64()),
@@ -5572,6 +5608,32 @@ mod tests {
         for line in [&chat, &rerank, &embed] {
             assert!(line.contains(" is served at http://127.0.0.1:8000: "), "{line}");
         }
+    }
+
+    /// A model's folder with no chat template is said before the load, with what to do; one that has a template in any of the places it is read from, a family's own
+    /// or the operator's is not.
+    #[test]
+    fn a_folder_without_a_chat_template_is_said() {
+        let dir = std::env::temp_dir().join(format!("glyd-cli-no-template-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen3"}"#).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"eos_token": "x"}"#).unwrap();
+        let run = args(&["serve", "m"]);
+        let said = no_template(&run, "m", &dir, None).expect("said");
+        assert!(
+            said.starts_with("m has no chat template in its files") && said.contains("glyd pull ORG/NAME") && said.contains("--chat-template FILE"),
+            "{said}"
+        );
+        assert_eq!(no_template(&run, "m", &dir, Some("{{ messages }}")), None);
+        assert_eq!(no_template(&args(&["serve", "m", "--chat-template", "t.jinja"]), "m", &dir, None), None);
+        for file in ["chat_template.jinja", crate::chat::COMPAT_TEMPLATE] {
+            std::fs::write(dir.join(file), "{{ messages }}").unwrap();
+            assert_eq!(no_template(&run, "m", &dir, None), None, "{file}");
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        std::fs::write(dir.join("tokenizer_config.json"), r#"{"chat_template": "{{ messages }}"}"#).unwrap();
+        assert_eq!(no_template(&run, "m", &dir, None), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #567: what the operator sets for the chat template is read from the flags (llama.cpp's and vLLM's names for the default arguments, `--no-think` as the one

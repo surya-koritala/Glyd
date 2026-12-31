@@ -22,6 +22,7 @@
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
 //!     cargo xtask corrupt IN OUT SEED                      # one mutation of a file, the round trip's corruption checks (corrupt.rs)
 //!     cargo xtask csv-jsonl IN.csv OUT.jsonl NAME,...      # CSV rows as JSON lines, the telemetry sets' twins (csv_jsonl.rs)
+//!     cargo xtask tool-tables [--check]                    # the guide's tables of tools, from the runs in benchmarks/gpu (tool_tables.rs)
 //!     cargo xtask day0 add NIGHT.tsv RECORD.tsv --checked DAY | day0 page RECORD.tsv OUT.md   # the day-0 record and its guide table (day0.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
@@ -52,6 +53,7 @@ mod route_tables;
 mod sha256;
 mod site_release;
 mod starlings_candidate;
+mod tool_tables;
 mod wheel;
 mod wheel_check;
 
@@ -103,6 +105,7 @@ const TASKS: &str = "tasks:
   starlings-candidate DIR
   corrupt IN OUT SEED
   csv-jsonl IN.csv OUT.jsonl NAME,NAME,...
+  tool-tables [--check]
   day0 add NIGHT.tsv RECORD.tsv --checked YYYY-MM-DD | day0 page RECORD.tsv|- OUT.md";
 
 fn main() {
@@ -126,6 +129,7 @@ fn main() {
         Some("gen-fit-models") => gen_fit_models::main(&repo(), &args[1..], &mut out),
         Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
         Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
+        Some("tool-tables") => tool_tables::main(&repo(), &args[1..], &mut out),
         Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),

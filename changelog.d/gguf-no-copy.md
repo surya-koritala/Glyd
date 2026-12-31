@@ -1,3 +1,0 @@
-- A GGUF file's weights are decoded as they are loaded: no 16-bit copy of them is written to the disk first (2 bytes a weight). The file has to stay where it is. A copy an earlier version made is still read, and `glyd rm` gives its room back.
-- The first line of a start at penguin no longer calls the weights of a quantized GGUF file or checkpoint lossless: it says what the file holds, and that the model is as lossy as the file.
-- A mixture of experts at a lossy level still has its experts packed at the first start: once, which can take minutes. The start says so and how much it writes before it begins, and, in a log too, how long it still takes.

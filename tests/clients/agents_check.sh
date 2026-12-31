@@ -11,7 +11,8 @@
 # containers' (the host's, so that they reach a server of this computer). The server: one with no key, with room for an agent, and its cache's finds told:
 #   GLYD_ENGINE_CACHED_USAGE=1 glyd serve MODEL --context 65536
 # Each agent prints PASS or FAIL and adds a line to OUT/results.jsonl: its version, the model, the requests it made, each prompt's tokens and how many of them the server found in
-# its cache. The exit status is the number of failures. The work is the model's: run it against one that calls tools.
+# its cache; one that did not start has a line too. The guide's table is made from these lines: put the file in a folder of benchmarks/gpu/ with its README.md, then `cargo xtask tool-tables`.
+# The exit status is the number of failures. The work is the model's: run it against one that calls tools.
 set -u
 URL=${1:?usage: agents_check.sh URL --glyd PATH [--only NAMES] [--out DIR] [--tools DIR] [--network NAME]}
 URL=${URL%/}
@@ -32,6 +33,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d)
 mkdir -p "${OUT:=$W/out}" "${TOOLS:=$W/tools}"
 OUT=$(realpath "$OUT") TOOLS=$(realpath "$TOOLS")
+MODEL=$(curl -s "$URL/v1/models" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["id"])') || { echo "no server answers at $URL" >&2; exit 2; }
 bad=0
 for name in opencode cline openhands goose codex aider claude continue hermes qwen-code kilo pi; do
   [ -z "$ONLY" ] || [[ ",$ONLY," == *",$name,"* ]] || continue
@@ -40,7 +42,13 @@ for name in opencode cline openhands goose codex aider claude continue hermes qw
     -v "$HERE/agent_site.py:/etc/python3.13/sitecustomize.py:ro" -e HOME=/w/home -e DO_NOT_TRACK=1 -e GLYD_NO_UPDATE_CHECK=1 node:24-trixie \
     bash /check/agent_task.sh "$URL" "$name" < /dev/null > "$OUT/$name.log" 2>&1
   result=$(tail -n 1 "$OUT/$name.log" | grep '^{"tool"')
-  [ -z "$result" ] || echo "$result" >> "$OUT/results.jsonl"
+  # (an agent that did not come as far as its line, or could not be installed, has one that says so)
+  [ -n "$result" ] || result=$(python3 -I -c 'import datetime, json, sys
+name, model, glyd, why = sys.argv[1:]
+day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+print(json.dumps({"tool": name, "task": "long", "version": "not known", "glyd": glyd, "model": model, "date": day, "passed": False, "note": why.strip()[-300:]}))' \
+    "$name" "$MODEL" "$("$GLYD" --version | head -n 1)" "$(tail -n 3 "$OUT/$name.log")")
+  echo "$result" >> "$OUT/results.jsonl"
   if [[ "$result" == *'"passed": true'* ]]; then
     echo "PASS $result"
   else

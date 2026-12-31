@@ -360,6 +360,23 @@ pub fn disk_free(path: &Path) -> Option<u64> {
 /// The most bytes of a file that are read to see how fast the connection is (`Hub::rate`).
 pub const RATE_MOST: u64 = 64_000_000;
 
+/// Whether a connection could not be made because this computer had no port left for it. Each one out takes one, and one that has ended keeps it for a minute or more, so
+/// a program that makes very many takes them from all. Windows says that the address is in use (10048), Linux and a Mac that it is not available.
+fn no_port_left(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable))
+}
+
+/// What `ask` gives, asked again a few times, later each time, while no port is left: they come free by themselves. Any other failure is given at once.
+fn patient<T>(stopped: &dyn Fn() -> bool, nap: &dyn Fn(Duration), ask: impl Fn() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    for secs in [1, 2, 4, 8] {
+        match ask() {
+            Err(e) if no_port_left(&e) && !stopped() => nap(Duration::from_secs(secs)),
+            r => return r,
+        }
+    }
+    ask()
+}
+
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
@@ -435,7 +452,7 @@ impl Hub {
     /// One GET with its headers, and the token where it goes (`token_goes`), direct or through the environment's proxy for the address (src/net.rs). Over IPv4
     /// alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
-    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
+    /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Where the computer has no port left for it, it waits (`patient`). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
         if let Some(by) = crate::net::offline().or_else(|| crate::plan::given_release(None).map(|_| "a release given by its files")) {
             return Err(other(format!("offline ({by}): {} is not asked", plain(url))));
@@ -453,21 +470,21 @@ impl Hub {
             req.call()
         };
         let said = |e: ureq::Error| net(crate::net::why(&e, url, via.as_ref()));
-        if self.v4.load(Ordering::Relaxed) {
-            return once(&self.agent4).map_err(said);
-        }
-        match once(&self.agent) {
-            Ok(resp) => Ok(resp),
-            Err(first) => match once(&self.agent4) {
+        let ask = || {
+            if self.v4.load(Ordering::Relaxed) {
+                return once(&self.agent4);
+            }
+            once(&self.agent).or_else(|first| match once(&self.agent4) {
                 Ok(resp) => {
                     if !self.v4.swap(true, Ordering::Relaxed) {
                         eprintln!("\nthe connection over IPv6 failed ({first}); going on over IPv4 (GLYD_IPV4=1 skips the wait)");
                     }
                     Ok(resp)
                 }
-                Err(_) => Err(said(first)),
-            },
-        }
+                Err(_) => Err(first),
+            })
+        };
+        patient(&|| self.stopped(), &std::thread::sleep, ask).map_err(said)
     }
 
     /// A GET, the redirects followed by hand: the token only to the host it was meant for.
@@ -1737,10 +1754,29 @@ pub(crate) mod tests {
         mock_with(files)
     }
 
-    /// The Hub in miniature with these files as the repo org/model's.
+    /// A port that is this test's at both addresses that `localhost` may stand for: 127.0.0.1 and, where the computer has it, [::1]. The two have ports of their own, so
+    /// another server at [::1] (a test beside this one has one that answers 404 to everything) may have this one's number, and then gets what is sent to `localhost`.
+    fn both_of_localhost() -> (TcpListener, u16, Option<TcpListener>) {
+        loop {
+            let four = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = four.local_addr().unwrap().port();
+            match TcpListener::bind(("::1", port)) {
+                Ok(six) => return (four, port, Some(six)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(_) => return (four, port, None),
+            }
+        }
+    }
+
+    /// The Hub in miniature with these files as the repo org/model's, a file of it asked for in ranges of 1,024 bytes.
     pub(crate) fn mock_with(files: Vec<(String, Vec<u8>)>) -> (Mock, Hub, PathBuf) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        mock_in(files, 1024)
+    }
+
+    /// The same, in ranges of `range` bytes. Each is a connection of its own here, whose port the system keeps for minutes after it: a file of many MiB is asked for in large ones, or
+    /// Windows, which has 16,384 ports for them, runs out.
+    pub(crate) fn mock_in(files: Vec<(String, Vec<u8>)>, range: u64) -> (Mock, Hub, PathBuf) {
+        let (listener, port, six) = both_of_localhost();
         let m = Mock {
             port,
             log: Arc::new(Mutex::new(Vec::new())),
@@ -1753,8 +1789,13 @@ pub(crate) mod tests {
         };
         let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
         let (about, closed) = (m.about.clone(), m.closed.clone());
+        let (tx, came) = std::sync::mpsc::channel();
+        for l in std::iter::once(listener).chain(six) {
+            let tx = tx.clone();
+            std::thread::spawn(move || l.incoming().flatten().try_for_each(|s| tx.send(s)));
+        }
         std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
+            for s in came {
                 let mm = Mock {
                     port,
                     log: log.clone(),
@@ -1769,7 +1810,7 @@ pub(crate) mod tests {
             }
         });
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
-        let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), 1024, 4);
+        let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), range, 4);
         (m, hub, dir)
     }
 
@@ -1793,6 +1834,51 @@ pub(crate) mod tests {
         let gone = Entry { path: "not-there.safetensors".to_string(), ..e.clone() };
         assert_eq!(hub.rate(&remote, &gone, Duration::from_millis(200)), None);
         assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(), "{}", dir.display());
+    }
+
+    /// With no port left on this computer a request is made again, four times at most and later each time; it ends at once where the download was stopped, and any other failure is not
+    /// waited on.
+    #[test]
+    fn a_request_waits_while_no_port_is_left() {
+        use std::io::{Error, ErrorKind};
+        let run = |fails: usize, stop: bool, e: &dyn Fn() -> Error| {
+            let (asked, naps) = (std::cell::Cell::new(0), std::cell::RefCell::new(Vec::new()));
+            let r = patient(&|| stop, &|d| naps.borrow_mut().push(d.as_secs()), || {
+                asked.set(asked.get() + 1);
+                if asked.get() > fails {
+                    Ok(())
+                } else {
+                    Err(ureq::Error::Io(e()))
+                }
+            });
+            (r.is_ok(), asked.get(), naps.into_inner())
+        };
+        // (as each system says it: Windows' 10048, Linux' 99, a Mac's 49)
+        let said = if cfg!(windows) {
+            10048
+        } else if cfg!(target_os = "macos") {
+            49
+        } else {
+            99
+        };
+        let no_port = || Error::from_raw_os_error(said);
+        assert_eq!(run(0, false, &no_port), (true, 1, vec![]));
+        assert_eq!(run(2, false, &no_port), (true, 3, vec![1, 2]));
+        assert_eq!(run(9, false, &no_port), (false, 5, vec![1, 2, 4, 8]));
+        assert_eq!(run(9, true, &no_port), (false, 1, vec![]));
+        assert_eq!(run(9, false, &|| ErrorKind::ConnectionRefused.into()), (false, 1, vec![]));
+    }
+
+    /// Nobody else can listen where `localhost` leads with this server's port.
+    #[test]
+    fn the_miniature_hub_has_its_port_at_both_addresses_of_localhost() {
+        let (m, hub, dir) = mock();
+        for at in ["127.0.0.1", "::1"] {
+            assert!(TcpListener::bind((at, m.port)).is_err(), "{at}");
+        }
+        let remote = hub.list("org/model", "main").unwrap();
+        hub.fetch(&remote, &wanted(&remote), &|_, _| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1316: what a download makes loses only the group's and others' write, never gains a

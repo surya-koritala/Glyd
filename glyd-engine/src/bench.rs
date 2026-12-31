@@ -88,15 +88,21 @@ pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Kind<'a> {
     prompt: &'a str,
+    /// Each request says that its reply is not guessed ahead (`plain/short`: `glyd tune`'s, which times a server both ways).
+    plain: bool,
     gap: Duration,
     turns: usize,
     arrivals: Option<Arrivals>,
 }
 
+/// What stands before a kind whose requests are not to be guessed ahead (`Kind::plain`).
+const PLAIN: &str = "plain/";
+
 fn kind_parts(kind: &str) -> Result<Kind<'_>> {
     let bad = || {
         Error(format!("prompt {kind}: KIND, KIND+GAPms (as 4k+250ms), KIND+RATErps (as 4k+2rps, or 4k+2rps~0.5 for bursts), KIND*TURNS (as 1k*4), or KIND*TURNS with either"))
     };
+    let (plain, kind) = kind.strip_prefix(PLAIN).map_or((false, kind), |k| (true, k));
     let (rest, gap, arrivals) = match kind.split_once('+') {
         None => (kind, Duration::ZERO, None),
         Some((k, at)) => match at.strip_suffix("ms") {
@@ -108,7 +114,7 @@ fn kind_parts(kind: &str) -> Result<Kind<'_>> {
         None => (rest, 1),
         Some((k, t)) => (k, t.parse::<usize>().ok().filter(|&t| (2..=64).contains(&t)).ok_or_else(bad)?),
     };
-    Ok(Kind { prompt, gap, turns, arrivals })
+    Ok(Kind { prompt, plain, gap, turns, arrivals })
 }
 
 /// A prompt of the kind, different from every other seed's from the first token on. The long ones are random words (about 1.09 tokens a word) and a question that ignores them.
@@ -243,7 +249,7 @@ pub(crate) fn agent() -> crate::net::Client {
 /// One streamed chat completion of a prompt of the kind (`send`).
 fn one(agent: &crate::net::Client, url: &str, model: &str, kind: &str, seed: u64, max_tokens: usize) -> Req {
     match prompt(kind, seed) {
-        Ok(content) => converse(agent, url, model, &Talk { kind, seed, turns: 1, max_tokens, content, from: None }).pop().unwrap_or_default(),
+        Ok(content) => converse(agent, url, model, &Talk { kind, seed, turns: 1, max_tokens, content, from: None, plain: false }).pop().unwrap_or_default(),
         Err(e) => Req { error: Some(e.msg), ..Req::default() },
     }
 }
@@ -259,6 +265,8 @@ struct Talk<'a> {
     content: String,
     /// The first turn's moment in the schedule, which its times are taken from (None: from when it is sent).
     from: Option<Instant>,
+    /// `Kind::plain`.
+    plain: bool,
 }
 
 /// A conversation of `turns` turns that begins with a prompt of the kind: each turn sends the messages so far and gets a reply, and the next adds that reply and a text of its
@@ -273,6 +281,9 @@ fn converse(agent: &crate::net::Client, url: &str, model: &str, talk: &Talk) -> 
             // (the reply is as long as was drawn, where the server knows the field, as this one, vLLM and SGLang do)
             body["max_tokens"] = json!(n.min(talk.max_tokens));
             body["ignore_eos"] = json!(true);
+        }
+        if talk.plain {
+            body["draft"] = json!(false);
         }
         let (mut r, reply) = send(agent, url, &body, talk.from.filter(|_| turn == 0));
         r.turn = turn;
@@ -404,7 +415,7 @@ struct Round {
 /// is begun at its moment whatever the ones before it wait for. One of a schedule is timed from that moment, not from when this program got to send it; the others from when they are sent.
 fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: usize, seed: &mut u64, max_tokens: usize) -> (Vec<Req>, Instant) {
     let failed = |e: String| vec![Req { error: Some(e), ..Req::default() }];
-    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, gap: Duration::ZERO, turns: 1, arrivals: None });
+    let k = kind_parts(kind).unwrap_or(Kind { prompt: kind, plain: false, gap: Duration::ZERO, turns: 1, arrivals: None });
     // (the texts are made before the clock starts: a long one takes longer to make than a short gap)
     let texts: Vec<(u64, Result<String>)> = (0..n)
         .map(|_| {
@@ -426,7 +437,7 @@ fn requests(agent: &crate::net::Client, url: &str, model: &str, kind: &str, n: u
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 let from = k.arrivals.map(|_| at);
                 std::thread::Builder::new().spawn_scoped(s, move || match text {
-                    Ok(content) => converse(agent, url, model, &Talk { kind: k.prompt, seed, turns: k.turns, max_tokens, content, from }),
+                    Ok(content) => converse(agent, url, model, &Talk { kind: k.prompt, seed, turns: k.turns, max_tokens, content, from, plain: k.plain }),
                     Err(e) => failed(e.msg),
                 })
             })
@@ -629,8 +640,22 @@ impl Peak {
 pub(crate) struct Server {
     child: Child,
     pub(crate) url: String,
+    /// The key it was started with, made for this run: no other program of this computer is answered.
+    key: String,
     /// The directory of this run's server log (private to this run, removed with the server).
     dir: std::path::PathBuf,
+}
+
+impl Server {
+    /// A client that sends its key, whose requests take `most` at the longest.
+    fn client(&self, most: Duration) -> crate::net::Client {
+        crate::net::Client::new(move |b| b.timeout_global(Some(most))).with_key(Some(self.key.clone()))
+    }
+
+    /// `agent` for this server.
+    pub(crate) fn agent(&self) -> crate::net::Client {
+        self.client(LONGEST)
+    }
 }
 
 impl Drop for Server {
@@ -727,7 +752,7 @@ fn busy_before(utilization_pct: Option<f64>, used_mib: f64, outside: bool) -> bo
 pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server> {
     // (with no --port the server binds a port of the system's choosing itself (`--port 0`) and says it in its log: no port is chosen here and let go, which
     // another program could take before the server, and be sent the prompts, #1295)
-    let mut port = match a.flag("port") {
+    let port = match a.flag("port") {
         Some(p) => p.parse::<u16>().map_err(|_| Error(format!("--port {p}: not a port")))?,
         None => 0,
     };
@@ -751,6 +776,15 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         // (speculative decoding off, the draft model's and prompt lookup's: the decode rate is then the weights' bytes over the bandwidth, which the ceiling is)
         cmd.arg("--no-draft");
     }
+    up(cmd, model, port, dir, out)
+}
+
+/// The server that `cmd` starts for `model`, its words going to `out` (the log in `dir`), once it answers. `port`: 0 where the system chooses it.
+fn up(mut cmd: Command, model: &str, mut port: u16, dir: std::path::PathBuf, out: std::fs::File) -> Result<Server> {
+    let log = dir.join("server.log");
+    // (a key of this run's own, in the child's environment, where no other account and no list of processes shows it; the person's own is not for it)
+    let key = crate::service::random_hex(16);
+    cmd.env("GLYD_API_KEY", &key).env_remove("VLLM_API_KEY");
     #[cfg(unix)]
     tie::on_exit(&mut cmd);
     let child = cmd
@@ -760,7 +794,8 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
         .map_err(|e| Error(format!("serve: {e}")))?;
     #[cfg(unix)]
     tie::watch(child.id());
-    let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), dir };
+    let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), key, dir };
+    let probe = server.client(Duration::from_secs(10));
     let up = Instant::now();
     loop {
         if port == 0 {
@@ -797,7 +832,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
                 std::fs::read_to_string(&log).unwrap_or_default().lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
             return err(format!("serve {model} stopped ({status}):\n{tail}"));
         }
-        if crate::net::get(&format!("{}/v1/models", server.url)).and_then(|r| r.call()).is_ok() {
+        if probe.get(&format!("{}/v1/models", server.url)).and_then(|r| r.call()).is_ok() {
             return Ok(server);
         }
         if up.elapsed() > Duration::from_secs(1800) {
@@ -807,12 +842,106 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     }
 }
 
-pub(crate) fn get_json(url: &str) -> Option<Value> {
-    get_json_by(&crate::net::Client::new(|b| b), url)
+/// One setup of a model, served for `glyd tune`: started with the flags of `serve` it is given and nothing of the config file's or the environment's, which have been read into them.
+pub(crate) struct Tried {
+    server: Server,
+    agent: crate::net::Client,
+    model: String,
+    seed: u64,
 }
 
-/// The same with the key of `agent`.
-fn get_json_by(agent: &crate::net::Client, url: &str) -> Option<Value> {
+impl Tried {
+    pub(crate) fn start(model: &str, flags: &[(String, Option<String>)]) -> Result<Tried> {
+        let exe = std::env::current_exe().map_err(|e| Error(e.to_string()))?;
+        let dir = private_dir()?;
+        let log = dir.join("server.log");
+        let out = std::fs::OpenOptions::new().write(true).create_new(true).open(&log).map_err(|e| Error(format!("{}: {e}", log.display())))?;
+        let mut cmd = Command::new(exe);
+        // (what the environment and the config file say of a server is in `flags`, where it is for this one: `tune::PASSED`)
+        for f in crate::cmdtable::FLAGS {
+            cmd.env_remove(f.env());
+        }
+        cmd.args(["serve", model, "--config", "none", "--host", "127.0.0.1", "--port", "0"]);
+        for (name, value) in flags {
+            cmd.arg(format!("--{name}"));
+            cmd.args(value);
+        }
+        let server = up(cmd, model, 0, dir, out)?;
+        let agent = server.agent();
+        let named = get_json_by(&agent, &format!("{}/v1/models", server.url)).and_then(|v| v["data"][0]["id"].as_str().map(str::to_string));
+        let model = named.ok_or_else(|| Error("the server lists no model".into()))?;
+        let mut t = Tried { server, agent, model, seed: 1000 };
+        // (kernels, graphs and the server's own caches, before anything is timed)
+        t.speed("short", 1, 32, false, false);
+        Ok(t)
+    }
+
+    /// What a round of `n` requests of the kind `kind` came to in tokens a second: of one reply from its first token on, or, `whole`, all the tokens over all the time, the prompts'
+    /// reading in it. None: a request failed, or wrote too little to say.
+    /// `plain`: the replies are not guessed ahead, whatever the server does by itself.
+    pub(crate) fn speed(&mut self, kind: &str, n: usize, max_tokens: usize, whole: bool, plain: bool) -> Option<f64> {
+        let kind = if plain { format!("{PLAIN}{kind}") } else { kind.to_string() };
+        let r = round(&self.agent, &self.server.url, &self.model, &kind, n, &mut self.seed, max_tokens);
+        if r.errors > 0 {
+            return None;
+        }
+        if whole { Some(r.tokens as f64 / r.tally.seconds) } else { r.decode }.filter(|x| x.is_finite() && *x > 0.0)
+    }
+
+    /// Whether its replies are guessed ahead at all, by what it said as it loaded: a model may have nothing to guess by.
+    pub(crate) fn drafts(&self) -> bool {
+        let said = std::fs::read_to_string(self.server.dir.join("server.log")).unwrap_or_default();
+        !said.lines().any(|l| l.starts_with("Not drafted:"))
+    }
+
+    /// The prompts of the round after this one are those of the first round again, so that every setup is asked the same.
+    pub(crate) fn again(&mut self, seed: u64) {
+        self.seed = seed;
+    }
+}
+
+/// What other programs do on this computer now, in a second of looks at it: how busy the graphics card and the processor are, of 100, and the MiB of the card's memory in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Others {
+    pub card: f64,
+    pub cpu: f64,
+    pub used_mib: f64,
+}
+
+pub(crate) fn others_now() -> Others {
+    let from = cpu_times();
+    let looks: Vec<Value> = (0..5)
+        .map(|i| {
+            std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 300 }));
+            gpu_now()
+        })
+        .collect();
+    let of = |k: &str| median(&looks.iter().filter_map(|l| l[k].as_f64()).collect::<Vec<_>>()).unwrap_or(0.0);
+    let cpu = from.zip(cpu_times()).map_or(0.0, |(a, b)| cpu_share(a, b));
+    Others { card: of("utilization_pct"), cpu, used_mib: of("memory_used_mib") }
+}
+
+/// The processor's time since it started, busy and in all (Linux: the first line of /proc/stat, whose fourth and fifth numbers are its idle time).
+fn cpu_times() -> Option<(u64, u64)> {
+    cpu_line(std::fs::read_to_string("/proc/stat").ok()?.lines().next()?)
+}
+
+fn cpu_line(line: &str) -> Option<(u64, u64)> {
+    let of: Vec<u64> = line.strip_prefix("cpu ")?.split_whitespace().filter_map(|x| x.parse().ok()).take(8).collect();
+    let all: u64 = of.iter().sum();
+    (of.len() >= 5).then(|| (all - of[3] - of[4], all))
+}
+
+fn cpu_share(from: (u64, u64), to: (u64, u64)) -> f64 {
+    let all = to.1.saturating_sub(from.1);
+    if all == 0 {
+        return 0.0;
+    }
+    to.0.saturating_sub(from.0) as f64 * 100.0 / all as f64
+}
+
+/// The JSON at `url`, asked for with the key of `agent` where it has one.
+pub(crate) fn get_json_by(agent: &crate::net::Client, url: &str) -> Option<Value> {
     let mut r = agent.get(url).and_then(|r| r.call()).ok()?;
     serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
 }
@@ -976,7 +1105,10 @@ fn measure_one(a: &Args) -> Result<Value> {
     };
     let url = against.clone().unwrap_or_else(|| server.as_ref().map(|s| s.url.clone()).unwrap_or_default());
     // (the key of a server that asks for one, by the rules `glyd batch --against` has)
-    let key = against.as_ref().map(|u| crate::batch::key_for(u, a, &|name| std::env::var(name).ok())).transpose().map_err(Error)?.flatten();
+    let key = match &server {
+        Some(s) => Some(s.key.clone()),
+        None => against.as_ref().map(|u| crate::batch::key_for(u, a, &|name| std::env::var(name).ok())).transpose().map_err(Error)?.flatten(),
+    };
     let own = a.has("own-glyd").then(|| own_glyd(&url)).transpose()?;
     let client = |most: Duration| match &own {
         Some(own) => crate::net::Client::own(own.clone(), key.as_deref().unwrap_or(""), |b| b.timeout_global(Some(most))),
@@ -1941,6 +2073,55 @@ mod tests {
         stats(&r)
     }
 
+    #[test]
+    fn the_processors_share_is_read_of_its_times() {
+        let (a, b) = (cpu_line("cpu  100 0 100 700 100 0 0 0 0 0").unwrap(), cpu_line("cpu  350 0 150 1300 200 0 0 0 9 9").unwrap());
+        assert_eq!((a, b, cpu_share(a, b), cpu_share(a, a)), ((200, 1000), (500, 2000), 30.0, 0.0));
+        assert!(cpu_line("cpu0 1 2 3 4 5").is_none() && cpu_line("cpu  1 2").is_none());
+    }
+
+    /// The server a bench starts has a key of the run's own, in its environment and not in its words, and the bench's client sends it: a program that stands in for `serve`
+    /// answers no one without it, and says what it was started with.
+    #[cfg(unix)]
+    #[test]
+    fn the_benchs_server_has_a_key_of_its_own() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dir = private_dir().unwrap();
+        let (log, said) = (dir.join("server.log"), dir.join("said"));
+        let out = std::fs::File::create(&log).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo \"$GLYD_API_KEY ${VLLM_API_KEY-none} $*\" > \"$0\"; sleep 60", &said.to_string_lossy(), "serve", "m"]);
+        cmd.env("GLYD_API_KEY", "the-persons").env("VLLM_API_KEY", "the-persons");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let keep = seen.clone();
+        let file = said.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = std::io::Read::read(&mut c, &mut buf).unwrap_or(0);
+                let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let key = std::fs::read_to_string(&file).unwrap_or_default().split(' ').next().unwrap_or("").to_string();
+                let right = !key.is_empty() && got.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {key}")));
+                keep.lock().unwrap().push(got);
+                let body = "{\"data\":[{\"id\":\"m\"}]}";
+                let code = if right { "200 OK" } else { "401 Unauthorized" };
+                let _ = std::io::Write::write_all(
+                    &mut c,
+                    format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                );
+            }
+        });
+        let server = up(cmd, "m", port, dir, out).unwrap_or_else(|e| panic!("{}", e.msg));
+        let told = std::fs::read_to_string(&said).unwrap();
+        let mut words = told.trim().splitn(3, ' ');
+        let (key, vllm, rest) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap());
+        assert!(key.len() == 32 && key == server.key && vllm == "none" && rest == "serve m", "{told}");
+        let url = format!("{}/v1/models", server.url);
+        assert!(get_json_by(&server.agent(), &url).is_some() && get_json_by(&agent(), &url).is_none());
+        assert!(!seen.lock().unwrap().concat().contains("the-persons"));
+    }
+
     /// --draft-compare's speedup: each load's median decode tokens/s a user with drafting over the same load's without, a load measured only one way or
     /// at no speed without left with none.
     #[test]
@@ -2154,8 +2335,10 @@ mod tests {
         rt.tell_cached.store(true, std::sync::atomic::Ordering::Relaxed);
         let addr = crate::server::tests::serve_fake_in(f, None, 4, false, None, &[], rt);
         let url = format!("http://{addr}");
-        let stats = || get_json(&format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap();
-        let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None };
+        let stats = || {
+            get_json_by(&agent(), &format!("{url}/stats")).map(|v| (v["prompt_tokens"].as_f64().unwrap(), v["prefix_hit_tokens"].as_f64().unwrap())).unwrap()
+        };
+        let talk = Talk { kind: "short", seed: 7, turns: 3, max_tokens: 24, content: prompt("short", 7).unwrap(), from: None, plain: false };
         let turns = converse(&agent(), &url, "fake", &talk);
         let errors = || turns.iter().map(|r| r.error.clone()).collect::<Vec<_>>();
         assert_eq!(turns.iter().map(|r| r.turn).collect::<Vec<_>>(), vec![0, 1, 2], "{:?}", errors());
@@ -2273,11 +2456,12 @@ mod tests {
         assert!(parse_loads("short").is_err() && parse_loads("short:0").is_err());
         // requests one after another: the kind carries the time between them, and is the load's name in the result
         assert_eq!(parse_loads("4k+250ms:8").unwrap(), vec![("4k+250ms".to_string(), 8)]);
-        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", gap: Duration::from_millis(250), turns: 1, arrivals: None });
-        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", gap: Duration::ZERO, turns: 1, arrivals: None });
+        assert_eq!(kind_parts("4k+250ms").unwrap(), Kind { prompt: "4k", plain: false, gap: Duration::from_millis(250), turns: 1, arrivals: None });
+        assert_eq!(kind_parts("short").unwrap(), Kind { prompt: "short", plain: false, gap: Duration::ZERO, turns: 1, arrivals: None });
         // a conversation: the turns, with or without a time between the conversations' starts
-        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", gap: Duration::ZERO, turns: 4, arrivals: None });
-        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", gap: Duration::from_millis(250), turns: 4, arrivals: None });
+        assert!(kind_parts("plain/1k*4").is_ok_and(|k| k.plain && k.prompt == "1k" && k.turns == 4));
+        assert_eq!(kind_parts("1k*4").unwrap(), Kind { prompt: "1k", plain: false, gap: Duration::ZERO, turns: 4, arrivals: None });
+        assert_eq!(kind_parts("1k*4+250ms").unwrap(), Kind { prompt: "1k", plain: false, gap: Duration::from_millis(250), turns: 4, arrivals: None });
         assert_eq!(parse_loads("1k*4:8").unwrap(), vec![("1k*4".to_string(), 8)]);
         assert!(parse_loads("1k*1:8").is_err() && parse_loads("1k*x:8").is_err() && parse_loads("5k*4:8").is_err());
         assert!(suite("chat").unwrap().iter().all(|(k, _)| k == "talk" || kind_parts(k).unwrap().turns == 4));

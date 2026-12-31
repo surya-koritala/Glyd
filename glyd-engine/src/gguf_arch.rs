@@ -4068,7 +4068,11 @@ mod tests {
                             m.insert(a.into(), Meta::U32((x * mu(&m, b) as f64) as u32));
                         }
                     }
-                    (Get::Varies(_), 0) => assert!(v.is_none_or(|v| *v == Value::Bool(false)), "{path}: a feed-forward width a layer is not written here"),
+                    // (twice the width in the layers that share keys and values: the converter's list of a width a layer)
+                    (Get::Varies(k), 1) if v == Some(&Value::Bool(true)) => {
+                        let (n, shared, w) = (cu(cfg, "num_hidden_layers"), cu(cfg, "num_kv_shared_layers"), mu(&m, k) as i32);
+                        m.insert(k.into(), Meta::Ints((0..n).map(|l| if l < n - shared { w } else { 2 * w }).collect()));
+                    }
                     (Get::Kinds(k, yes, no_), 0) => {
                         if let Some(a) = v.and_then(Value::as_array) {
                             let mut b: Vec<bool> = a.iter().map(|x| x.as_str() == Some(yes) || (x.as_str() != Some(no_) && panic!("{path}: {x}"))).collect();
@@ -5150,6 +5154,47 @@ mod tests {
         let was = runtime_config("gemma4_model");
         assert_eq!(text(&crate::runtime::describe::describe(&cfg).unwrap()), text(&crate::runtime::describe::describe(&was).unwrap()));
         round_trip("gemma4", cfg, &[], &[], false);
+    }
+
+    /// Gemma 4's two smallest sizes, a small random one of each shape: the inputs a layer reads by token from a table of its own, the last layers on earlier ones' keys and values, and
+    /// (E2B's) their MLPs twice as wide with one key-value head, or (E4B's) one width with two.
+    #[test]
+    fn a_small_gemma4_gguf_with_per_layer_inputs_is_its_release() {
+        for wide in [true, false] {
+            let kinds: Vec<&str> = (0..6).map(|l| if l % 3 == 2 { "full_attention" } else { "sliding_attention" }).collect();
+            let cfg = serde_json::json!({"architectures": ["Gemma4ForCausalLM"], "model_type": "gemma4_text", "hidden_size": 64, "num_hidden_layers": 6,
+                "num_attention_heads": 2, "num_key_value_heads": if wide { 1 } else { 2 }, "head_dim": 32, "global_head_dim": 64, "intermediate_size": 64, "vocab_size": 256,
+                "rms_norm_eps": 1e-6, "sliding_window": 512, "layer_types": kinds, "num_kv_shared_layers": 3, "use_double_wide_mlp": wide, "attention_k_eq_v": false,
+                "hidden_size_per_layer_input": 16, "vocab_size_per_layer_input": 256, "max_position_embeddings": 4096, "hidden_activation": "gelu_pytorch_tanh",
+                "attention_bias": false, "enable_moe_block": false, "final_logit_softcapping": 30.0, "rope_parameters": {
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}}});
+            let d = crate::runtime::describe::describe(&cfg).unwrap();
+            assert!(d.desc.embed.per_layer.is_some_and(|p| p.own) && d.desc.blocks.len() == 18);
+            round_trip("gemma4", cfg, &[], &[], false);
+        }
+    }
+
+    /// ggml-org's GGUF of Gemma 4 E4B, its header recorded: it describes as the release's recorded config does, and every tensor the description reads is in it at the release's shape, the per-layer table
+    /// quantized as stored; the keys, values and key norms the file holds for the layers on another's keys are left out.
+    #[test]
+    fn the_released_gemma4_e4b_gguf_is_its_release() {
+        let (g, record) = recorded_gguf_with("gemma-4-E4B-it-Q4_0");
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{}", e.what));
+        assert_eq!(row.family, "Gemma 4");
+        let d = crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg));
+        let release: Value = serde_json::from_str(include_str!("../tests/fixtures/headers/gemma-4-E4B-it.json")).unwrap();
+        let r = crate::runtime::describe::describe(&serde_json::from_str(release["config"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(format!("{:?}", d.desc), format!("{:?}", r.desc));
+        let table = crate::sizes::Table::from_gguf(&outs);
+        let shapes: BTreeMap<&str, &Vec<u64>> = table.rows.iter().map(|r| (r.name.as_str(), &r.shape)).collect();
+        for n in d.names() {
+            let want: Vec<u64> = d.shapes[&n].iter().map(|&x| x as u64).collect();
+            assert_eq!(shapes.get(n.as_str()), Some(&&want), "{n}");
+        }
+        assert_eq!(shapes.len(), d.names().len());
+        let t = g.tensor("per_layer_token_embd.weight").expect("the table");
+        assert!(crate::gguf_quant::block(t.ty).is_some(), "{}", t.type_name());
     }
 
     /// EmbeddingGemma 2's text encoder, a small random one: the config the file's metadata makes describes as the release's wrapper does, and its tensors

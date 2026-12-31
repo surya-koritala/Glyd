@@ -321,6 +321,7 @@ every step), `fit` says "no estimate" in place of a speed, and null in the JSON,
 it gives what the run measured. The plan ends with the commands that run it as planned (`To run this plan:`): `glyd serve` with the level, the context and the users, and over
 several GPUs the cuts and the GPUs; `glyd cluster up` for a cluster's machines; the Helm chart's values for a pod. Without `--users` the plan is `glyd run`'s, one chat: where a server, which
 keeps more for each user, would load another level or context, the plan's own command is `glyd run` and the server's is given beside it. `--json` has them as `launch`.
+[`glyd tune MODEL`](tune.md) tries the settings on your computer and finds the fastest.
 `--cluster 16,16,24` plans for the machines of a `glyd cluster` before they are joined (each machine's free GPU memory in GiB, with its free
 computer memory after a colon where known: `16:32,24:64`) and prints each machine's layers and bytes. `--goal latency`, `throughput` or `max-context` chooses the level for that among those that load, where you name none: the level predicted
 fastest for one user, the fastest that holds every user in GPU memory, or the longest context (`run` and `serve` take it too). `--machine NAME` plans for another computer (`rtx4060-laptop`, `rtx4080s`,

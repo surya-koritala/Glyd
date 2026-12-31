@@ -48,7 +48,10 @@ fn the_burstiness_is_the_gaps_spread() {
 fn a_loads_rate_is_in_its_name() {
     let kind = |k| kind_parts(k).unwrap();
     assert_eq!(kind("4k+2rps").arrivals, Some(Arrivals { rate: 2.0, burstiness: 1.0 }));
-    assert_eq!(kind("1k*4+0.5rps~0.25"), Kind { prompt: "1k", gap: Duration::ZERO, turns: 4, arrivals: Some(Arrivals { rate: 0.5, burstiness: 0.25 }) });
+    assert_eq!(
+        kind("1k*4+0.5rps~0.25"),
+        Kind { prompt: "1k", plain: false, gap: Duration::ZERO, turns: 4, arrivals: Some(Arrivals { rate: 0.5, burstiness: 0.25 }) }
+    );
     for a in [Arrivals { rate: 2.0, burstiness: 1.0 }, Arrivals { rate: 4.24, burstiness: 0.5 }, Arrivals { rate: 1.0, burstiness: f64::INFINITY }] {
         let name = a.name("talk");
         assert_eq!(kind_parts(&name).unwrap().arrivals, Some(a), "{name}");
@@ -241,7 +244,7 @@ fn requests_at_a_rate_wait_for_no_reply() {
 fn a_request_sent_late_is_timed_from_its_moment() {
     let url = server(1, 1);
     let moment = Instant::now() - Duration::from_millis(700);
-    let talk = Talk { kind: "short", seed: 1, turns: 1, max_tokens: 4, content: "w1 w2".into(), from: Some(moment) };
+    let talk = Talk { kind: "short", seed: 1, turns: 1, max_tokens: 4, content: "w1 w2".into(), from: Some(moment), plain: false };
     let r = converse(&agent(), &url, "fake", &talk).pop().unwrap();
     assert!(r.error.is_none() && r.ttft.unwrap() >= 0.7 && r.late >= Duration::from_millis(700), "{:?} {:?}", r.ttft, r.late);
 }

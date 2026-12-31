@@ -158,6 +158,7 @@ pub(crate) fn walk(
     let kept_of = |n: &str, role: &str| -> Result<Tensor35> {
         Ok(Tensor35 { name: n.to_string(), dtype: if f32(n, role) { "F32" } else { "BF16" }, shape: dims(n)?.iter().map(|&x| x as u64).collect() })
     };
+    let by_token = d.desc.embed.per_layer.is_some_and(|p| p.own);
     let (mut groups, mut moes) = (Vec::with_capacity(layers + 1), 0);
     for span in spans {
         let (mut packs, mut norms, mut streams, mut own, mut parts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -225,7 +226,8 @@ pub(crate) fn walk(
                         let mut members: Vec<String> = products[k].iter().filter_map(|x| names(x)).flatten().collect();
                         members.dedup();
                         match pack(&members)? {
-                            p if p.packable() => packs.push((p, Own::Rest(Part::of(blk, r)))),
+                            // (the branch of a layer's input from a table by token is lossless at every level, as the loader packs it from here: `ModelDesc::lossless`)
+                            p if p.packable() && !(by_token && matches!(blk.body, Body::PerLayer(_))) => packs.push((p, Own::Rest(Part::of(blk, r)))),
                             p => bp.extend(parts_of(&p)),
                         }
                     }

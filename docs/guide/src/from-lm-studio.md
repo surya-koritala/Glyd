@@ -10,13 +10,15 @@ Glyd is a command: `glyd run` opens a chat in the terminal and the same chat as 
 glyd ls
 glyd run ~/.lmstudio/models/PUBLISHER/MODEL/FILE.gguf
 glyd run ~/.lmstudio/models/PUBLISHER/MODEL             # an MLX model is a folder
+glyd run FILE.gguf                                      # or by its file's or folder's name alone
 ```
 
 - The files are read where they are. Glyd never changes, moves or deletes them, and nothing is downloaded.
 - A quantized model is decoded as it is loaded, with no second copy of it on the disk, and it takes more memory than the file
   ([Quantized GGUF files](first-run.md#quantized-gguf-files)).
 - A GGUF's vision part (`mmproj`) is not read, so such a model reads no images.
-- If you moved LM Studio's models folder, `glyd ls` does not find it; the path of a file or folder works from anywhere.
+- If you moved LM Studio's models folder, name it once: `glyd config set model_folders /data/models`. `glyd ls` and `glyd run` look there too, and in any
+  other folder of yours that you name so (several with commas between).
 
 ## Commands
 

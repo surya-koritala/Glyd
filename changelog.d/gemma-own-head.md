@@ -1,1 +1,0 @@
-- A Gemma 4 checkpoint whose head is stored apart from its embedding runs, as GPTQ makes one where it quantizes the head too. It was refused before.

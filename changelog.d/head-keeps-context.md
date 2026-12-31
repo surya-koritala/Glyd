@@ -1,1 +1,0 @@
-- A draft head, a small part of some models that guesses the next tokens, shortens a context you did not name to no less than 16,384 tokens a user, at every level: a GPU with a little more memory never has a clearly shorter context for it. Where the head is left out for this, the start and `glyd fit` say which `--context` makes room for it.

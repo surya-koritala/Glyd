@@ -37,7 +37,7 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   one sequence runs one request at a time (the others wait in order). A model's own draft model (Gemma 4's) guesses for up to
   16 users at once, on an H100 or another whole Hopper GPU for up to 64: a server of more does not load it and says so at its start. A block draft model (DFlash, DFlash 2 and DSpark, `--draft DIR`), which guesses a whole
   block in one pass, guesses for every user of a server whose model one GPU holds whole, whatever layers the model has, and in the place of the model's own draft head.
-- The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
+- The keys and values are in bf16 pages, or in the lossless 12-bit pages where `--kv lossless` (`GLYD_KV=lossless`, or `kv = "lossless"` in the config file) asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
 - `--group-leader HOST:PORT` with `--group-size`, `--group-rank`, `--group-secret` and `--group-interface` (experimental, off by default, not run on two
@@ -2328,7 +2328,9 @@ were read and not compared with another engine's, so `glyd supports` does not li
 - **With a temperature** each masked position is drawn from its row (top_p, top_k and min_p as everywhere) and the rule is `confidence`.
   Positions drawn in the same pass do not know of each other, so a high temperature breaks sentences. A request that names no temperature
   gets 0, where the release's own files say no other.
-- **Tools** are not served with LLaDA2.2: its template writes a call in a way that is not read yet, and a request with tools is refused.
+- **Tools** are not served with LLaDA2.2: its template writes a call as the function's name and then its arguments as JSON, a form the server
+  does not read yet, and a request with tools is refused with that reason.
+- **`glyd fit`** gives the plan and its memory, and no speed: the planner's figures are of a token a pass.
 - **Streaming** sends a block's tokens together, once the block is settled. An end token, a stop token, a stop string and `max_tokens` cut the
   reply inside a block, at the token they name.
 - **The context** ends on a whole block: a reply stops, with the finish reason `length`, where its next block would pass the context.

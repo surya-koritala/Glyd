@@ -91,6 +91,7 @@ fn uses(op: &Op) -> Option<(Vec<Slot>, Vec<Slot>)> {
         // (some columns of a row: the others stay what they were)
         Op::Blend { x, y, .. } | Op::Rows { x, y, .. } | Op::SigmoidGate { x, g: y, .. } => (vec![*x, *y], vec![]),
         Op::NormGate { x, .. } => (vec![*x], vec![]),
+        Op::LayerInput { x, y, .. } => (vec![In, *x, *y], vec![]),
         // (a block routed by its tokens reads the pass's, which stay where they are)
         Op::Moe(m) if m.hash.is_none() => (vec![m.x, m.router_input()], vec![m.y]),
         // (their weights over the streams: `weights`)
@@ -125,6 +126,8 @@ fn apart(d: &ModelDesc, cols: &dyn Fn(&Op) -> Option<usize>, ops: &[Op], op: &Op
         Op::Blend { width, .. } | Op::SigmoidGate { width, .. } => *width,
         Op::Rows { x, from, to, .. } => *if s == *x { from } else { to },
         Op::GatherHeads { own, .. } => *own,
+        Op::LayerInput { x, dim, .. } if s == *x => *dim,
+        Op::LayerInput { y, y_row, .. } if s == *y => *y_row,
         _ => d.width(s),
     }
 }

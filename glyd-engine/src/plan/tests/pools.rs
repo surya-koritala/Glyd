@@ -407,6 +407,33 @@ fn the_twelve_bit_pages_are_planned_only_where_they_reserve_no_more_than_bf16() 
     assert!(t.json(m).contains(r#""kv_format":"12-bit""#) && t.text().contains("keys and values in 12-bit pages"), "{}", t.text());
 }
 
+/// `--kv lossless` asks for what GLYD_KV=lossless does, `--kv bf16` goes over the variable, the variable's older words are bf16, and another word is refused; the plan
+/// says why it stays bf16's, and its command names the flag where it has the pages.
+#[test]
+fn the_kv_flag_is_the_variable_and_the_plan_says_why_not() {
+    let text = fixture("gemma4_12b_config.json");
+    let dir = model_dir("kvflag", "gemma-4-12B", &text);
+    let m = dir.to_str().unwrap();
+    let words = |users: &'static str, kv: &[&'static str]| -> crate::args::Args {
+        args(&[&["fit", m, "--machine", "l4", "--no-draft", "--users", users][..], kv].concat())
+    };
+    let twelve = |variable: bool, kv: &[&'static str]| -> bool {
+        sizing::asking_lossless(variable, || planned(&words("8", kv))).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan").kv12
+    };
+    assert!(twelve(true, &[]) && twelve(false, &["--kv", "lossless"]) && !twelve(true, &["--kv", "bf16"]) && !twelve(false, &[]));
+    assert!(!twelve(false, &["--kv", "off"]) && !twelve(false, &["--kv", "auto"]));
+    let e = planned(&words("8", &["--kv", "12"])).err().unwrap();
+    assert!(e.what.contains("--kv 12") && e.fix.contains("lossless"), "{} {}", e.what, e.fix);
+    let said = |a: &crate::args::Args| -> serde_json::Value { fit_report(a).unwrap().json };
+    let v = said(&words("8", &["--kv", "lossless"]));
+    assert_eq!((&v["kv_format"], &v["kv_lossless"]["taken"], &v["kv_lossless"]["why"]), (&"12-bit".into(), &true.into(), &serde_json::Value::Null));
+    assert!(v["launch"]["serve"].as_str().unwrap().contains(" --kv lossless") && v["launch"]["helm"].as_str().unwrap().contains(r#""--kv","lossless""#), "{v}");
+    let v = said(&words("1", &["--kv", "lossless", "--context", "32768"]));
+    let why = v["kv_lossless"]["why"].as_str().unwrap();
+    assert_eq!((&v["kv_format"], why), (&"bf16".into(), "it would save no memory with 32768 tokens of context and one request at a time"));
+    assert!(said(&words("8", &[]))["kv_lossless"].is_null() && !said(&words("8", &[]))["launch"]["serve"].as_str().unwrap().contains("--kv"));
+}
+
 /// A check that runs the 12-bit pages where a server's plan is bf16's asks for the plan made for them (`sizing::twelve_always`): one user at 32,768 tokens of
 /// gemma-4-12B on an L4 is planned in bf16 for a server (the pages' worst case beside the tokens reserves more), and in 12-bit pages of more bytes for the
 /// check, which the loader's pools then take. Without the pages asked for (no GLYD_KV=lossless) the plan stays bf16's.
@@ -573,6 +600,41 @@ fn pools_hold(
     let most: Vec<usize> = sr.least.iter().map(|l| l * users).collect();
     let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, kv, 0), &sr.per, &sr.covers, &keep, &most, &sr.least);
     Some(blocks.iter().zip(&sr.covers).all(|(&b, &c)| b >= ctx.div_ceil(c)))
+}
+
+/// The same promise on the dynamic route (`size_dynamic`), which a lossless release takes: Qwen4's release for a server whose GPU has the weights and not every user's whole context.
+/// Where its users did not fit, one was planned as a run holds it, without the copies of its states that a server makes, and `serve` refused after the load (a file of the family on an L4 at 32,768 tokens, 2026-12-30).
+#[test]
+fn the_dynamic_routes_pools_hold_the_context_of_the_users_it_plans() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let c = mc(&config);
+    let mut lows = std::collections::HashMap::new();
+    let (mut held, mut fewer, mut without, mut less) = (0, 0, 0, 0);
+    for users in ["1", "4"] {
+        for context in ["16384", "32768"] {
+            let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--users", users, "--context", context]);
+            for free in ((40u64 << 30)..(80 << 30)).step_by(128 << 20) {
+                let gpu = Target { total: free, free, ..super::packs::free_gpu(0, 80, 200 << 30) };
+                let plan = sizing::size_dynamic(&a, "Qwen4-35B-A3B", &table, None, &c, "Qwen4", &[gpu], Some(200 << 30), &|_| false);
+                // (one whose experts are the computer's is no matter of these pools)
+                let Some(p) = plan.ok().filter(|p| p.spread.as_ref().is_some_and(|s| s.host_bytes == 0)) else {
+                    without += 1;
+                    continue;
+                };
+                let what = format!("{users} users, {context} tokens, {free} bytes free: {}", p.text());
+                assert_eq!(p.context.to_string(), context, "{what}");
+                assert!(pools_hold(&mut lows, &c, p.users, p.kv, p.context, p.chunk).expect("no window"), "{what}");
+                held += 1;
+                fewer += usize::from(p.users.to_string() != users);
+                // (a context comes before the copies of states that save reading a prompt again: fewer of them only where all leave no user a whole one)
+                let sr = crate::dynamic::SeqRoom::of(&lows[&(p.context + p.chunk + 16)], p.context, p.chunk);
+                let (copies, most) = (sr.copies(p.users, p.kv), sr.copies(1, u64::MAX));
+                assert!(copies == most || copies < most && p.users == 1 && p.kv < sr.least_bytes(1), "{what}: {copies} copies of {most}");
+                less += usize::from(copies < most);
+            }
+        }
+    }
+    assert!(held > 20 && fewer > 0 && without > 20 && less > 0, "{held} plans, {fewer} of them of fewer users, {less} with fewer copies, {without} without");
 }
 
 /// #1076: a server's users share pools of one context (`Needs::fewer`), and the engine holds every user's states beside them. Qwen4's release on an L4

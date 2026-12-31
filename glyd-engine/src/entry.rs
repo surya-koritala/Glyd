@@ -28,6 +28,7 @@ pub const COMMANDS: &[&str] = &[
     "ps",
     "stop",
     "bench",
+    "tune",
     "batch",
     "names",
     "verify",
@@ -190,6 +191,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         }
     }
     opening.keep = a.pos.get(1).filter(|_| a.pos[0] == "run").map(|m| crate::code::kept_word(m));
+    // a model that is on this computer already, by its file's or folder's name (src/others.rs)
+    if let Some(code) = crate::others::resolve_args(&mut a) {
+        std::process::exit(code);
+    }
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");
@@ -296,6 +301,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("verify") => std::process::exit(crate::cli::verify(&a)),
         // one benchmark harness over HTTP, its regression gate and the speed bar (docs/bench.md)
         Some("bench") => std::process::exit(crate::bench::cmd(&a)),
+        // the settings that are best for a model here, found by trying them
+        Some("tune") => std::process::exit(crate::tune::cmd(&a)),
         // a file of requests in OpenAI's batch format through a model loaded here (or a server's), its answers to a file by custom_id (src/batch.rs)
         Some("batch") => std::process::exit(crate::batch::cmd(&a)),
         // the quality suite of a server, a lossy pack's card against the lossless level, the cards side by side (src/quality.rs, docs/quality.md)

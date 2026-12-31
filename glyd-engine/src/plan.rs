@@ -2917,6 +2917,8 @@ pub struct LoadPlan {
     /// The bytes of the token embedding on the GPU, lossless at every level, where its description reads it by rows on the host (`kinds::TableAt::Host`) and the plan has room left for it once
     /// everything else has its own (`sizing::with_embedding`): among `weights`, no longer among `tables`. 0: it is on the host, or is no such table.
     pub embed: u64,
+    /// The bytes of the per-layer inputs' table by token on the GPU (`kinds::PerLayerIn::own`, Gemma 4's smallest sizes), as `embed`'s are: a step then need not wait for the token before it.
+    pub layered: u64,
     /// The table of the parts the plan has the model by, where that is not the family's own for want of room (`parts::steps`, `sizing::rest_is_short`).
     pub rest: Option<crate::parts::Parts>,
     /// The other tables the same GPU holds the whole model by, for as many users, each with its longest context: longer than the plan's in fewer bits, shorter in more.
@@ -3048,6 +3050,9 @@ impl LoadPlan {
         if self.embed > 0 {
             plan["embedding_on_gpu_bytes"] = self.embed.into();
         }
+        if self.layered > 0 {
+            plan["layer_table_on_gpu_bytes"] = self.layered.into();
+        }
         // (the copies of the smaller matrices, where there are any: as above)
         if let Some(ctx) = self.whole_at {
             plan["whole_on_gpu_context"] = ctx.into();
@@ -3152,6 +3157,9 @@ impl LoadPlan {
         }
         if self.embed > 0 {
             s += &format!("; its token embedding ({}, lossless) on the GPU, where there is room for it", gb(self.embed));
+        }
+        if self.layered > 0 {
+            s += &format!("; its per-layer table ({}, lossless) on the GPU, where there is room for it", gb(self.layered));
         }
         if self.copies > 0 {
             s += &format!("; its smaller matrices once more in 16 bits ({}), where there is room for them", gb(self.copies));
@@ -3786,6 +3794,33 @@ pub fn recall_in(root: &std::path::Path, model: &str, level: &str, gpu: &str) ->
     serde_json::from_str(&std::fs::read_to_string(memo_file(root, model, level, gpu)).ok()?).ok()
 }
 
+/// How long the start took that has just ended, kept with the plan that loaded (`watch_in`'s), for `glyd tune` to say how long its starts will take.
+pub fn note_start(seconds: f64) {
+    note("start_s", serde_json::json!((seconds * 10.0).round() / 10.0));
+}
+
+/// The folder `files` the start's model was read from, kept beside it.
+pub(crate) fn note_files(files: &str) {
+    note("files", files.into());
+}
+
+/// The folder of the last start of `model` at `level` on the GPU `gpu` (`note_files`).
+pub(crate) fn last_files(model: &str, level: &str, gpu: &str) -> Option<String> {
+    Some(recall_in(&crate::store::cache_root(), model, level, gpu)?["files"].as_str()?.to_string())
+}
+
+fn note(key: &str, value: serde_json::Value) {
+    let Some(file) = WATCH.lock().ok().and_then(|g| g.as_ref().map(|w| w.file.clone())) else { return };
+    let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+    v[key] = value;
+    let _ = std::fs::write(&file, v.to_string());
+}
+
+/// How long the last start of `model` at `level` on the GPU `gpu` took here, in seconds (`note_start`).
+pub fn last_start(model: &str, level: &str, gpu: &str) -> Option<f64> {
+    recall_in(&crate::store::cache_root(), model, level, gpu)?["start_s"].as_f64()
+}
+
 /// The bytes of a GPU's free memory to plan as already taken, from what the last load of `model` at `level` on `gpu` took beyond its plan (`LoadPlan::report`'s
 /// `gpu_used_bytes` over `planned_gpu_used_bytes`): the planner's calibration on this machine, at most 1 GiB (a load that took far more met another program
 /// at the same time) and none where the load said nothing of the GPU's memory.
@@ -4058,6 +4093,17 @@ pub fn observe(prompt: usize, first_s: f64, made: usize, decode_s: f64) {
     if let Some(w) = WATCH.lock().ok().as_ref().and_then(|g| g.as_ref()) {
         keep(w, prompt, first_s, made, decode_s);
     }
+}
+
+/// Replies of one person that `glyd tune` timed with the setup `a` (`glyd fit`'s words for it), at `speeds` tokens a second, kept with the setup's plan as a run's own are: a server
+/// of several places keeps none.
+pub(crate) fn tried(a: &crate::args::Args, speeds: &[f64]) {
+    // (a short question and as long a reply as `tune` asks for)
+    const ASKED: (usize, usize) = (64, 256);
+    let Ok(f) = planned(a) else { return };
+    let Some(lp) = f.plan.chosen.and_then(|c| c.load) else { return };
+    let Some(w) = watch_of(&crate::store::cache_root(), &f.model, &lp, f.shape, f.machine) else { return };
+    speeds.iter().filter(|x| **x > 0.0).for_each(|x| keep(&w, ASKED.0, 0.0, ASKED.1, (ASKED.1 - 1) as f64 / x));
 }
 
 /// `observe` against the plan of `w`.
@@ -4410,8 +4456,16 @@ pub fn unmodelled_of(config: &ModelConfig) -> Option<&'static str> {
 fn unmodelled_in(d: &crate::runtime::describe::Described) -> Option<&'static str> {
     use crate::runtime::kinds::{Body, IndexForm, Mixer};
     let dash = |b: &crate::runtime::kinds::Block| matches!(&b.body, Body::Mixer(Mixer::Attention(a)) if a.indexer.as_ref().is_some_and(|ix| matches!(ix.form, IndexForm::Dash(_))));
+    // (a text diffusion model: the figures are of a pass that writes one token)
+    if d.steps.is_some() {
+        return Some(BLOCKS_UNMODELLED);
+    }
     d.desc.blocks.iter().any(dash).then_some(DASH_UNMODELLED)
 }
+
+/// `unmodelled_of`'s reason for a text diffusion model.
+pub const BLOCKS_UNMODELLED: &str =
+    "it writes a block of tokens at a time over several passes, as many as the text needs, and the planner's figures are of a token a pass";
 
 /// `unmodelled_of`'s reason for an attention with a DASH router.
 pub const DASH_UNMODELLED: &str = "its sparse attention's router picks the blocks it reads at every step, a time the planner has no measured figure for";
@@ -4438,6 +4492,28 @@ pub struct Planned {
 }
 
 impl Planned {
+    /// Why the plan has its keys and values in bf16 where the 12-bit lossless pages are asked for (`--kv lossless`), in words. None: they are not asked for, the plan
+    /// has them, or there is no plan.
+    pub(crate) fn why_bf16(&self, a: &crate::args::Args) -> Option<String> {
+        if !sizing::twelve_pages(a) {
+            return None;
+        }
+        if self.machine.devices.is_empty() {
+            return Some("only an NVIDIA GPU keeps them so".into());
+        }
+        let lp = self.plan.chosen.as_ref()?.load.as_ref().filter(|lp| !lp.kv12)?;
+        Some(if self.shape.kv12_rings.is_empty() {
+            "the model's kind of attention has no such form".into()
+        } else if lp.draft > 0 {
+            "a draft model runs beside it (--no-draft leaves it out)".into()
+        } else if lp.spread.as_ref().is_some_and(|s| s.devices.len() > 1) {
+            "the model is spread over several GPUs".into()
+        } else {
+            let users = if lp.users == 1 { "one request at a time".to_string() } else { format!("{} requests at once", lp.users) };
+            format!("it would save no memory with {} tokens of context and {users}", lp.context)
+        })
+    }
+
     /// What the chosen plan's load commits of Windows' memory for programs, and that memory as it is (`room::of_a_plan`): of this computer's own plan alone.
     pub(crate) fn programs(&self, a: &crate::args::Args) -> Option<(u64, crate::room::Programs)> {
         if a.has("machine") || a.has("cluster") {
@@ -4619,6 +4695,7 @@ fn takes_twelve(a: &crate::args::Args, sh: &Shape) -> bool {
 pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     use crate::ui::Refusal;
     let given = a.need(1, "MODEL").map_err(|e| Refusal::new(e.msg, "glyd-engine fit MODEL[:LEVEL]"))?;
+    sizing::kv_check(a)?;
     let (model, layout) = levels::parse(given, a.has("lossy")).map_err(|e| Refusal::new(e.what, e.fix))?;
     let tagged = levels::split_tag(given).1.is_some() || a.has("lossy");
     // (a pack given by its own name, a glyd-v7 directory or a `glyd/NAME-LEVEL` repository: its level is its own and the plan is of that level alone,
@@ -4680,7 +4757,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         crate::support::check_in(&config, model, &name, "penguin")?;
     }
     let sh = shape_of(model, &config).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
-    let mut sh = if takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
+    let mut sh = sh;
     // (a model a lowering runs only within the positions where its indexers keep every key, `dynamic::lower::whole_within`: its longest context here
     // is those positions, a longer one is refused below in the words of any context past a model's, and the plan says why)
     let described = crate::runtime::describe::describe_config(&config).ok();
@@ -4704,6 +4781,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
+    // (the CPU's backend and a Mac's GPU keep them as they are, whatever is asked)
+    let sh = if !machine.devices.is_empty() && takes_twelve(a, &sh) { sh.in_twelve() } else { sh };
     let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };
     // (a pass bounded by construction: a model and context whose one-token pass is too long on the Apple GPU is refused, as `run` refuses it)
     if let (Some(_), Some(d)) = (&metal, &described) {
@@ -5201,17 +5280,15 @@ impl Launch {
             return Some(Launch { run: None, serve: None, cluster, helm: None });
         }
         let gpus = if m.devices.is_empty() { 0 } else { own.len() };
-        let extra = if in_pod.len() < 2 || place.is_empty() {
-            String::new()
-        } else {
-            let words: Vec<String> = place_on(&in_pod).split_whitespace().map(|w| format!("\"{w}\"")).collect();
-            format!(" --set-json 'server.extraArgs=[{}]'", words.join(","))
-        };
+        let kv = if lp.kv12 { " --kv lossless" } else { "" };
+        let in_pod = if in_pod.len() < 2 || place.is_empty() { String::new() } else { place_on(&in_pod) };
+        let words: Vec<String> = format!("{kv}{in_pod}").split_whitespace().map(|w| format!("\"{w}\"")).collect();
+        let extra = if words.is_empty() { String::new() } else { format!(" --set-json 'server.extraArgs=[{}]'", words.join(",")) };
         // (the container's image has no NCCL)
         let helm = (gpus > 0 && !place.contains("nccl")).then(|| {
             format!("helm install glyd deploy/helm/glyd --set model.name={quoted} --set model.context={} --set model.users={} --set gpu.count={gpus}{extra} --set apiKey.secretName=SECRET", lp.context, lp.users)
         });
-        Some(Launch { run: None, serve: Some(format!("glyd serve {base}{place}")), cluster: None, helm })
+        Some(Launch { run: None, serve: Some(format!("glyd serve {base}{kv}{place}")), cluster: None, helm })
     }
 
     /// The commands of a run's plan `c` (`fit` without `--users`), where a server of one user is planned as `server`: a server keeps more beside each user's
@@ -5274,6 +5351,13 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     v["model"] = serde_json::json!(given);
     v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
     v["positions"] = serde_json::json!(f.positions);
+    // (the longest context the model reads, whatever fits: what a screen says beside the one that does)
+    v["model_context"] = f.shape.max_ctx.into();
+    // (the 12-bit pages asked for: null where the plan has them, else why it has bf16's)
+    let bf16 = f.why_bf16(a);
+    if sizing::twelve_pages(a) {
+        v["kv_lossless"] = serde_json::json!({"taken": bf16.is_none(), "why": bf16});
+    }
     v["parameters"] = serde_json::json!(f.shape.params().round());
     v["pack_level"] = serde_json::json!(f.packed);
     v["host"] = serde_json::json!({
@@ -5309,11 +5393,18 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     if let Some(l) = &launch {
         s += &l.text();
+        // (the plan reckons; the settings that are fastest are found by trying them, on the computer itself)
+        if l.serve.is_some() && a.flag("machine").is_none() {
+            s += &format!("  to find the fastest settings by trying them here: glyd tune {}\n", shell_word(&given));
+        }
     }
     s += &host_text(p, &f.machine, f.margin);
     if let Some((need, programs)) = f.programs(a) {
         v["windows_memory"] = programs.json(need);
         s += &programs.line(need);
+    }
+    if let Some(why) = &bf16 {
+        s += &format!("Keys and values in bf16, not in 12 bits: {why}.\n");
     }
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
@@ -6717,11 +6808,25 @@ pub mod sizing {
     /// no level is given up for it. There a prompt's rows are read on the GPU and not gathered by the host. Not
     /// where the experts or layers are in the computer's memory, whose places on the GPU are worth more, nor across GPUs; and not where the development switch keeps every table on the host.
     pub(crate) fn with_embedding(p: LoadPlan, e: Option<Embedding>) -> LoadPlan {
-        let Some(e) = e.filter(|e| p.tables >= e.stored && p.free >= p.gpu_total() + e.held) else { return p };
-        if p.experts.is_some() || p.spread.is_some() || crate::dynamic::tables::forced() == Some(crate::runtime::kinds::TableAt::Host) {
-            return p;
+        match e.filter(|e| table_fits(&p, e)) {
+            Some(e) => LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p },
+            None => p,
         }
-        LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, embed: e.held, ..p }
+    }
+
+    /// The plan `p` with the per-layer inputs' table by token `e` on the GPU, by the rule of the token embedding (`with_embedding`): the last thing to be given room, once every user has its context.
+    /// There a step's rows are read by the ids the GPU has, and the step is launched before the host has the token; from the host each step waits for the one before it.
+    pub(crate) fn with_layered(p: LoadPlan, e: Option<Embedding>) -> LoadPlan {
+        match e.filter(|e| table_fits(&p, e)) {
+            Some(e) => LoadPlan { weights: p.weights - e.stored + e.held, tables: p.tables - e.stored, layered: e.held, ..p },
+            None => p,
+        }
+    }
+
+    /// Whether the table `e`, which the plan `p` has on the host, can be on the GPU in what is left of it: one GPU that holds the whole model, and no switch that keeps every table on the host.
+    fn table_fits(p: &LoadPlan, e: &Embedding) -> bool {
+        let whole = p.experts.is_none() && p.spread.is_none();
+        whole && p.tables >= e.stored && p.free >= p.gpu_total() + e.held && crate::dynamic::tables::forced() != Some(crate::runtime::kinds::TableAt::Host)
     }
 
     /// The context a user keeps before what every token goes through is in more bits (`rest_is_short`), and before a draft head has its room (`head_first`): what a coding agent's first message takes, its tools and rules among it.
@@ -6891,6 +6996,7 @@ pub mod sizing {
                 spread: None,
                 tables: 0,
                 embed: 0,
+                layered: 0,
                 rest: None,
                 rest_else: Vec::new(),
                 rest_plain: None,
@@ -7025,16 +7131,28 @@ pub mod sizing {
         dense_fit(cfg, dense_row(), name, gpu, free, layout, asked, users, cublas, false, false, false)
     }
 
-    /// Whether the plan of `a` may put its keys and values in the executor's 12-bit lossless pages (src/dynamic/kvpages.rs): GLYD_KV=lossless asks for them, and the
+    /// Whether the plan of `a` may put its keys and values in the executor's 12-bit lossless pages (src/dynamic/kvpages.rs): `--kv lossless` asks for them, and the
     /// plan is a server's (`served`: `serve`, or `fit --users`), whose scheduler holds its sequences in pools of blocks, which the pages are (`Dyn::page`); `run`
     /// answers one prompt by itself, in rings of its own. Each path's plan takes them where its description's rings take them and they reserve no more than bf16
     /// (`one_gpu_pages`, `size_dynamic_at`).
     pub(crate) fn twelve_pages(a: &Args) -> bool {
-        lossless_asked() && served(a)
+        lossless_asked(a) && served(a)
     }
 
-    /// Whether GLYD_KV=lossless asks for the executor's 12-bit lossless pages (a test's thread says so for itself alone: `asking_lossless`).
-    pub(crate) fn lossless_asked() -> bool {
+    /// `--kv` of `a`, refused where it is no format of the keys and values. The words the variable had before it was a flag's (auto, off) are bf16, as they were.
+    pub fn kv_check(a: &Args) -> Done<()> {
+        match a.flag("kv") {
+            None | Some("bf16" | "lossless" | "auto" | "off") => Ok(()),
+            Some(v) => Err(Refusal::new(format!("--kv {v}: not a format of the keys and values"), "Give bf16 (the default) or lossless (12 bits a value)")),
+        }
+    }
+
+    /// Whether `--kv lossless` asks for the executor's 12-bit lossless pages, or GLYD_KV does where no flag is given: `serve` and `service` have the variable as the
+    /// flag (src/config.rs), `fit` reads it here (a test's thread says so for itself alone: `asking_lossless`).
+    pub(crate) fn lossless_asked(a: &Args) -> bool {
+        if let Some(v) = a.flag("kv") {
+            return v == "lossless";
+        }
         #[cfg(test)]
         if let Some(on) = LOSSLESS.with(std::cell::Cell::get) {
             return on;
@@ -7470,6 +7588,8 @@ pub mod sizing {
         /// The token embedding, where it is one of those tables and its loader can hold it on the GPU instead (`split::OneGpu::embeds`): its bytes as stored, among `tables`, and what the GPU
         /// takes for it (`with_embedding`).
         pub embed: Option<Embedding>,
+        /// The per-layer inputs' table by token, likewise (`with_layered`).
+        pub layered: Option<Embedding>,
         /// The bytes that its smaller matrices take once more in bf16 (`with_copies`): those of its layers, without its routed experts, whose shape has the products that read such a copy (`skinny::whole::shape`).
         pub copies: u64,
         /// What passes of each of `PASSES` rows take more of the GPU than those of a chunk: the model, and beside it a draft head whose guesses ride in a server's steps. None: its description has an operation whose
@@ -7479,7 +7599,7 @@ pub mod sizing {
         pub wider: u64,
     }
 
-    /// The token embedding a description reads by rows on the host: its bytes as stored there, and on the GPU, where it is lossless at every level, for the host reads the release's own values.
+    /// The token embedding, or the per-layer inputs' table by token, that a description reads by rows on the host: its bytes as stored there, and on the GPU, where it is lossless at every level, for the host reads the release's own values.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct Embedding {
         pub stored: u64,
@@ -7873,11 +7993,16 @@ pub mod sizing {
         let (stored, tower_gpu) = (host_tables(model, packed, &host, &d), tower_room(&d, c));
         let tables = stored.values().sum::<u64>();
         // (its token embedding, where it is one of them and the level's loader can hold it on the GPU instead: `with_embedding`)
-        let embed =
-            stored.get(&d.embed).filter(|_| crate::dynamic::split::one_gpu(&d).is_ok_and(|g| g.embeds)).zip(d.shapes.get(&d.embed)).map(|(&stored, s)| {
+        let on_gpu = |name: &String| {
+            stored.get(name).zip(d.shapes.get(name)).map(|(&stored, s)| {
                 let bf16 = 2 * s.iter().product::<usize>() as u64;
                 Embedding { stored, held: (bf16 as f64 * bits(Layout::Tiered) / 16.0) as u64 }
-            });
+            })
+        };
+        let one = crate::dynamic::split::one_gpu(&d);
+        let embed = on_gpu(&d.embed).filter(|_| one.as_ref().is_ok_and(|g| g.embeds));
+        // (and its per-layer inputs' table by token: `with_layered`)
+        let layered = crate::dynamic::tables::layer_names(&d).first().and_then(on_gpu).filter(|_| one.as_ref().is_ok_and(|g| g.layered));
         let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
         let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
@@ -8116,6 +8241,7 @@ pub mod sizing {
             tables,
             tower: tower_gpu,
             embed,
+            layered,
             copies,
         })
     }
@@ -8281,6 +8407,7 @@ pub mod sizing {
         let (lv, p) = if steps.is_empty() { planned(None)? } else { step_of(steps.into_iter().map(|t| (t, planned(Some(t)))).collect())? };
         let rings = lv.head.as_ref().and_then(|h| h.as_ref().ok()).map_or(&[][..], |h| &h.rings);
         let p = with_embedding(lv.layers.iter().fold(p, |p, l| with_notes(a, p, &l.low, rings)).with_tables(lv.tables), lv.embed);
+        let p = with_layered(p, lv.layered);
         let p = if copies_asked(a, devs.iter().max_by_key(|t| t.free)) { with_copies(p, lv.copies) } else { p };
         tables_locked(a, &name, &p, host)?;
         Ok(p)
@@ -8461,7 +8588,7 @@ pub mod sizing {
                 w => LoadPlan { head: w.head, ..with_room(p) },
             },
             Some(Ok(_)) if served(a) && draft == 0 => {
-                LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into()), ..with_room(p) }
+                LoadPlan { head: Head::Left("its guesses are not taken back from 12-bit pages (--kv lossless)".into()), ..with_room(p) }
             }
             Some(Err(why)) if served(a) && draft == 0 => LoadPlan { head: Head::Left(why.clone()), ..with_room(p) },
             _ => with_room(p),
@@ -8934,6 +9061,7 @@ pub mod sizing {
             }),
             tables: 0,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -10049,6 +10177,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -10362,7 +10491,7 @@ pub mod sizing {
             return left(format!("a server does not load it at the {} level yet", p.level), p);
         }
         if p.kv12 {
-            return left("its guesses are not taken back from 12-bit pages (GLYD_KV=lossless)".into(), p);
+            return left("its guesses are not taken back from 12-bit pages (--kv lossless)".into(), p);
         }
         let whole = |s: &crate::plan::Spread| s.devices.len() == 1 && s.cuts.is_empty() && !s.across && !s.coded && s.host_bytes == 0 && s.dense == 0;
         let Some(gpu) = p.spread.as_ref().filter(|s| whole(s)).and_then(|s| devs.iter().find(|t| s.devices.first() == Some(&t.ordinal))) else {
@@ -10830,6 +10959,14 @@ pub mod sizing {
                 None => {
                     kv_layers = with(0);
                     (fitted, twice) = place(&kv_layers);
+                    // (a server holds that one in pools too where one GPU has the whole model, with a copy of its states at its prompt's end that a run makes none of, and with as many as fit of the pool of
+                    // copies that saves reading a prompt again, `SeqRoom::copies`: the context comes before those. Where it fits so, the plan is a server's, of as many of its users as have room)
+                    let whole = |cut: &Option<(Vec<usize>, Vec<i32>)>| matches!(cut, Some((c, d)) if c.is_empty() && d.len() == 1);
+                    if whole(&fitted.1) {
+                        kv_layers = with(seq.as_ref().map_or(0, |s| s.bare_bytes().saturating_sub(one_seq)));
+                        (fitted, twice) = place(&kv_layers);
+                        served = whole(&fitted.1);
+                    }
                 }
             }
         }
@@ -11309,6 +11446,7 @@ pub mod sizing {
             }),
             tables,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -11834,6 +11972,7 @@ mod tests {
             spread: None,
             tables: 0,
             embed: 0,
+            layered: 0,
             rest: None,
             rest_else: Vec::new(),
             rest_plain: None,
@@ -11914,6 +12053,9 @@ mod tests {
 
     // (#970, #996: Qwen4's tables on the host and its tower's room, a file of their own)
     mod qwen4_host;
+
+    // (Gemma 4's smallest sizes: their per-layer table by token)
+    mod gemma;
 
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
     fn recorded_release(name: &str) -> (String, crate::sizes::Table) {
@@ -12092,6 +12234,8 @@ mod tests {
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
     /// matrices are with the stage that holds them (`sizing::Ends`).
+    /// Written anew 2026-12-31 for three served plans on the RTX 4080 SUPER that had one sequence as a run holds it, which a server's pools did not hold (`SeqRoom::copies`): Qwen3.5-9B's at penguin has the
+    /// copies of its states that fit, at the same context; GLM-5.3-Flash's at penguin and hummingbird hold three of the four users.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

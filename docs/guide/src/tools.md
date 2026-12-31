@@ -2,7 +2,7 @@
 
 `glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
 what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
-(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)).
+(`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)), and `glyd connect TOOL --check` says whether the tool will work.
 
 | Tool | What it is given | `glyd connect` |
 | :--- | :--- | :--- |
@@ -43,6 +43,19 @@ shows what changes, writes it, and says how to start the tool. It does so for `c
 - **After another model** is served, run it again: the file has the model's name and its context.
 
 Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
+
+## Whether it will work
+
+```sh
+glyd connect codex --check
+```
+
+asks the server what the tool will ask it, and answers in one line each: that a server is there, that it takes the key, that the tool's own file names this server and its
+model, that the context has room for an agent, and that the model calls a tool it is given, asked the way the tool asks. A line that is not right ends with what mends it, and the
+command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the last line's request is the only one the model answers. With the
+background service that request loads the model.
+
+It has been run for each of the eight tools against a small LFM model on Linux ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/rtxa6000-connect-check-2026-12-30)).
 
 ## Containers
 
@@ -263,6 +276,8 @@ The releases up to v0.43.0 do not have it.
   word is a model's name, whatever folders are here.
 - **More than one window.** A second `glyd code`, in another folder or terminal, works on the model that the first one loaded. It stays until the last of them is
   closed. A window opened with `--context N` has a server of its own.
+- **How long, and for how many.** A model that `glyd code` loads answers two requests at once and stays until its room is needed, unless your settings say otherwise
+  (`users`, `keep_alive`).
 - **Another model.** `ctrl+p`, then *Switch model*, lists every model of this computer that calls tools. Choosing one loads it, which the screen says while it lasts.
   Where a `glyd serve` of yours answers, its one model is the list.
 - **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
@@ -275,6 +290,11 @@ The releases up to v0.43.0 do not have it.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
   forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
+- **Many chats in less memory.** *Compress chat memory*, under *More* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
+  16, with every value as it was. It is worth it with many people at once: with 16 of them it can be about a fifth less memory. For one request at a time it saves nothing, and for two
+  very little, for room is set aside for values that do not compress. While it is on the model does not draft, so it is off unless you turn it on. The setting says what it saves with your
+  model as it is set, or why it is not for that model. `glyd serve MODEL --kv lossless` and `kv = "lossless"` in the config file do the same, and `glyd fit MODEL
+  --users N --kv lossless` shows the plan with it.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
   a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. The list of providers to connect
   (`/connect`, and Providers in the page's settings) has those alone that you have set up, by naming them in the settings below. An agent that a project adds and
@@ -283,6 +303,22 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, show how Glyd runs the model: its chat length (the context), its
+  level, how many requests it answers at once, drafting, how long it stays loaded, whether it is always loaded, thinking and temperature; below them what holds for
+  all models, and under *More* what matters where several people use one model. Each says what it does, which value holds, where that comes from and what the
+  default is. Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the
+  model has to load again, you are asked first, and it is loaded once the reply that is being written has ended, unless you say now. What you change is kept in
+  Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
+  default* takes it out again. A value that a flag or a variable gave when Glyd was started is shown as such, and cannot be changed there. `glyd config set KEY
+  VALUE`, with `--model NAME` for one model, does the same in a terminal, and has all the other settings too.
+- **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
+  `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
+  be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program
+  has changed it, or Glyd has not seen it before, it shows you what is new, line by line, and asks whether that is yours: at the start of `glyd code`, before it
+  reads the file, and within a few seconds while it is open. You are asked once, also after an edit of your own by hand or a `glyd config set`; `glyd config keep`
+  asks the same without opening Glyd Code. A session with nobody at a terminal, as in a script, does not ask: it goes on with the file as it is and says so in one
+  line. This tells you of a change and does not make one impossible: the agent's commands, and the plugins you add, run as your own account. `glyd serve` and
+  `glyd service` read the file as it is.
 - **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
   *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
@@ -359,67 +395,73 @@ is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effo
 
 ## What works
 
-Each row is a real run on the day it names, against `glyd serve` with a context of 65,536 tokens; its record is linked below. A newer version of a tool may behave otherwise.
+Each row is the newest run of a tool at that task: its version, the day, and whether it passed. The tables are made from the lines that the checks wrote, and each day leads to
+them. All ran on Linux, against `glyd serve` with a context of 65,536 tokens. Another version of a tool, or another model, may behave otherwise.
 
 **Mends a project.** The agent is given a small project whose tests fail for two faults in two files. It has to run the tests, find the faults, mend them and run the
-tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were.
+tests again until they pass; a check then runs the tests itself and sees that the agent left them as they were, and ran them itself.
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Codex CLI | 0.180.0 | 2026-12-29 | `glyd connect codex --write` |
-| Cline (command line) | 3.0.77 | 2026-12-29 | `glyd connect cline` |
-| Qwen Code | 0.34.0 | 2026-12-29 | `glyd connect qwen-code --write` |
-| Kilo Code (command line) | 7.11.3 | 2026-12-29 | `glyd connect kilo --write` |
-| OpenCode | 2.6.7 | 2026-12-29 | `glyd connect opencode --write` |
-| Pi | 1.12.0 | 2026-12-29 | `glyd connect pi --write` |
-| Goose | 1.64.0 | 2026-12-29 | `glyd connect goose --write` |
-| Hermes Agent | 0.19.0 | 2026-12-29 | `glyd connect hermes --write` |
-| aider | 0.86.2 | 2026-12-29 | `glyd connect aider` |
-| mini-swe-agent | 3.1.0 | 2026-12-29 | its own settings, for an OpenAI base URL |
-| gptme | 0.41.1 | 2026-12-29 | its own settings, for an OpenAI base URL |
-| Mistral Vibe | 3.2.9 | 2026-12-29 | its own settings, for an OpenAI base URL |
+<!-- made by cargo xtask tool-tables: agent -->
 
-**Reads a file and writes another.** A shorter task: a word is read from one file, written alone into a second one and said in the reply.
+| Tool | Version | Ran on | Set up with | Passed |
+| :--- | :--- | :--- | :--- | :--- |
+| Codex CLI | 0.180.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect codex --write` | yes |
+| Cline | 3.0.77 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect cline` | yes |
+| Qwen Code | 0.34.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect qwen-code --write` | yes |
+| Kilo Code | 7.11.3 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect kilo --write` | yes |
+| OpenCode | 2.6.7 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect opencode --write` | yes |
+| Pi | 1.12.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect pi --write` | yes |
+| Goose | 1.64.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect goose --write` | yes |
+| Hermes Agent | 0.19.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect hermes --write` | yes |
+| aider | 0.86.2 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect aider` | yes |
+| mini-swe-agent | 3.1.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| gptme | 0.41.1 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| Mistral Vibe | 3.2.9 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| Continue (cn) | 1.5.47 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect continue --write` | no |
+| OpenHands (command line) | 1.16.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | no |
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Claude Code | 2.1.337 | 2026-12-10 | `glyd connect claude` |
-| Continue's `cn` | 1.5.47 | 2026-12-10 | `glyd connect continue` |
+<!-- end -->
 
 **Chats.** Two turns, with streaming; the second asks for what the first one said.
 
-| Tool | Version | Ran on | Set up with |
-| :--- | :--- | :--- | :--- |
-| Open WebUI, through each of its two connections | 0.13.4 | 2026-12-29 | `glyd connect open-webui` |
-| AnythingLLM | 1.21.0 | 2026-12-29 | its Generic OpenAI provider |
-| `llm` (command line) | 0.38 | 2026-12-29 | an entry in its `extra-openai-models.yaml` |
+<!-- made by cargo xtask tool-tables: chat -->
 
-The records: [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) (a Nemotron model at wren on a 16 GB card) and
-[2026-12-10](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients) (a Qwen model at wren on a 24 GB card). All of them ran on Linux.
+| Tool | Version | Ran on | Set up with | Passed |
+| :--- | :--- | :--- | :--- | :--- |
+| Open WebUI, the Ollama connection | 0.13.4 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect open-webui` | yes |
+| Open WebUI, the OpenAI connection | 0.13.4 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | `glyd connect open-webui` | yes |
+| AnythingLLM | 1.21.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+| llm | 0.38 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/tools-2026-12-29) | its own settings, for an OpenAI base URL | yes |
+
+<!-- end -->
 
 ## Coding agents at a longer task
 
-One task for every agent, against a server with a context of 65,536 tokens on a 16 GB card, on 2026-12-29: a project of eight small files whose test stops at the first of seven
-faults, each behind the last, and at a function that is still to be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be
-told twice to go on. A check then runs the test itself, and sees that the agent ran it and left it as it was.
+One task for every agent, on a card of 16 GB: a project of eight small files whose test stops at the first of seven faults, each behind the last, and at a function that is still to
+be written. The agent runs the test, mends the source and goes on until it passes, with nobody to ask; it may be told twice to go on. A check then runs the test itself, and sees
+that the agent ran it and left it as it was.
 
-The agents did it on a dense Nemotron model (penguin) and on a Nemotron mixture of experts (wren); Kilo Code and Pi have run on the second alone. A cell has the requests it took and the share of its prompts, after the first,
-that the server had in its cache; the last column is that share for one more question in the same session, taken up again by a new start of the agent.
+A cell has the requests it took and the share of its prompts, after the first, that the server had in its cache, on a dense model and on a mixture of experts; the last column is
+that share for one more question in the same session, taken up again by a new start of the agent.
 
-| Agent | Version | Dense | Mixture of experts | Taken up again (dense, experts) |
-| :--- | :--- | :--- | :--- | :--- |
-| OpenCode | 2.7.0 | 23, 96% | 27, 96% | 0%, 28% |
-| Cline (command line) | 3.0.77 | 40, 98% | 32, 97% | -, - |
-| OpenHands (command line) | 1.16.0 | 26, 98% | 34, 93% | 99%, 94% |
-| Goose | 1.64.0 | 30, 98% | 37, 99% | 0%, 24% |
-| Codex CLI | 0.180.0 | 24, 97% | 36, 92% | 99%, 92% |
-| aider | 0.86.2 | 14, 14% | 4, 0% | 22%, 0% |
-| Claude Code | 2.1.358 | 28, 98% | 27, 93% | 99%, 96% |
-| Continue's `cn` | 1.5.47 | 28, 86% | 36, 84% | 2%, 0% |
-| Hermes Agent | 0.19.0 | 32, 98% | 46, 95% | 78%, 87% |
-| Qwen Code | 0.34.0 | 26, 98% | 44, 95% | 0%, 68% |
-| Kilo Code (command line) | 7.11.3 | not run | 26, 99% | -, 60% |
-| Pi | 1.12.0 | not run | 46, 98% | -, 0% |
+<!-- made by cargo xtask tool-tables: long -->
+
+| Agent | Version | Ran on | Dense | Mixture of experts | Taken up again (dense, experts) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| OpenCode | 2.7.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 23, 96% | 27, 96% | 0%, 28% |
+| Cline | 3.0.77 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 40, 98% | 32, 97% | -, - |
+| OpenHands | 1.16.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 26, 98% | 34, 93% | 99%, 94% |
+| Goose | 1.64.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 30, 98% | 37, 99% | 0%, 24% |
+| Codex CLI | 0.180.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 24, 97% | 36, 92% | 99%, 92% |
+| aider | 0.86.2 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 14, 14% | 4, 0% | 22%, 0% |
+| Claude Code | 2.1.358 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 28, 98% | 27, 93% | 99%, 96% |
+| Continue (cn) | 1.5.47 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 28, 86% | 36, 84% | 2%, 0% |
+| Hermes Agent | 0.19.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 32, 98% | 46, 95% | 78%, 87% |
+| Qwen Code | 0.34.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | 26, 98% | 44, 95% | 0%, 68% |
+| Kilo Code | 7.11.3 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | not run | 26, 99% | -, 60% |
+| Pi | 1.12.0 | [2026-12-29](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/agents-2026-12-29) | not run | 46, 98% | -, 0% |
+
+<!-- end -->
 
 Whether a session that is taken up again is found depends on the agent and the model. Some agents send the model's earlier thoughts back with each turn, and these models' templates
 leave them out once a new question comes, so the prompt changes from there on. aider sends its files anew in each request. Cline 3.0.77 takes a session up again in a terminal's

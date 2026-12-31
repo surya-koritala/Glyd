@@ -1,1 +1,0 @@
-- The guide has a page on a `glyd cluster` in Docker containers.

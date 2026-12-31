@@ -11013,13 +11013,15 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
         return err(format!("{mt}: {shared} of {layers} layers share keys and values, where an earlier layer of each type must make them"));
     }
     let first_shared = layers - shared;
-    // (each shared layer's store: the last layer before the shared ones of its type; its attention block is twice its index)
+    // (each shared layer's store: the last layer before the shared ones of its type, by its attention block: a layer is an attention and an MLP block, and with per-layer
+    // inputs their branch)
+    let a_layer = if ple > 0 { 3 } else { 2 };
     let store = |l: usize| -> Result<Option<usize>> {
         if l < first_shared {
             return Ok(None);
         }
         match types[..first_shared].iter().rposition(|t| *t == types[l]) {
-            Some(j) => Ok(Some(2 * j)),
+            Some(j) => Ok(Some(a_layer * j)),
             None => err(format!("{mt}: layer {l} ({}) shares keys and values, and no earlier layer of its type makes them", types[l])),
         }
     };
@@ -11119,7 +11121,14 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             roles.push(g);
         }
     }
-    let per_layer = (ple > 0).then(|| PerLayerIn { dim: ple, layers, vocab: ple_vocab.unwrap_or(vocab), norm: n, own: !eg2 });
+    let per_layer = (ple > 0).then(|| PerLayerIn {
+        dim: ple,
+        layers,
+        vocab: ple_vocab.unwrap_or(vocab),
+        norm: n,
+        own: !eg2,
+        table: if eg2 { TableAt::Gpu } else { TableAt::Host },
+    });
     let desc = ModelDesc {
         hidden: d,
         vocab,

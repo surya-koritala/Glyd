@@ -1785,7 +1785,7 @@ pub(super) mod tests {
         // (those whose layers leave no such row: a layer that adds its two blocks' outputs together, an encoder's norm after the add, and one that keeps other rows there; refused in words, before anything
         // is loaded)
         let words: Vec<&str> = refused.iter().map(String::as_str).collect();
-        assert_eq!(words, ["North-Micro-Vision-Instruct", "Ripple-65B-Preview", "multilingual-reranker-small"]);
+        assert_eq!(words, ["North-Micro-Vision-Instruct", "Ripple-65B-Preview", "gemma-4-E2B-it", "gemma-4-E4B-it", "multilingual-reranker-small"]);
         assert!(!themselves.is_empty(), "no release's layer adds its last output itself: {the_next:?}");
         assert!(the_next.iter().any(|s| s == "Muse-Glimmer-30B"), "{the_next:?}, and by themselves {themselves:?}");
     }

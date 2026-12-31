@@ -150,6 +150,11 @@ pub const GLOBAL_KEYS: &[ModelKey] = &[
         text: "the model of a request to the service that names none, and the one its chat page (/chat) opens with",
     },
     ModelKey {
+        name: "model_folders",
+        kind: Kind::List,
+        text: "folders of your own with models in them (GGUF files, or folders of safetensors), beside the folders of Ollama, LM Studio and llama.cpp: glyd ls lists what is in them, and glyd run and glyd serve take a model there by its file's or folder's name. Nothing in them is changed",
+    },
+    ModelKey {
         name: "update_check",
         kind: Kind::Switch,
         text: "false stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)",
@@ -211,10 +216,10 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("chat-template-kwargs", "JSON", "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key").also(&["default-chat-template-kwargs"]).model("none").on(&["serve", "render", "batch", "service"]),
     Flag::new("cluster", "SPEC", "plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed").on(&["fit"]),
     Flag::new("collectives", "WHICH", "for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own").global("own").on(&["run", "serve", "batch", "fit"]),
-    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config", "mcp"]),
-    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code"]),
+    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config", "mcp", "tune"]),
+    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "costs", "bench", "code", "tune"]),
     Flag::new("device", "WHERE", "where the model runs: gpu, cpu (the CPU backend: the release's weights as stored, correct and slow), or metal (a Mac's GPU, for the models its backend runs); not given, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
-    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack"]),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").model("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "pack", "tune"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "render", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "render", "service"]),
     Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
@@ -239,14 +244,17 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("handover", "ADDRESS", "the address of this computer that a server with --role prompts listens on for the prompts it reads, and one with --role answers asks: 127.0.0.1:8100").model("none").on(&["serve"]),
     Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["serve", "service", "connect", "broker", "render"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare"]),
-    Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench"]),
+    Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench", "tune"]),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "render", "service"]),
     Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "render", "service"]),
-    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench"]),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench", "tune"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "render", "service"]),
+    Flag::new("kv", "FORMAT", "how a server keeps its conversations' keys and values: bf16, or lossless (12 bits a value, the same values bit for bit), which is taken where the model's attention has a kind for it, no draft model runs beside it and it takes no more memory than bf16 for the context and the users; with it nothing is drafted (fit --json says kv_format, and kv_lossless why not)")
+        .model("bf16")
+        .on(&["serve", "service", "fit"]),
     Flag::new("kv-events-replay", "ENDPOINT", "send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside --kv-events-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache")
         .model("none")
         .on(&["serve"]),
@@ -291,9 +299,10 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve", "render"]),
     Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
+    Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup").model("off: a model drafts where it can").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare", "bench", "tune"]),
     Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "render", "batch", "service"]),
-    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
+    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "render", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify", "tune"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
@@ -333,7 +342,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "render", "batch", "service"]),
     Flag::new("uds", "PATH", "listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); --host, --port and --ollama-port are not used, and TLS, --with and Windows are refused").on(&["serve"]),
-    Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "batch", "service", "fit", "bench"]),
+    Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "batch", "service", "fit", "bench", "tune"]),
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
@@ -342,7 +351,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("weights-dir", "DIR", "the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off").model("none").on(&["serve"]),
     Flag::new("wide-experts", "", "experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level").model("off").on(&["serve", "fit"]),
     Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve", "render"]),
-    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
+    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking; for glyd tune, write the best it finds").global("off").on(&["run", "serve", "batch", "prepare", "tune"]),
 ];
 
 // The flags that are a few commands' own (`Cmd::own`), said once here.
@@ -357,7 +366,6 @@ const DRAFT: Flag = Flag::new(
     "a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model",
 );
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
-const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
 const CPU_THREADS: Flag = Flag::new(
@@ -416,7 +424,6 @@ pub const CMDS: &[Cmd] = &[
             IMAGE_PIXELS,
             LOSSY,
             Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
-            NO_DRAFT,
             Flag::new("no-open", "", "with no MODEL: the page is not opened in the browser; its address is said"),
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
@@ -444,7 +451,6 @@ pub const CMDS: &[Cmd] = &[
             HF_TOKEN,
             IMAGE_PIXELS,
             LOSSY,
-            NO_DRAFT,
             OFFLOAD_MODE,
             OFFLOAD_PROMOTE,
             OFFLOAD_WINDOW,
@@ -564,12 +570,12 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "config",
-        args: "show | set KEY VALUE | unset KEY | path | schema | page",
+        args: "show | set KEY VALUE [--model NAME] | unset KEY [--model NAME] | keep | path | schema | page",
         summary: "the settings glyd serve and glyd service would start with, and where each comes from",
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
-                 command's own). set writes one key of the file's [global] section and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
+                 command's own). set writes one key of the file's [global] section, or of a model's own with --model NAME, and unset takes one out, the rest of the file as it was. keep shows a change of the file that another program made and asks, at a terminal, whether to keep it. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
         flags: &[],
-        own: &[],
+        own: &[Flag::new("model", "NAME", "with set and unset: the key of this model's own section, which goes over [global]'s for it")],
     },
     Cmd {
         name: "completion",
@@ -598,7 +604,6 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("itl-ms", "X", "of --fleet: the target for the mean time between a reply's tokens, in milliseconds"),
             LOSSY,
             Flag::new("measured", "LIST", "of --fleet: NAME=WHERE for GPU types of --offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)"),
-            NO_DRAFT,
             Flag::new("offer", "LIST", "of --fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as --machine has them and the price yours, of one GPU an hour"),
             Flag::new("output-tokens", "N", "of --fleet: the tokens a reply has"),
             PACK,
@@ -745,7 +750,6 @@ pub const CMDS: &[Cmd] = &[
             COST_LOAD,
             LOSSY,
             COST_NEW,
-            NO_DRAFT,
             NO_GPU,
             PACK,
             COST_PLACEMENT,
@@ -762,7 +766,6 @@ pub const CMDS: &[Cmd] = &[
             EXPERT_CACHE,
             HF_TOKEN,
             LOSSY,
-            NO_DRAFT,
             PACK,
             SPLIT,
         ] },
@@ -820,7 +823,6 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8, or KIND+RATErps:REQUESTS, as talk+4rps:200"),
             Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
             Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
-            NO_DRAFT,
             Flag::new("noise", "X", "with --bar, the share of a speed that is noise (0.03)"),
             Flag::new("out", "FILE", "where the result is written (else the standard output)"),
             Flag::new("own-glyd", "", "with --against http://127.0.0.1:PORT: the key is sent to a program that has proved on that connection to be this account's own Glyd"),
@@ -844,6 +846,20 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
             Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
             Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
+        ],
+    },
+    Cmd {
+        name: "tune",
+        args: "MODEL[:LEVEL]",
+        summary: "the settings that are fastest for a model here, found by trying them",
+        detail: "Serves the model with drafting and without, at the chat lengths that suit this computer, times each twice in turns, and offers the fastest that keeps the quality, the chat \
+                 length and the places you have. It asks before it writes anything, and writes the model's own section of the config file. Another level is never offered. glyd fit \
+                 reckons; this measures, so it takes the graphics card for a few minutes: the background service's idle models make way and are loaded again.",
+        flags: &[],
+        own: &[
+            Flag::new("for", "WHAT", "what is timed: chat, one person's replies; code, a coding agent's long prompts and edits; many, --users N people at once (chat)"),
+            Flag::new("minutes", "N", "about how long it may take (4); the last setups are left out where the time is short"),
+            Flag::new("undo", "", "put the model's section of the config file back as it was before"),
         ],
     },
     Cmd {
@@ -880,7 +896,6 @@ pub const CMDS: &[Cmd] = &[
             IMAGE_PIXELS,
             Flag::new("in-flight", "N", "the requests sent at once (twice what the server runs at once, as it says; 16 where it does not)"),
             LOSSY,
-            NO_DRAFT,
             PACK,
             Flag::new("send-key-over-http", "", "send --against's key over plain http to a server that is not on this computer, where anyone on the way can read it"),
             SPLIT,
@@ -892,11 +907,12 @@ pub const CMDS: &[Cmd] = &[
         summary: "what to give a program so that it talks to the server on this computer",
         detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
                  Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With --write they go into the tool's own file: what changes is shown, your other \
-                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \
+                 settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With --check the server is asked what the tool will ask it. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
                  then say https and name the file to trust.",
         flags: &[],
         own: &[
+            Flag::new("check", "", "ask whether TOOL will work (the tools of --write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it"),
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
             Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
         ],
@@ -1105,7 +1121,6 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("kernel"),
     DevFlag::switch("kernels"),
     DevFlag::value("kl"),
-    DevFlag::value("kv"),
     DevFlag::switch("kv-host"),
     DevFlag::switch("kv12"),
     DevFlag::switch("last"),
@@ -1737,7 +1752,8 @@ pub fn config_page() -> String {
         ));
     }
     for k in GLOBAL_KEYS {
-        s.push_str(&format!("| `{}` | none | none | {} | true | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
+        let unset = if k.kind == Kind::Switch { "true" } else { "none" };
+        s.push_str(&format!("| `{}` | none | none | {} | {unset} | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
     }
     s.push_str("\n## The keys of a model's section\n\n`[model.\"NAME\"]` takes these, each over `[global]`'s for that model; the others are the server's own and stay in `[global]`.\n\n");
     s.push_str("| Key | Holds | What |\n| :--- | :--- | :--- |\n");
@@ -1996,8 +2012,8 @@ mod tests {
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
             ("fit", "port", "run, serve, ps, stop, kv, service, broker, render, bench, connect, mcp"),
-            ("run", "users", "serve, service, fit, bench, batch"),
-            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch, code"),
+            ("run", "users", "serve, service, fit, bench, tune, batch"),
+            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, tune, batch, code"),
             ("ls", "lora", "serve, batch"),
             ("serve", "prompt", "run, kv, preflight, costs"),
         ] {

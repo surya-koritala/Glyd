@@ -1,0 +1,98 @@
+//! The plans of Gemma 4's two smallest sizes, whose layers read a table by token (`kinds::PerLayerIn::own`): the table in the computer's memory at the bytes it is stored in, or on the GPU, lossless, in
+//! what every other part of the plan leaves free; and the tensors no layer reads left out. A part of src/plan.rs's tests (`plan::tests`), kept in a file of its own.
+
+use super::*;
+use crate::runtime::config::mc;
+use crate::weights::Layout;
+
+const TABLE: &str = "model.language_model.embed_tokens_per_layer.weight";
+
+/// The two releases' headers: their table is the one tensor read on the host, 262,144 rows of a layer's 256 values for each layer; the weights a level counts are the tensors the description reads, without
+/// the table and without the keys, values and key norms that the files hold for the layers on another's keys.
+#[test]
+fn the_smallest_gemma4_sizes_count_what_a_run_reads() {
+    for (name, layers, shared, table_bytes) in [("gemma-4-E2B-it", 35u64, 20usize, 4_697_620_480u64), ("gemma-4-E4B-it", 42, 18, 5_637_144_576)] {
+        let (config, table) = recorded_release(name);
+        let c = mc(&config);
+        assert_eq!((crate::dynamic::tables::host_names(&c), crate::dynamic::tables::ngram_names(&c)), (vec![TABLE.to_string()], vec![TABLE.to_string()]));
+        assert_eq!(table_bytes, 262_144 * layers * 256 * 2);
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let read: std::collections::BTreeSet<String> = d.names().into_iter().collect();
+        let dead = |n: &str| !read.contains(n) && [".k_proj.", ".v_proj.", ".k_norm."].iter().any(|x| n.contains(x)) && n.contains("language_model.layers.");
+        assert_eq!(table.rows.iter().filter(|r| dead(&r.name)).count(), 3 * shared, "{name}");
+        let bytes: u64 = table.rows.iter().filter(|r| read.contains(&r.name) && r.name != TABLE).map(|r| r.bytes).sum();
+        let a = args(&["run", name]);
+        // (no level's save packs a layer's branch, nor the table: they are kept as the release has them, and the branch packed lossless as it loads)
+        let low = crate::dynamic::split::lowered_described(&d, layers as usize, 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let (packs, kept) = crate::pack::described(&d, &low).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(packs.iter().flat_map(|p| &p.parts).all(|(n, _)| !n.contains("per_layer")), "{name}");
+        assert_eq!(kept.iter().filter(|t| t.name.contains(".per_layer_input_gate.") || t.name.contains(".per_layer_projection.")).count(), 2 * layers as usize);
+        // (the table, and three products a layer)
+        let own = low.lossless();
+        assert_eq!((own.len(), own[0]), (1 + 3 * layers as usize, low.layer_table().unwrap()));
+        assert!(own[1..].iter().all(|&k| low.mats[k].members[0].contains("per_layer")), "{name}");
+        for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
+            let lv = sizing::level_of(&a, name, name, l, &c, None, None, None).unwrap_or_else(|r| panic!("{}", r.what));
+            let t = lv.layered.expect("a table its loader can hold on the GPU");
+            assert_eq!((lv.bf16, lv.tables, t.stored, lv.embed), (bytes, table_bytes, table_bytes, None), "{name} {l:?}");
+            // (lossless at every level: about two thirds of its bf16)
+            assert!((0.65..0.76).contains(&(t.held as f64 / table_bytes as f64)), "{t:?}");
+            assert_eq!(lv.draft, None, "{name}: no draft model comes with it");
+        }
+    }
+}
+
+/// The table is on the GPU exactly where what the rest of the plan leaves free holds it, and the plan is then the one without it in every other word: no user and no token of context is given up for it.
+#[test]
+fn the_per_layer_table_is_on_the_gpu_where_everything_else_leaves_room() {
+    let (config, _) = recorded_release("gemma-4-E4B-it");
+    let (c, name) = (mc(&config), "gemma-4-E4B-it");
+    let (mut there, mut not) = (0, 0);
+    for (users, layout) in [("1", Layout::Int4), ("4", Layout::Int4), ("4", Layout::Tiered)] {
+        let a = args(&["serve", name, "--users", users]);
+        let lv = sizing::level_of(&a, name, name, layout, &c, None, None, None).unwrap_or_else(|r| panic!("{}", r.what));
+        let t = lv.layered.unwrap();
+        for free in (4..=48u64).map(|g| g << 29) {
+            let Ok(p) = sizing::lossy_plan_of(&a, name, layout, &c, free, "g", None, &[], None, &lv) else { continue };
+            let p = p.with_tables(lv.tables);
+            let w = sizing::with_layered(p.clone(), lv.layered);
+            assert_eq!(w.layered > 0, p.gpu_total() + t.held <= free, "{}", w.text());
+            assert_eq!(w.text().contains("its per-layer table ("), w.layered > 0, "{}", w.text());
+            if w.layered == 0 {
+                assert_eq!(w, p);
+                not += 1;
+                continue;
+            }
+            assert!(w.gpu_total() <= free && w.weights_on_gpu() == p.weights_on_gpu() + t.held && w.tables == 0, "{}", w.text());
+            assert_eq!(LoadPlan { weights: p.weights, tables: p.tables, layered: 0, ..w }, p);
+            there += 1;
+        }
+    }
+    // (cut over GPUs: refused in words)
+    let a = args(&["run", name, "--split", "21"]);
+    let lv = sizing::level_of(&a, name, name, Layout::Tiered, &c, None, None, None).unwrap_or_else(|r| panic!("{}", r.what));
+    let said = sizing::lossy_plan_of(&a, name, Layout::Tiered, &c, 22 << 30, "g", None, &[], None, &lv).err().map(|r| r.what).unwrap_or_default();
+    assert!(said.contains("loads on one GPU"), "{said}");
+    assert!(there > 20 && not > 5, "{there} with it on the GPU, {not} without");
+}
+
+/// The whole way, of three machines: an 8 GB card holds the model at a block level with the table in the computer's memory; one of 16 GB and one of 24 GB hold every weight lossless, the table with them.
+#[test]
+fn the_smallest_gemma4_sizes_fit_small_cards() {
+    let (config, table) = recorded_release("gemma-4-E4B-it");
+    let dir = model_dir("gemma-e4b", "gemma-4-E4B-it", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |machine: &str| {
+        let words = ["fit".to_string(), dir.display().to_string(), "--machine".into(), machine.into()];
+        fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{machine}: {}", r.what))
+    };
+    let f = fit("rtx4060-laptop");
+    assert_eq!((f.json["level"].as_str(), f.json["tables_bytes"].as_u64()), (Some("kestrel"), Some(5_637_144_576)), "{}", f.text);
+    assert!(f.json["layer_table_on_gpu_bytes"].is_null(), "{}", f.text);
+    for m in ["rtx4080s", "rtx4090"] {
+        let f = fit(m);
+        assert_eq!((f.json["level"].as_str(), f.json["tables_bytes"].as_u64()), (Some("penguin"), None), "{}", f.text);
+        assert!(f.json["layer_table_on_gpu_bytes"].as_u64().is_some_and(|b| b > 3 << 30), "{}", f.text);
+    }
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

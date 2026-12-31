@@ -43,6 +43,8 @@ Flags:
 .br
 \-\-min\-p X
 .br
+\-\-no\-draft
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -88,8 +90,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-no\-open: with no MODEL: the page is not opened in the browser; its address is said
 .br
@@ -198,6 +198,8 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv FORMAT
+.br
 \-\-kv\-events\-replay ENDPOINT
 .br
 \-\-kv\-events\-topic TOPIC
@@ -267,6 +269,8 @@ Flags:
 \-\-min\-p X
 .br
 \-\-min\-read\-rate BYTES
+.br
+\-\-no\-draft
 .br
 \-\-no\-think
 .br
@@ -379,8 +383,6 @@ Flags:
 \-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -556,6 +558,8 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv FORMAT
+.br
 \-\-kv\-free\-floor X
 .br
 \-\-kv\-host\-memory GIB
@@ -605,6 +609,8 @@ Flags:
 \-\-min\-p X
 .br
 \-\-models\-memory\-margin N
+.br
+\-\-no\-draft
 .br
 \-\-no\-models\-autoload
 .br
@@ -680,16 +686,18 @@ Flags:
 .br
 Flags of development builds and scripts: \-\-background
 .TP
-.B glyd config show | set KEY VALUE | unset KEY | path | schema | page
+.B glyd config show | set KEY VALUE [\-\-model NAME] | unset KEY [\-\-model NAME] | keep | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
 .br
-show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
+show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). set writes one key of the file's [global] section, or of a model's own with \-\-model NAME, and unset takes one out, the rest of the file as it was. keep shows a change of the file that another program made and asks, at a terminal, whether to keep it. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
 .br
 Flags:
 .br
 \-\-config FILE
 .br
 \-\-json
+.br
+\-\-model NAME: with set and unset: the key of this model's own section, which goes over [global]'s for it
 .TP
 .B glyd completion bash | zsh | fish | powershell
 A shell's completion script for glyd, made from the table of commands and flags.
@@ -725,11 +733,15 @@ Flags:
 .br
 \-\-json
 .br
+\-\-kv FORMAT
+.br
 \-\-kv\-host\-memory GIB
 .br
 \-\-load\-mode MODE
 .br
 \-\-machine NAME|FILE
+.br
+\-\-no\-draft
 .br
 \-\-offline
 .br
@@ -752,8 +764,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-measured LIST: of \-\-fleet: NAME=WHERE for GPU types of \-\-offer that were measured, WHERE a glyd bench result file or http://HOST:PORT of a running glyd server (its key in GLYD_API_KEY)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-offer LIST: of \-\-fleet: the GPU types to choose from, NAME or NAME=PRICE, the names as \-\-machine has them and the price yours, of one GPU an hour
 .br
@@ -1014,6 +1024,8 @@ Flags:
 .br
 \-\-json
 .br
+\-\-no\-draft
+.br
 \-\-offline
 .br
 \-\-chunk N: the prompt's tokens read in one step (2,048)
@@ -1035,8 +1047,6 @@ Flags:
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
 \-\-new N: the tokens of the reply (256)
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
 .br
@@ -1073,6 +1083,8 @@ Flags:
 .br
 \-\-host\-memory GIB
 .br
+\-\-no\-draft
+.br
 \-\-offline
 .br
 \-\-yes
@@ -1084,8 +1096,6 @@ Flags:
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -1154,6 +1164,8 @@ Flags:
 .br
 \-\-machine NAME|FILE
 .br
+\-\-no\-draft
+.br
 \-\-port N
 .br
 \-\-users N
@@ -1206,8 +1218,6 @@ Flags:
 .br
 \-\-model NAME: the model's name in the requests to \-\-against's server
 .br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
-.br
 \-\-noise X: with \-\-bar, the share of a speed that is noise (0.03)
 .br
 \-\-out FILE: where the result is written (else the standard output)
@@ -1254,6 +1264,37 @@ Flags:
 .br
 \-\-z X: with \-\-compare, the deviations of the spread that are noise (3)
 .TP
+.B glyd tune MODEL[:LEVEL]
+The settings that are fastest for a model here, found by trying them.
+.br
+Serves the model with drafting and without, at the chat lengths that suit this computer, times each twice in turns, and offers the fastest that keeps the quality, the chat length and the places you have. It asks before it writes anything, and writes the model's own section of the config file. Another level is never offered. glyd fit reckons; this measures, so it takes the graphics card for a few minutes: the background service's idle models make way and are loaded again.
+.br
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-context N
+.br
+\-\-devices LIST
+.br
+\-\-host\-memory GIB
+.br
+\-\-json
+.br
+\-\-no\-draft
+.br
+\-\-offline
+.br
+\-\-users N
+.br
+\-\-yes
+.br
+\-\-for WHAT: what is timed: chat, one person's replies; code, a coding agent's long prompts and edits; many, \-\-users N people at once (chat)
+.br
+\-\-minutes N: about how long it may take (4); the last setups are left out where the time is short
+.br
+\-\-undo: put the model's section of the config file back as it was before
+.TP
 .B glyd batch MODEL[:LEVEL] IN OUT
 Run a file of requests in OpenAI's batch format and write their answers to a file.
 .br
@@ -1296,6 +1337,8 @@ Flags:
 \-\-max\-loras N
 .br
 \-\-min\-p X
+.br
+\-\-no\-draft
 .br
 \-\-no\-think
 .br
@@ -1347,8 +1390,6 @@ Flags:
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
-\-\-no\-draft: no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
-.br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
 \-\-send\-key\-over\-http: send \-\-against's key over plain http to a server that is not on this computer, where anyone on the way can read it
@@ -1358,13 +1399,15 @@ Flags:
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With \-\-write they go into the tool's own file: what changes is shown, your other settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
+Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With \-\-write they go into the tool's own file: what changes is shown, your other settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With \-\-check the server is asked what the tool will ask it. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
 \-\-host ADDRESS
 .br
 \-\-port N
+.br
+\-\-check: ask whether TOOL will work (the tools of \-\-write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .br
@@ -1594,6 +1637,9 @@ keep the model's packed weights on the GPU when this server ends, for the next o
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10], "requests_per_minute": 60, "tokens_per_minute": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry\-After
 .TP
+.B \-\-kv FORMAT
+how a server keeps its conversations' keys and values: bf16, or lossless (12 bits a value, the same values bit for bit), which is taken where the model's attention has a kind for it, no draft model runs beside it and it takes no more memory than bf16 for the context and the users; with it nothing is drafted (fit \-\-json says kv_format, and kv_lossless why not)
+.TP
 .B \-\-kv\-events\-replay ENDPOINT
 send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside \-\-kv\-events\-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache
 .TP
@@ -1713,6 +1759,9 @@ the slowest reader an answer of a stated length is written whole for, in bytes a
 .TP
 .B \-\-models\-memory\-margin N
 the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
+.TP
+.B \-\-no\-draft
+no speculative decoding: no draft model, no draft head of the model's own, no prompt lookup
 .TP
 .B \-\-no\-models\-autoload
 a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
@@ -1868,7 +1917,7 @@ experimental, with a group of machines (\-\-group\-leader; fit: with \-\-collect
 the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling
 .TP
 .B \-\-yes
-take the steps a level that does not load as asked needs, without asking
+take the steps a level that does not load as asked needs, without asking; for glyd tune, write the best it finds
 .SH EXIT STATUS
 .TP
 .B 0

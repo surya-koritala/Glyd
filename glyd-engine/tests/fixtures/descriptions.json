@@ -863,6 +863,22 @@
     "plan": "554563afe378e6b5",
     "family": "Gemma4"
   },
+  "headers/gemma-4-E2B-it.json": {
+    "blocks": 105,
+    "tensors": 540,
+    "kinds": "309ad0d8cfd93168",
+    "weights": "cce5353950492f45",
+    "plan": "7b8181921b5404b7",
+    "family": "Gemma4"
+  },
+  "headers/gemma-4-E4B-it.json": {
+    "blocks": 126,
+    "tensors": 665,
+    "kinds": "9a829e1f0243c31e",
+    "weights": "cff2d0397e1118da",
+    "plan": "d06dc47368506eca",
+    "family": "Gemma4"
+  },
   "headers/granite-4.1-8b-llmon-preview.json": {
     "blocks": 80,
     "tensors": 363,

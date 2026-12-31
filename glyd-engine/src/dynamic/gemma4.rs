@@ -76,6 +76,17 @@ pub fn load_of(
     draft: Option<(&std::path::Path, usize)>,
     o: &super::Opts,
 ) -> crate::ffi::Result<super::Dyn> {
+    load_placed(dir, m, draft, o, false)
+}
+
+/// `load_of`, the per-layer inputs' table by token on the GPU where `layered` (`LoadPlan::layered`), else where the description holds it.
+pub fn load_placed(
+    dir: &std::path::Path,
+    m: &crate::runtime::config::ModelConfig,
+    draft: Option<(&std::path::Path, usize)>,
+    o: &super::Opts,
+    layered: bool,
+) -> crate::ffi::Result<super::Dyn> {
     // (EmbeddingGemma 2's text encoder: Gemma 4's layers with per-layer inputs of the projection alone, which the family's reader of Gemma 4 does not take;
     // its end tokens and context from the config as the dense loader reads them, and no draft model: it writes no tokens)
     if is_embedding_gemma2(m) {
@@ -89,6 +100,9 @@ pub fn load_of(
     }
     let c = ConfigG4::load_for_of(dir, m, false)?;
     let mut low = lowered_of(dir, m, &c)?;
+    if ["vision_config", "audio_config"].iter().any(|k| m.top.get(*k).is_some_and(serde_json::Value::is_object)) {
+        super::set_media_off(" (this Gemma 4 release reads pictures and sound too, which Glyd does not yet)".into());
+    }
     let spec = match draft {
         // (a block draft model of a checkpoint of its own, or the draft model that reads this model's keys)
         Some((d, k)) if crate::cli::block_draft_kind(d) => {
@@ -98,7 +112,8 @@ pub fn load_of(
         Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&draft_config(d, &c)?, &c), k, experts: None }),
         None => None,
     };
-    super::Dyn::new(dir, m, low, spec, o)
+    let (whole, placing) = (super::Stage::whole(low.layers.len()), super::Placing { layered, ..Default::default() });
+    super::Dyn::new_placed(dir, m, low, spec, whole, o, &|_, _| Ok(Vec::new()), &placing)
 }
 
 /// The draft model in `dir` ("-assistant") beside the model whose config is `m`, described without loading either: what a plan counts of it.

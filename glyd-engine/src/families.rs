@@ -1267,7 +1267,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Flint", "chat_flint.jinja", file("chat_flint.jinja"), Only, tr, tools),
         ("Beam", "chat_beam.jinja", file("chat_beam.jinja"), Only, Some(("<|message|>", "<|end|>")), None),
         ("Domyn Edge", "chat_domyn_edge.jinja", file("chat_domyn_edge.jinja"), Same(Row::xml), tr, tools),
-        ("AliceAI", "chat_aliceai.jinja", file("chat_aliceai.jinja"), Refused("ends a call's last value in another way"), None, None),
+        ("AliceAI", "chat_aliceai.jinja", file("chat_aliceai.jinja"), Refused("the function's name and then its arguments as JSON"), None, None),
         (
             "Muse Glimmer",
             "chat_muse_glimmer.jinja",
