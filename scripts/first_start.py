@@ -5,9 +5,10 @@
 
 MODEL_DIR is a small model with a chat template (`glyd-engine logitsmodel qwen35 DIR --servable`). A stand-in for the Hugging Face Hub on this computer gives
 it under two names of a catalog of its own, so nothing is asked of the network. Checked: without a terminal the list of commands and nothing else; at one a
-question with the model's size within --within seconds, no line wider than the terminal; a no downloads nothing; `m` lists the others, and the one that is
-taken is downloaded and opened as a chat; the next `glyd` opens it again and says how to choose another; `glyd ls --all` says of each its size and how it
-runs here. Exit code 1 where one of them is not so. Only the standard library is used.
+question with the model's size within --within seconds, no line wider than the terminal; the larger model is offered where the graphics card runs it, and the
+smaller one where the processor does, as every model is slow there; a no downloads nothing; `m` lists the others, and the one that is taken is downloaded and
+opened as a chat, where Ctrl-C stops an answer and not the chat; the next `glyd` opens it again and says how to choose another; `glyd ls --all` says of each
+its size and how it runs here. Exit code 1 where one of them is not so. Only the standard library is used.
 """
 import argparse
 import datetime
@@ -162,41 +163,50 @@ def main():
     took = new.times[0] if new.times else None
     listings = [p for p in Hub.asked if p.endswith("/revision/main")]
     check(f"the question comes within {a.within:g} seconds ({took and round(took, 1)}; {len(listings)} listings asked of the Hub)", missing is None and took <= a.within, shown)
-    check("it says the model, its size and that it runs here", all(w in shown for w in ("larger:1b", "on this computer", "It is a download of")), shown)
+    # (what the first question offers: on a graphics card the larger one, and on the processor, where each is slow, the smaller)
+    slow = "on this computer's processor, which is slow" in " ".join(shown.split())
+    (first, first_bytes), (other_one, _) = sorted(NAMES.values(), key=lambda one: one[1], reverse=not slow)
+    check(
+        f"it says the model, its size and that it runs here ({'the processor' if slow else 'a graphics card'}: {first} first)",
+        any(line.startswith(f"{first}:1b ") for line in new.lines) and all(w in shown for w in ("on this computer", "It is a download of")),
+        shown,
+    )
     wide = [line for line in new.lines if len(line) > 64]
     check("no line is wider than the terminal", not wide, "\n".join(wide))
 
     code, shown, missing = new.person([("--see", question), ("--type", "n\\r")])
     check("a no downloads nothing, and says how to go on", missing is None and code != 0 and "glyd help" in shown and not new.downloaded(), shown)
 
-    leave = [("--see", "/bye leaves"), ("--see", "> "), ("--type", "hello\\r"), ("--see", "> "), ("--type", "/bye\\r")]
+    # (a model of random numbers writes until its reply is full, which is minutes on a busy processor: Ctrl-C stops it once it has begun, and the chat goes on)
+    leave = [("--see", "/bye leaves"), ("--see", "> "), ("--type", "hello\\r"), ("--see", "Thinking..."), ("--type", "\\x03")]
+    leave += [("--see", "stopped"), ("--see", "> "), ("--type", "/bye\\r")]
     code, shown, missing = new.person([("--see", question), ("--type", "m\\r"), ("--see", "Which one is downloaded?"), ("--type", "2\\r"), *leave])
-    check("`m` lists the others", "larger:1b" in shown and "smaller:1b" in shown.split("Which one")[0], shown)
+    check("`m` lists the others", all(f"{name}:1b" in shown.split("Which one")[0] for name in (first, other_one)), shown)
     here = new.downloaded()
-    check("the one that is taken is downloaded and opened as a chat", missing is None and code == 0 and here and all("Smaller" in p for p in here), f"{shown}\n{here}")
+    check("the one that is taken is downloaded and opened as a chat", missing is None and code == 0 and here and all(other_one.title() in p for p in here), f"{shown}\n{here}")
 
     code, shown, missing = new.person(leave)
     said = " ".join(shown.split())
-    check("the next `glyd` opens it again, and says how to choose another", missing is None and code == 0 and "smaller:1b is opened" in said and "another one: glyd run NAME" in said, shown)
+    check("the next `glyd` opens it again, and says how to choose another", missing is None and code == 0 and f"{other_one}:1b is opened" in said and "another one: glyd run NAME" in said, shown)
 
     other = computer()
     code, shown, missing = other.person([("--see", question), ("--type", "\\r"), *leave])
     here = other.downloaded()
-    check("Enter downloads the first pick and opens it", missing is None and code == 0 and here and all("Larger" in p for p in here), f"{shown}\n{here}")
+    check("Enter downloads the first pick and opens it", missing is None and code == 0 and here and all(first.title() in p for p in here), f"{shown}\n{here}")
 
     Hub.asked.clear()
-    code, out, err = new.alone("fit", "larger:1b", "--json")
-    times = Hub.asked.count("/api/models/stand/Larger/revision/main")
+    code, out, err = new.alone("fit", f"{first}:1b", "--json")
+    times = Hub.asked.count(f"/api/models/stand/{first.title()}/revision/main")
     check(f"`glyd fit` asks for a model's listing once ({times})", code == 0 and times == 1, "\n".join(Hub.asked) + err)
 
     code, out, err = new.alone("ls", "--all")
     lines = {line.split()[0]: line for line in out.splitlines() if line.strip()}
-    larger = lines.get("larger:1b", "")
-    check("`glyd ls --all` says the size of a download and how it runs here", code == 0 and "2.0 GB" in larger and ("tokens/s" in larger or "runs" in larger), out + err)
+    line = lines.get(f"{first}:1b", "")
+    check("`glyd ls --all` says the size of a download and how it runs here", code == 0 and f"{first_bytes / 1e9:.1f} GB" in line and ("tokens/s" in line or "runs" in line), out + err)
     code, out, err = new.alone("ls", "--all", "--json")
     models = {m["name"]: m for m in json.loads(out)["models"]}
-    one = models.get("larger:1b", {})
-    check("and for a program", one.get("download_bytes") == 2_000_000_000 and (one.get("runs_here") or {}).get("fits") is True, out + err)
+    one = models.get(f"{first}:1b", {})
+    check("and for a program", one.get("download_bytes") == first_bytes and (one.get("runs_here") or {}).get("fits") is True, out + err)
     print(f"{len(failed)} failed" if failed else "all as a newcomer should have it")
     return 1 if failed else 0
 
