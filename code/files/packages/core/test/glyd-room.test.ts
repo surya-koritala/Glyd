@@ -3,7 +3,6 @@ import { ChatCompletions } from "@opencode/ai/apis"
 import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
-import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/core/location"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -44,14 +43,14 @@ describe("the room of a reply from Glyd", () => {
   it.effect("an answer takes less than it asks for, and a summary that is too long is refused", () =>
     Effect.gen(function* () {
       const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
-      const said = (provider: string, kind: SessionRequestKind) =>
-        requests[kind]({ session, agent: Agent.ID.make("build"), model: of(provider), system: [], messages: [] }).pipe(
-          Effect.map((prepared) => prepared.request.http?.body),
-        )
-      expect(yield* said("glyd", "primary")).toEqual({ fit_max_tokens: 1_024 })
-      for (const kind of ["compaction", "title", "generate"] as const) expect(yield* said("glyd", kind)).toBeUndefined()
+      const asked = (provider: string) => ({ session, agent: Agent.ID.make("build"), model: of(provider), system: [], messages: [] })
+      const said = (prepared: { readonly request: { readonly http?: { readonly body?: unknown } } }) => prepared.request.http?.body
+      expect(said(yield* requests.primary(asked("glyd")))).toEqual({ fit_max_tokens: 1_024 })
+      expect(said(yield* requests.compaction(asked("glyd")))).toBeUndefined()
+      expect(said(yield* requests.title(asked("glyd")))).toBeUndefined()
+      expect(said(yield* requests.generate(asked("glyd")))).toBeUndefined()
       // (no other provider knows the field)
-      expect(yield* said("other", "primary")).toBeUndefined()
+      expect(said(yield* requests.primary(asked("other")))).toBeUndefined()
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 })

@@ -43,11 +43,12 @@ index 352b8369..46e797e8 100644
  )
  
 diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index fa8ad4af..6db3c3c9 100644
 --- a/packages/core/src/session/model-request.ts
 +++ b/packages/core/src/session/model-request.ts
-@@ -538,6 +538,9 @@
+@@ -595,6 +595,9 @@ export const layer = Layer.effect(
        const base = ai.request({
-         model: model.model,
+         model: requestModel,
          http: {
 +          // (Glyd: an answer takes the room that is left where that is less than it asks for, and this much at the least. A summary that is too long is to be
 +          // refused all the same: it is then shortened and sent again, and one that ends for want of room is thrown away)
