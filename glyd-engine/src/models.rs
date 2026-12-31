@@ -700,10 +700,10 @@ fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
         return m.len();
     }
     #[cfg(unix)]
-    let had = Some(std::os::unix::fs::MetadataExt::blocks(m) * 512);
+    let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
     #[cfg(not(unix))]
-    let had = std::fs::metadata(at.with_extension("ranges")).ok().map(|n| n.len() / 4 * crate::hub::RANGE);
-    had.unwrap_or(m.len()).min(m.len())
+    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
+    had.min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.

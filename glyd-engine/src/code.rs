@@ -952,16 +952,22 @@ struct Own {
     shared: Option<Asker>,
 }
 
+/// The new file `at` for what a server says, this account's alone. Each line goes to its end, wherever another writer is: this process writes there too while an agent has the
+/// terminal (`os::Aside`).
+fn new_log(at: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.append(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(at)
+}
+
 impl Own {
     /// `c` (a `glyd serve`, or a `glyd service`: `role`) started with its output in the new file `log`, and waited for until it serves on a port and has proved
     /// `secret` there. What it prints meanwhile (the plan, a download's progress) goes to `show`, line by line.
     fn start(mut c: Command, role: Role, log: PathBuf, secret: &str, show: &mut dyn FnMut(&str)) -> Result<Own, Stop> {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let said = |e: std::io::Error| Stop::Why(format!("{}: {e}", log.display()));
-        let out = o.open(&log).map_err(said)?;
+        let out = new_log(&log).map_err(said)?;
         c.env(LIFELINE, "1").stdin(Stdio::piped()).stdout(out.try_clone().map_err(said)?).stderr(out);
         apart(&mut c);
         // (a service may outlive this window, for the others that joined it: on Windows it has no part in this one's console, whose closing ends all that is on it;
@@ -2414,7 +2420,12 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
                 None if screen => log_for(&up.name).ok(),
                 None => None,
             };
-            on_this_terminal(agent.name(), c, Some(&way.held), log.as_deref())?
+            let code = on_this_terminal(agent.name(), c, Some(&way.held), log.as_deref());
+            // (nothing was said: no file of it stays)
+            if let Some(at) = log.filter(|l| l.metadata().is_ok_and(|m| m.len() == 0)) {
+                let _ = std::fs::remove_file(at);
+            }
+            code?
         }
     };
     // (Glyd Code's screen says itself how to go on, with these very words; its `run` does not)
@@ -3495,11 +3506,16 @@ mod tests {
             let f = Folder::new("across");
             let agent = f.program("opencode", &format!("echo the agent >&2; while [ ! -e '{}' ]; do sleep 0.02; done", f.0.join("go").display()));
             let (log, at) = (f.0.join("log"), f.0.clone());
+            // (the model's server has the same file for its own words, before and after)
+            let words = format!("echo the server, first; while [ ! -e '{0}/after' ]; do sleep 0.02; done; echo the server, last", f.0.display());
+            let mut server = Command::new("sh").args(["-c", &words]).stdout(new_log(&log).unwrap()).spawn().unwrap();
             // (what a look at the models does meanwhile: a line of this process, and one of a program of its own)
             let look = std::thread::spawn(move || {
                 let there = || std::fs::read_to_string(at.join("log")).unwrap_or_default();
+                // (until this process's words go there: what is said before is on the terminal)
                 for _ in 0..500 {
-                    if at.join("log").exists() {
+                    let _ = std::io::stderr().write_all(b"\n");
+                    if there().contains("first\n\n") {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -3507,13 +3523,20 @@ mod tests {
                 let mut e = std::io::stderr();
                 e.write_all(b"looking at how m runs here\n").unwrap();
                 assert!(Command::new("sh").args(["-c", "echo a program of its own >&2"]).status().unwrap().success());
+                std::fs::write(at.join("after"), "").unwrap();
+                server.wait().unwrap();
                 let said = there();
                 std::fs::write(at.join("go"), "").unwrap();
                 said
             });
             assert_eq!(on_this_terminal("OpenCode", Command::new(agent), None, Some(&log)), Ok(0));
             let said = look.join().unwrap();
-            assert!(said.contains("looking at how m runs here\n") && said.contains("a program of its own\n") && !said.contains("the agent"), "{said}");
+            let lines: Vec<&str> = said.lines().filter(|l| !l.is_empty()).collect();
+            assert_eq!(
+                lines,
+                ["the server, first", "looking at how m runs here", "a program of its own", "the server, last"],
+                "whole, in their order, and not the agent's"
+            );
             std::io::stderr().write_all(b"on the terminal again\n").unwrap();
             assert!(!std::fs::read_to_string(&log).unwrap().contains("on the terminal again"));
         }

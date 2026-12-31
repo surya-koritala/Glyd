@@ -972,7 +972,11 @@ const STANDARD_ERROR: u32 = -12i32 as u32;
 #[cfg(any(unix, windows))]
 impl Aside {
     pub fn to(at: &std::path::Path) -> std::io::Result<Aside> {
-        let to = std::fs::OpenOptions::new().append(true).create(true).open(at)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let to = o.open(at)?;
         #[cfg(unix)]
         {
             use std::os::fd::{AsRawFd, FromRawFd};
