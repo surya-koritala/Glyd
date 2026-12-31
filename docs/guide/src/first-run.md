@@ -162,8 +162,8 @@ form mapped (such a file is refused as an architecture of no family).
 
 A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0, IQ4_XS ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file
 mixes Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and every IQ type (IQ4_NL,
-IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), Q2_0 and Q1_0 are read, to the values llama.cpp computes from the same blocks, each
-rounded to the nearest bf16. What that means:
+IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), Q2_0 and Q1_0 are read, to the values llama.cpp computes from the same blocks;
+most of Glyd's products round each to the nearest bf16. What that means:
 
 - On an NVIDIA GPU a file that you name with no level (`glyd run FILE.gguf`) runs as it is: its large matrices are held as the file has them, so it takes about the
   file's size of the GPU's memory, is ready as soon as it is read, and nothing is packed or written. That is so for Q4_0, Q8_0, Q2_K to Q6_K, Q2_0, the IQ4, IQ3
