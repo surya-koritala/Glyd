@@ -3849,8 +3849,8 @@ impl Server {
                         let r = store::refused(&hub, &remote.repo, Some(&remote));
                         (403, format!("{}. {}", r.what, r.fix))
                     }
-                    crate::hub::HubError::Network(m) => {
-                        (502, format!("the download of {} stopped ({m}): pull it again, and it goes on where it stopped", remote.repo))
+                    e @ (crate::hub::HubError::Network(_) | crate::hub::HubError::Busy(_)) => {
+                        (502, format!("the download of {} stopped ({e}): pull it again, and it goes on where it stopped", remote.repo))
                     }
                     crate::hub::HubError::Other(m) => (500, m),
                 })?;

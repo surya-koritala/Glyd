@@ -105,7 +105,11 @@ impl Downloads {
             };
             *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
         };
-        which::ranked(&wanted, &manifest, room, &seen).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
+        let ranked = which::ranked(&wanted, &manifest, room, &seen).map(|_| ());
+        if let Some(s) = crate::hub::busy() {
+            return Err(format!("the Hugging Face Hub {}", crate::hub::no_more(s)));
+        }
+        ranked.map_err(|_| "it could not be worked out what this computer runs".to_string())?;
         let why = why.into_inner().unwrap_or_else(|e| e.into_inner());
         why.map_or(Ok(()), Err)
     }

@@ -186,7 +186,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             eprintln!("{why}");
             std::process::exit(1);
         }
-        crate::hub::keep_listings();
         if let Err(code) = crate::code::for_a_chat(&mut a) {
             std::process::exit(code);
         }

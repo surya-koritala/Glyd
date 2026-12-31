@@ -4349,7 +4349,7 @@ pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &R
     let remote = match hub.list(&repo, "main") {
         Ok(r) => r,
         Err(hub::HubError::Denied(_)) => return Ok(()),
-        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), e.fix())),
     };
     let under = |folder: &str| remote.files.iter().filter(|f| f.path.starts_with(&format!("{folder}/"))).cloned().collect::<Vec<_>>();
     let Some(experts) = mode.folders().iter().map(|f| under(f)).find(|v| !v.is_empty()) else { return Ok(()) };
@@ -5468,7 +5468,7 @@ pub fn fetch(a: &Args) -> i32 {
         let (hub, remote, wanted) = store::hub_plan_at(model, revision, &ui, dynamic.is_some())?;
         let text = hub.text(model, revision, "config.json").map_err(|e| match e {
             hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
-            e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"),
+            e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix()),
         })?;
         // (a pre-packed level's model is one the levels' engines run, which the run checks; any other is held to the table here, as `table_check` held its name)
         let c = model_config_of(&text, &short_name(model))?;
@@ -5660,7 +5660,7 @@ pub fn login(_a: &Args) -> i32 {
         Err(hub::HubError::Denied(_)) => {
             fail(&ui, &Refusal::new("the Hub did not accept that token", "Make a new one at https://huggingface.co/settings/tokens and run glyd login again"))
         }
-        Err(e) => fail(&ui, &Refusal::new(format!("cannot reach the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => fail(&ui, &Refusal::new(format!("cannot reach the Hugging Face Hub ({e})"), e.fix())),
     }
 }
 

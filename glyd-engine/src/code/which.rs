@@ -528,7 +528,7 @@ fn as_downloaded_by(
 
 /// The bytes that are not here yet of the pack of `repo` at `level` that is ready to be downloaded. None: there is none.
 fn pack_on_the_hub(repo: &str, level: &str) -> Result<Option<u64>, String> {
-    let pack = crate::store::packed_plan_on(crate::hub::Hub::from_env(), &crate::levels::packed_repo(repo, level), level).map_err(|r| r.what)?;
+    let pack = crate::store::packed_plan_on(crate::hub::Hub::for_a_look(), &crate::levels::packed_repo(repo, level), level).map_err(|r| r.what)?;
     Ok(pack.map(|(hub, remote, wanted)| hub.missing(&remote, &wanted)))
 }
 
@@ -542,7 +542,7 @@ pub(super) fn on_the_hub(whose: Whose, repo: &str, level: &str) -> Result<Option
 
 /// Whether the model `repo` can do the work of `whose` it would be, by its small files on the Hub.
 fn can_on_the_hub(whose: Whose, repo: &str) -> Result<bool, String> {
-    let hub = crate::hub::Hub::from_env();
+    let hub = crate::hub::Hub::for_a_look();
     let dir = std::env::temp_dir().join(format!("glyd-code-{}", crate::service::random_hex(8)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for f in ["config.json", "tokenizer_config.json", "chat_template.jinja"] {
@@ -556,13 +556,13 @@ fn can_on_the_hub(whose: Whose, repo: &str) -> Result<bool, String> {
 }
 
 fn bytes_on_the_hub(repo: &str, level: &str) -> Result<u64, String> {
-    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::from_env()), repo, Some(level)).map_err(|(_, why)| why)?;
+    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::for_a_look()), repo, Some(level)).map_err(|(_, why)| why)?;
     Ok(hub.missing(&remote, &wanted))
 }
 
 /// What this connection brings of the model `repo` at `level`, in Mbit a second: a few seconds of its largest file, kept nowhere. None: nothing came of it.
 fn measured(repo: &str, level: &str) -> Option<f64> {
-    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::from_env()), repo, Some(level)).ok()?;
+    let (hub, remote, wanted, _) = crate::service::pull_plan(&|| Ok(crate::hub::Hub::for_a_look()), repo, Some(level)).ok()?;
     let largest = wanted.into_iter().max_by_key(|e| e.size)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(hub.rate(&remote, &largest, MEASURED)));
@@ -766,15 +766,25 @@ fn settled(looked: &[Looked], will_do: &dyn Fn(&Offer) -> bool) -> Option<Option
     Some(None)
 }
 
-/// The catalog's models looked at for a first chat, a few side by side, the likeliest first (`likely`). It goes on behind the question about its first pick, and ends with the person's answer.
+/// The catalog's models looked at for a person who has none, a few side by side, the likeliest first (`likely`). It goes on behind the question about its first pick, and ends with the person's answer.
 struct Search {
     told: std::sync::mpsc::Receiver<(usize, Looked)>,
+    whose: Whose,
     names: Vec<String>,
+    /// The parameters of each, where the catalog has them.
+    parameters: Vec<Option<u64>>,
     looked: Vec<Looked>,
     /// With no graphics card no plan has a figure for the pace: the first that loads is the smallest, and so the quickest.
     on_the_processor: bool,
     over: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the Hub refused while one was looked at (`hub::HubError::Busy`), so that nothing is known of it.
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether one was still looked at when the wait was over.
+    late: bool,
 }
+
+/// How long a person waits for the first question where a model is known that will do.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Drop for Search {
     fn drop(&mut self) {
@@ -788,16 +798,29 @@ impl Search {
         let all: std::sync::Arc<Vec<(String, Entry)>> = std::sync::Arc::new(all.map(|(name, e)| (name, e.clone())).collect());
         let (tell, told) = std::sync::mpsc::channel();
         let (next, over) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let room = Some(m.one).filter(|n| *n > 0);
         for _ in 0..side_by_side() {
-            let (w, all, cache, tell, next, over) = (w.clone(), all.clone(), cache.to_path_buf(), tell.clone(), next.clone(), over.clone());
+            let (w, all, cache, tell, next) = (w.clone(), all.clone(), cache.to_path_buf(), tell.clone(), next.clone());
+            let (over, refused) = (over.clone(), refused.clone());
             std::thread::spawn(move || {
                 // (what the work itself would say of its steps is in the way of the question)
                 let _quiet = Moving::silent();
                 while !over.load(Relaxed) {
                     let i = next.fetch_add(1, Relaxed);
                     let Some((name, e)) = all.get(i) else { break };
+                    // (what is asked of a Hub that refuses is refused too)
+                    if crate::hub::busy().is_some() {
+                        refused.store(true, Relaxed);
+                        if tell.send((i, Looked::Done(None))).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let offer = looked_at(&w, name, e, &cache, room, &mut || drop(tell.send((i, Looked::Long))));
+                    if offer.is_none() && crate::hub::busy().is_some() {
+                        refused.store(true, Relaxed);
+                    }
                     if tell.send((i, Looked::Done(offer))).is_err() {
                         break;
                     }
@@ -805,11 +828,30 @@ impl Search {
             });
         }
         let names: Vec<String> = all.iter().map(|x| x.0.clone()).collect();
-        Search { told, looked: vec![Looked::NotYet; names.len()], names, on_the_processor: m.cards == 0, over }
+        let parameters = all.iter().map(|x| x.1.parameters).collect();
+        Search {
+            told,
+            whose: w.whose,
+            looked: vec![Looked::NotYet; names.len()],
+            names,
+            parameters,
+            on_the_processor: m.cards == 0,
+            over,
+            refused,
+            late: false,
+        }
     }
 
-    /// Waits for the next word of the search. False: it has said all.
-    fn hear(&mut self) -> Result<bool, Stop> {
+    /// What is said beside those that are known, where the Hub refused before all were, or took too long.
+    fn left_out(&self) -> Option<String> {
+        match crate::hub::busy().filter(|_| self.refused.load(Relaxed)) {
+            Some(s) => Some(format!("Not every model could be looked at: the Hugging Face Hub {}.", crate::hub::no_more(s))),
+            None => self.late.then(|| "Not every model could be looked at in this time.".to_string()),
+        }
+    }
+
+    /// Waits for the next word of the search. False: it has said all, or the time is `end`.
+    fn hear(&mut self, end: Option<std::time::Instant>) -> Result<bool, Stop> {
         loop {
             match self.told.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok((i, l)) => {
@@ -817,44 +859,81 @@ impl Search {
                     return Ok(true);
                 }
                 Err(_) if super::sig::asked() => return Err(Stop::CtrlC),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if end.is_none_or(|t| std::time::Instant::now() < t) => {}
                 Err(_) => return Ok(false),
             }
         }
     }
 
-    /// The first pick, as soon as it is known: the likeliest that runs well with a download that comes within `SOON`. Where there is none, the best of the others. None: nothing could be looked at.
-    fn first(&mut self) -> Result<Option<Offer>, Stop> {
+    /// The first pick for an agent, by the rule of an offer with all of them known (`found`): the best, where it runs well and comes within `SOON`, and none that is not known yet may be before it.
+    /// That one would be as large (`better`), by the catalog's count of both, which may be a tenth off the plans' where one of them reads images too.
+    fn agents_pick(&self) -> Option<Offer> {
+        let (i, o) = self.found_at().into_iter().next().filter(|(_, o)| o.bytes <= SOON && o.fits.grade() == WELL)?;
+        let n = |i: usize| self.parameters[i].map(|n| n as f64);
+        let may_be_before = |j: usize| n(j).zip(n(i)).is_none_or(|(other, own)| other * 1.1 >= own);
+        let waits = self.looked.iter().enumerate().any(|(j, l)| matches!(l, Looked::NotYet) && may_be_before(j));
+        (!waits).then_some(o)
+    }
+
+    /// The first pick, as soon as it is known: for a chat the likeliest that runs well with a download that comes within `SOON`; for an agent `agents_pick`. Where there is none, the best of the others. None: nothing could be looked at.
+    /// What is known after `patience` is taken; where that is nothing, `unread` says whether the Hub can be read at all.
+    fn first(&mut self, patience: std::time::Duration, unread: &dyn Fn() -> Option<String>) -> Result<Option<Offer>, Stop> {
+        let mut end = Some(std::time::Instant::now() + patience);
         let moving = Moving::start(LOOKING);
         let on_the_processor = self.on_the_processor;
         let will_do = |o: &Offer| o.bytes <= SOON && (on_the_processor || o.fits.grade() == WELL);
         loop {
-            if let Some(i) = settled(&self.looked, &will_do) {
+            if self.whose == Whose::Agent && !on_the_processor {
+                if let Some(o) = self.agents_pick() {
+                    return Ok(Some(o));
+                }
+                if !self.looked.iter().any(|l| matches!(l, Looked::NotYet)) {
+                    break;
+                }
+            } else if let Some(i) = settled(&self.looked, &will_do) {
                 let Some(i) = i else { break };
                 return Ok(if let Looked::Done(o) = &self.looked[i] { o.clone() } else { None });
             }
             if let Some(i) = self.looked.iter().position(|l| matches!(l, Looked::NotYet)) {
                 moving.say(&format!("looking at how {} runs here", self.names[i]));
             }
-            if !self.hear()? {
-                break;
+            if !self.hear(end)? {
+                // (what is known after so long is offered; where nothing is, the Hub may say nothing at all, and else it is waited for)
+                if end.take().is_none_or(|t| std::time::Instant::now() < t) {
+                    break;
+                }
+                if let Some(o) = self.found().into_iter().next().filter(&will_do) {
+                    self.late = true;
+                    return Ok(Some(o));
+                }
+                if let Some(why) = unread() {
+                    return Err(Stop::Why(why));
+                }
             }
         }
-        while self.hear()? {}
+        while self.hear(None)? {}
         Ok(self.found().into_iter().next())
     }
 
     /// All that run here, the best first.
     fn all(&mut self) -> Result<Vec<Offer>, Stop> {
         let _moving = Moving::start("looking at the other models for this computer");
-        while self.hear()? {}
+        let end = std::time::Instant::now() + PATIENCE * 3;
+        while self.hear(Some(end))? {}
+        self.late = self.looked.iter().any(|l| matches!(l, Looked::NotYet | Looked::Long));
         Ok(self.found())
     }
 
     /// Those known by now, the best first: of those that run well one that comes within `SOON` before one that does not, as `to_offer` has them.
     fn found(&self) -> Vec<Offer> {
-        let mut out: Vec<Offer> = self.looked.iter().filter_map(|l| if let Looked::Done(Some(o)) = l { Some(o.clone()) } else { None }).collect();
-        out.sort_by(|a, b| {
+        self.found_at().into_iter().map(|(_, o)| o).collect()
+    }
+
+    /// `found`, each with its place in the search.
+    fn found_at(&self) -> Vec<(usize, Offer)> {
+        let known = |(i, l): (usize, &Looked)| if let Looked::Done(Some(o)) = l { Some((i, o.clone())) } else { None };
+        let mut out: Vec<(usize, Offer)> = self.looked.iter().enumerate().filter_map(known).collect();
+        out.sort_by(|(_, a), (_, b)| {
             let of = |o: &Offer| (o.fits.grade() != WELL, o.fits.grade() == WELL && o.bytes > SOON);
             of(a).cmp(&of(b)).then(better(&a.fits, &b.fits))
         });
@@ -936,7 +1015,7 @@ impl Fits {
     }
 }
 
-/// What is said of the first pick of a chat: whether it runs here and how fast, its download, and whose it is.
+/// What is said of the first pick: whether it runs here and how fast, its download, and whose it is.
 fn said_first(o: &Offer) -> String {
     let f = &o.fits;
     let pace = f.pace.map_or(String::new(), |p| format!(", about {p:.0} tokens a second"));
@@ -947,6 +1026,8 @@ fn said_first(o: &Offer) -> String {
         Place::Memory => format!("runs on this computer{pace}, in part or whole in the computer's memory"),
         Place::Processor => "runs on this computer's processor, which is slow".to_string(),
     };
+    // (an agent's with a context or a pace under what it needs: with what)
+    let runs = if f.whose == Whose::Agent && f.grade() != WELL { format!("runs {}", f.where_it_runs()) } else { runs };
     format!("{} {runs}.\nIt is a download of {} into {}, which takes {}.\n({})", f.name, crate::ui::gb(o.bytes), o.into, o.takes(), o.whose())
 }
 
@@ -979,8 +1060,17 @@ fn said_of(line: Option<&str>) -> Said {
 /// Asks about the first pick `o` and gives the name of what is to be downloaded: it, or another of those that run here; None: neither.
 fn ask_first(search: &mut Search, o: &Offer) -> Result<Option<String>, Stop> {
     eprintln!("{}", crate::ui::wrapped(&said_first(o)));
+    let then = match o.fits.whose {
+        Whose::Agent => "start",
+        Whose::Chat => "chat",
+    };
+    let mut said = false;
     loop {
-        eprint!("{}", crate::ui::wrapped("Download it and chat? [Y/n, or m for more models] "));
+        if let Some(why) = search.left_out().filter(|_| !said) {
+            eprintln!("{}", crate::ui::wrapped(&why));
+            said = true;
+        }
+        eprint!("{}", crate::ui::wrapped(&format!("Download it and {then}? [Y/n, or m for more models] ")));
         match said_of(answered()?.as_deref()) {
             Said::Yes => return Ok(Some(o.fits.name.clone())),
             Said::No => return Ok(None),
@@ -991,6 +1081,9 @@ fn ask_first(search: &mut Search, o: &Offer) -> Result<Option<String>, Stop> {
     // (the one asked about is among them)
     let all = search.all()?;
     eprintln!("{}", listed(&all));
+    if let Some(why) = search.left_out() {
+        eprintln!("{}", crate::ui::wrapped(&why));
+    }
     loop {
         eprint!("Which one is downloaded? 1 to {}, or n for none [1] ", all.len());
         match answered()?.as_deref().map(str::trim) {
@@ -1100,6 +1193,20 @@ fn one_of(whose: Whose, fits: Vec<Fits>) -> Result<String, Stop> {
     }
 }
 
+/// Why no model could be looked at, and what to do, where the Hub cannot be read: it refuses for a while, there is no network, or something else answers in its place. None: it answers.
+fn unread(manifest: &Manifest, command: &str) -> Option<String> {
+    let again = |s| Some(format!("the Hugging Face Hub {}. Run {command} again then", crate::hub::no_more(s)));
+    if let Some(s) = crate::hub::busy() {
+        return again(s);
+    }
+    let all = may_be_offered(manifest, &crate::models::today());
+    match crate::hub::Hub::for_a_look().list(&all.first()?.1.repo, "main") {
+        Ok(_) | Err(crate::hub::HubError::Denied(_)) => None,
+        Err(crate::hub::HubError::Busy(s)) => again(s),
+        Err(e) => Some(format!("the Hugging Face Hub cannot be read to find one ({e}). {}", e.fix())),
+    }
+}
+
 /// The model to open. It is on this computer, or the person has said yes to its download.
 pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Result<Model, Stop> {
     let whose = w.whose;
@@ -1139,17 +1246,26 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
         return Err(Stop::Why(format!("{none}, and nothing is downloaded offline ({by})")));
     }
     note(format!("{none}: looking for one that it runs"));
-    // (a chat's first model: one that is known to run well is asked about at once, the others are looked at behind the question)
-    if asks && whose == Whose::Chat {
+    let _look = crate::hub::Look::begin();
+    let unread = || unread(&manifest, command).map(|why| format!("{none}, and {why}"));
+    // (one that is known to run well is asked about at once, the others are looked at behind the question)
+    if asks {
         let mut search = Search::begin(w, &manifest, cache, Has::here(w));
-        if let Some(o) = search.first()? {
+        if let Some(o) = search.first(PATIENCE, &unread)? {
             let taken = ask_first(&mut search, &o)?;
             let why =
                 || format!("nothing was downloaded. {command} NAME opens a model of your own choice (glyd ls --all lists them), and glyd help the commands");
             return taken.map(Model::Name).ok_or_else(|| Stop::Why(why()));
         }
+        // (where the Hub cannot be read, to ask it of all of them again helps nobody)
+        if let Some(why) = unread() {
+            return Err(Stop::Why(why));
+        }
     }
     let Some(o) = offer(w, cache, asks)? else {
+        if let Some(why) = unread() {
+            return Err(Stop::Why(why));
+        }
         return Err(Stop::Why(format!(
             "{none}, and none of the catalog's recent ones fits it with room on the disk for its download (glyd ls --all lists them)"
         )));
@@ -1218,6 +1334,99 @@ mod tests {
         assert_eq!(pick(&[Looked::Long, not.clone(), long]), Some(None));
         assert_eq!(pick(&[not, Looked::NotYet]), None);
         assert_eq!(pick(&[]), Some(None));
+    }
+
+    /// A search of an agent's among `all`, of which nothing is known yet but by `told`.
+    fn searched<'a>(told: std::sync::mpsc::Receiver<(usize, Looked)>, all: impl Iterator<Item = &'a Entry>) -> Search {
+        let (names, parameters): (Vec<String>, Vec<_>) = all.map(|e| (e.size.clone(), e.parameters)).unzip();
+        Search {
+            told,
+            whose: Agent,
+            looked: vec![Looked::NotYet; names.len()],
+            names,
+            parameters,
+            on_the_processor: false,
+            over: Default::default(),
+            refused: Default::default(),
+            late: false,
+        }
+    }
+
+    /// A Hub that is slow or silent keeps no person waiting: after a while what is known is offered, or it is said that the Hub cannot be read. Where it is slow alone, and nothing is known, it is
+    /// waited for.
+    #[test]
+    fn the_first_question_does_not_wait_for_a_hub_that_says_nothing() {
+        let (large, small) = (entry("30b", 30.0), entry("4b", 4.0));
+        let known =
+            |e: &Entry, b: f64, context| Looked::Done(Some(Offer::of(fits(&e.size, b, context, Card, Some(40.0)), e, 2_000_000_000, Path::new("/models"))));
+        let name = |o: Option<Offer>| o.map(|o| o.fits.name);
+        let a_while = std::time::Duration::from_millis(300);
+        let (tell, told) = std::sync::mpsc::channel();
+        let mut search = searched(told, [&large, &small].into_iter());
+        // the small one is known, and of the larger one nothing
+        tell.send((1, known(&small, 4.0, 32_768))).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(name(search.first(a_while, &|| panic!("the Hub said something")).ok().unwrap()), Some("4b".into()));
+        assert!(began.elapsed() >= a_while && search.left_out().is_some());
+        // nothing is known
+        let mut search = searched(std::sync::mpsc::channel::<(usize, Looked)>().1, [&large].into_iter());
+        assert_eq!(name(search.first(a_while, &|| None).ok().unwrap()), None);
+        let (tell, told) = std::sync::mpsc::channel();
+        let mut search = searched(told, [&large, &small].into_iter());
+        assert!(matches!(search.first(a_while, &|| Some("it cannot be read".into())), Err(Stop::Why(w)) if w == "it cannot be read"));
+        // the Hub is slow alone
+        let late = known(&large, 30.0, 32_768);
+        let slow = move || {
+            tell.send((0, late.clone())).unwrap();
+            None
+        };
+        assert_eq!(name(search.first(a_while, &slow).ok().unwrap()), Some("30b".into()));
+        assert_eq!(search.left_out(), None);
+    }
+
+    /// An agent's first pick is the one that is offered with all of them known (`to_offer`), in whatever order they become known, and it waits only for those that may be before it.
+    #[test]
+    fn an_agents_first_pick_is_the_best_of_all_and_waits_for_none_that_is_smaller() {
+        // (40b takes longer than `SOON`, 34b has too little context, and 28b is so close to 30b that its plan may count it the larger)
+        let of = |name: &str, billions: f64, context, bytes: u64| (fits(name, billions, context, Card, Some(40.0)), entry(name, billions), bytes);
+        let all = [
+            of("40b", 40.0, 32_768, SOON + 1),
+            of("34b", 34.0, 16_384, 20_000_000_000),
+            of("30b", 30.0, 32_768, 18_000_000_000),
+            of("28b", 28.7, 32_768, 17_000_000_000),
+            of("8b", 8.0, 32_768, 5_000_000_000),
+            of("4b", 4.0, 32_768, 2_000_000_000),
+        ];
+        // (`gone`: one that the Hub does not give)
+        let offered = |gone: &str| {
+            let there: Vec<_> = all.iter().filter(|x| x.0.name != gone).collect();
+            let bytes = |f: &Fits| there.iter().find(|x| x.0.name == f.name).unwrap().2;
+            let ranked = there.iter().map(|(f, e, _)| (f.clone(), e)).collect();
+            to_offer(ranked, None, &mut |some| Ok(some.into_iter().map(|(f, e)| (f.clone(), e, bytes(&f))).collect())).ok().unwrap()[0].0.name.clone()
+        };
+        // (the pick, and how many were known by then, where they become known in the order `order`)
+        let picked = |order: &[usize], gone: &str| {
+            let mut search = searched(std::sync::mpsc::channel().1, all.iter().map(|x| &x.1));
+            for (n, i) in order.iter().enumerate() {
+                let (f, e, bytes) = &all[*i];
+                search.looked[*i] = Looked::Done((f.name != gone).then(|| Offer::of(f.clone(), e, *bytes, Path::new("/models"))));
+                if let Some(o) = search.agents_pick() {
+                    return (o.fits.name, n + 1);
+                }
+            }
+            panic!("no pick of {order:?}")
+        };
+        assert_eq!((offered(""), offered("30b")), ("30b".to_string(), "28b".to_string()));
+        for first in 0..all.len() {
+            for gone in ["", "30b"] {
+                let order: Vec<usize> = (0..all.len()).map(|i| (i + first) % all.len()).collect();
+                assert_eq!(picked(&order, gone).0, offered(gone), "{order:?}, without {gone:?}");
+            }
+        }
+        // the largest first, as they are looked at: the two small ones are not waited for
+        assert_eq!(picked(&[0, 1, 2, 3, 4, 5], ""), ("30b".to_string(), 4));
+        // a small one that is known first is not taken before the larger ones are known
+        assert_eq!(picked(&[5, 4, 2, 0, 1, 3], ""), ("30b".to_string(), 6));
     }
 
     /// The sizes of a download are each asked for once and kept; a level of which the Hub said nothing may be small.

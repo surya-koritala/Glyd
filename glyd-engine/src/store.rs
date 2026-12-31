@@ -235,25 +235,20 @@ fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Rem
     let remote = match hub.list(model, revision) {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
-        Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix())),
     };
     // (a gated repo lists its files to anyone and gives them to an account with access alone: one the token here cannot reach is refused now, in words,
     // before anything is fetched)
     if remote.gated.is_some() {
         match hub.reach(&remote) {
             Err(HubError::Denied(_)) => return Err(refused(&hub, model, Some(&remote))),
-            Err(e) => {
-                return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"))
-            }
+            Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix())),
             Ok(()) => {}
         }
     }
     let cannot = |e: HubError| match e {
         HubError::Denied(_) => refused(&hub, model, Some(&remote)),
-        e => Refusal::new(
-            format!("cannot read {model}'s index of its shards from the Hugging Face Hub ({e})"),
-            "Check the network connection and run this again",
-        ),
+        e => Refusal::new(format!("cannot read {model}'s index of its shards from the Hugging Face Hub ({e})"), e.fix()),
     };
     let wanted = match hub.folder_index(&remote).map_err(cannot)? {
         None => hub::wanted(&remote),
@@ -314,7 +309,7 @@ pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Re
     let remote = match hub.list(repo, "main") {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Ok(None),
-        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), e.fix())),
     };
     let wanted = packed_files(&remote, hub.text(repo, "main", "glyd.json").ok().as_deref(), level);
     Ok(wanted.map(|w| (hub, remote, w)))
@@ -360,11 +355,8 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
     match r {
         Ok(_) => {}
         Err(HubError::Denied(_)) => return Err(refused(hub, model, Some(remote))),
-        Err(HubError::Network(e)) => {
-            return Err(Refusal::new(
-                format!("the download of {model} stopped ({e})"),
-                "Check the network connection and run the same command again: it resumes where it stopped",
-            ))
+        Err(e @ (HubError::Network(_) | HubError::Busy(_))) => {
+            return Err(Refusal::new(format!("the download of {model} stopped ({e})"), format!("{}: it resumes where it stopped", e.fix())))
         }
         Err(HubError::Other(e)) => return Err(Refusal::new(e, "")),
     }

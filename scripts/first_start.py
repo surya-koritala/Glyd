@@ -8,7 +8,8 @@ it under two names of a catalog of its own, so nothing is asked of the network. 
 question with the model's size within --within seconds, no line wider than the terminal; the larger model is offered where the graphics card runs it, and the
 smaller one where the processor does, as every model is slow there; a no downloads nothing; `m` lists the others, and the one that is taken is downloaded and
 opened as a chat, where Ctrl-C stops an answer and not the chat; the next `glyd` opens it again and says how to choose another; `glyd ls --all` says of each
-its size and how it runs here. Exit code 1 where one of them is not so. Only the standard library is used.
+its size and how it runs here; and both `glyd` and `glyd code` ask about the first model while the stand-in still holds back what it says of the other one, and say so in
+plain words where it refuses for a while or cannot be reached; what is downloaded is the repo as it is at the yes, not as it was looked at. Exit code 1 where one of them is not so. Only the standard library is used.
 """
 import argparse
 import datetime
@@ -26,7 +27,7 @@ import time
 
 import as_a_person
 
-COMMIT = "c" * 40
+COMMIT, NEXT = "c" * 40, "d" * 40
 NAMES = {"stand/Larger": ("larger", 2_000_000_000), "stand/Smaller": ("smaller", 1_000_000_000)}
 
 
@@ -37,6 +38,12 @@ class Hub(http.server.BaseHTTPRequestHandler):
     files, asked, listing = {}, [], []
     # (each answer takes a round trip, as over a person's line: a question that comes soon only where nothing is asked twice)
     trip = 0.1
+    # (a repo of which nothing is said until `go` is set)
+    held, go = None, threading.Event()
+    # (whether it refuses, as the Hub does an address that asked for too much: the seconds it says)
+    full = 0
+    # the commit that every repo is at
+    commit = COMMIT
 
     def log_message(self, *_):
         pass
@@ -48,13 +55,21 @@ class Hub(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         Hub.asked.append(path)
         time.sleep(Hub.trip)
+        if Hub.held and path.startswith((f"/api/models/{Hub.held}", f"/{Hub.held}/")):
+            Hub.go.wait(600)
+        if Hub.full:
+            self.send_response(429)
+            self.send_header("RateLimit", f'"api";r=0;t={Hub.full}')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body, status, more = None, 200, {}
         for repo in NAMES:
-            if path.startswith(f"/api/models/{repo}") and path[len(f"/api/models/{repo}") :] in ("", "/revision/main", f"/revision/{COMMIT}"):
-                body = json.dumps({"id": repo, "sha": COMMIT, "gated": False, "siblings": Hub.listing}).encode()
+            if path.startswith(f"/api/models/{repo}") and path[len(f"/api/models/{repo}") :] in ("", "/revision/main", f"/revision/{Hub.commit}"):
+                body = json.dumps({"id": repo, "sha": Hub.commit, "gated": False, "siblings": Hub.listing}).encode()
             elif path.startswith(f"/{repo}/resolve/"):
                 body = Hub.files.get(path[len(f"/{repo}/resolve/") :].split("/", 1)[1])
-                more = {"X-Repo-Commit": COMMIT}
+                more = {"X-Repo-Commit": Hub.commit}
         if body is None:
             body, status = b"", 404
         elif (asked := self.headers.get("Range")) and status == 200:
@@ -79,6 +94,19 @@ class Server(http.server.ThreadingHTTPServer):
         # (a command that ends closes what it had open)
         if not isinstance(sys.exc_info()[1], ConnectionError):
             super().handle_error(request, client_address)
+
+
+class Typed(str):
+    """Keys, and what happens as they are typed."""
+
+    def __new__(cls, keys, happens):
+        one = super().__new__(cls, keys)
+        one.happens = happens
+        return one
+
+    def encode(self, *of):
+        self.happens()
+        return super().encode(*of)
 
 
 def listed(files):
@@ -119,9 +147,9 @@ class Computer:
         r = subprocess.run([self.glyd, *words], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
         return r.returncode, r.stdout, r.stderr
 
-    def person(self, said, size="64x40"):
+    def person(self, said, size="64x40", words=(), seconds=300):
         self.times = []
-        code, shown, missing = as_a_person.run([self.glyd], said, size=size, seconds=300, env=self.env, times=self.times)
+        code, shown, missing = as_a_person.run([self.glyd, *words], said, size=size, seconds=seconds, env=self.env, times=self.times)
         # (a line that is drawn again and again in its place is as many lines, each as wide as it is)
         self.lines = [as_a_person.plain(line) for line in re.split(rb"[\r\n]+", shown)]
         return code, as_a_person.plain(shown), missing
@@ -190,9 +218,70 @@ def main():
     check("the next `glyd` opens it again, and says how to choose another", missing is None and code == 0 and f"{other_one}:1b is opened" in said and "another one: glyd run NAME" in said, shown)
 
     other = computer()
-    code, shown, missing = other.person([("--see", question), ("--type", "\\r"), *leave])
+    # (the repo gets a new commit while the person reads the question)
+    code, shown, missing = other.person([("--see", question), ("--type", Typed("\\r", lambda: setattr(Hub, "commit", NEXT))), *leave])
     here = other.downloaded()
     check("Enter downloads the first pick and opens it", missing is None and code == 0 and here and all(first.title() in p for p in here), f"{shown}\n{here}")
+    check("and it is the model as the Hub has it then, not as it was looked at", here and all(NEXT in p for p in here), f"{here}")
+    Hub.commit = COMMIT
+
+    # (Glyd Code's own program is not needed to ask about a model: a stand-in says that it is one, and that it lists the model of the settings it is given)
+    program = new.home / ("glyd-code.cmd" if os.name == "nt" else "glyd-code")
+    if os.name == "nt":
+        program.write_text("@echo %* | findstr models >nul && (echo glyd/model) || (echo Glyd Code 9.9.9)\r\n")
+    else:
+        program.write_text('#!/bin/sh\ncase " $* " in *" models "*) echo glyd/model ;; *) echo Glyd Code 9.9.9 ;; esac\n')
+    program.chmod(0o755)
+    first_repo, Hub.held = (next(r for r, one in NAMES.items() if one[0] == n) for n in (first, other_one))
+    for words, question_of in ((), question), (("code",), question.replace("chat", "start")):
+        name = " ".join(("glyd", *words))
+        Hub.go.clear()
+        Hub.asked.clear()
+        one = computer()
+        one.env["GLYD_CODE_PROGRAM"] = str(program)
+        code, shown, missing = one.person([("--see", question_of), ("--type", "\\x03")], words=words, seconds=120)
+        waited = any(Hub.held in p for p in Hub.asked)
+        Hub.go.set()
+        check(
+            f"`{name}` asks about {first} while nothing is known of {other_one} yet ({one.times and round(one.times[0], 1)} seconds)",
+            missing is None and waited and f"{first}:1b " in shown and first_repo in shown and not one.downloaded(),
+            shown,
+        )
+        code, shown, missing = one.person([("--see", question_of), ("--type", "m\\r"), ("--see", "Which one is downloaded?"), ("--type", "n\\r")], words=words)
+        lists = shown.split("Which one")[0]
+        check("and `m` there lists both, the first one first", missing is None and -1 < lists.find(f"1  {first}:1b") < lists.find(f"2  {other_one}:1b"), shown)
+        # the Hub refuses once the first one is known
+        Hub.go.clear()
+        one = computer()
+        one.env["GLYD_CODE_PROGRAM"] = str(program)
+
+        def refuses():
+            Hub.full = 171
+            Hub.go.set()
+
+        more = [("--see", question_of), ("--type", Typed("m\\r", refuses)), ("--see", "Which one is downloaded?"), ("--type", "n\\r")]
+        code, shown, missing = one.person(more, words=words, size="160x40")
+        check(
+            f"`{name}` offers what is known where the Hub refuses in the middle, and says that there may be more",
+            missing is None and f"{first}:1b " in shown and "Not every model could be looked at" in shown and "for about 3 minutes" in shown,
+            shown,
+        )
+        # and from the beginning
+        Hub.full, one = 171, computer()
+        one.env["GLYD_CODE_PROGRAM"] = str(program)
+        Hub.asked.clear()
+        code, shown, missing = one.person([("--see", "again then")], words=words, size="160x40", seconds=120)
+        check(
+            f"`{name}` says when to try again where the Hub refuses all, and asks it little ({len(Hub.asked)} times)",
+            missing is None and code == 1 and "for about 3 minutes" in shown and "network connection" not in shown and len(Hub.asked) <= 40,
+            shown,
+        )
+        Hub.full, one = 0, computer()
+        # (a port where nothing answers)
+        one.env.update({"GLYD_CODE_PROGRAM": str(program), "HF_ENDPOINT": "http://127.0.0.1:9"})
+        code, shown, missing = one.person([("--see", "run this again")], words=words, size="250x40", seconds=120)
+        check(f"`{name}` says that the Hub cannot be read where there is no network, and not that no model fits", missing is None and code == 1 and "cannot be read" in shown, shown)
+    Hub.held = None
 
     Hub.asked.clear()
     code, out, err = new.alone("fit", f"{first}:1b", "--json")

@@ -22,6 +22,8 @@ const TRIES: u32 = 5;
 pub enum HubError {
     /// 401, 403 or 404: no such repo, or a gated or private one (the Hub answers all three alike to a visitor).
     Denied(u16),
+    /// 429: the Hub gives an address so many answers in five minutes, and no more for these seconds.
+    Busy(u64),
     /// No answer: the network, the Hub's 5xx, a connection that broke.
     Network(String),
     /// Anything else: a disk that is full, a file that does not match its checksum, an answer that makes no sense.
@@ -32,12 +34,48 @@ impl std::fmt::Display for HubError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HubError::Denied(c) => write!(f, "the Hub answered {c}"),
+            HubError::Busy(s) => write!(f, "it {}", no_more(*s)),
             HubError::Network(m) | HubError::Other(m) => f.write_str(m),
         }
     }
 }
 
 impl std::error::Error for HubError {}
+
+impl HubError {
+    /// What a person does about it, where nothing of a download is there yet.
+    pub fn fix(&self) -> &'static str {
+        match self {
+            HubError::Busy(_) => "Run this again then",
+            _ => "Check the network connection and run this again",
+        }
+    }
+}
+
+/// What the Hub does for the next `s` seconds, after its name.
+pub fn no_more(s: u64) -> String {
+    let time = match s.div_ceil(60) {
+        0 | 1 => "a minute".to_string(),
+        n => format!("{n} minutes"),
+    };
+    format!("takes no more requests from this connection for about {time}")
+}
+
+/// The Hub's answer `s` where it is a refusal of a kind of its own.
+fn refusal(s: u16, resp: &ureq::http::Response<ureq::Body>) -> Option<HubError> {
+    match s {
+        401 | 403 | 404 => Some(HubError::Denied(s)),
+        429 => {
+            // (`RateLimit: "api";r=0;t=171`: the seconds until it counts anew, which are never more than its five minutes)
+            let said = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+            let t = said("ratelimit").and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("t="))).or_else(|| said("retry-after"));
+            let s = t.and_then(|t| t.trim().parse().ok()).unwrap_or(LONGEST).clamp(1, LONGEST);
+            REFUSES.store(now() + s, Ordering::Relaxed);
+            Some(HubError::Busy(s))
+        }
+        _ => None,
+    }
+}
 
 impl From<HubError> for crate::ffi::Error {
     fn from(e: HubError) -> crate::ffi::Error {
@@ -108,10 +146,27 @@ pub struct Entry {
 static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LISTINGS: Listings = Listings::new();
 
-/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: a command that plans one model (`glyd fit`) or looks for a person's first asks for the same one many times, each
-/// a round trip that the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
+/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: `glyd fit`, which plans one model and downloads none, asks for the same one many times, each a round trip that
+/// the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
 pub fn keep_listings() {
     KEEPS.store(true, Ordering::Relaxed);
+}
+
+/// The same while a person's first model is looked for, until this is dropped: what comes after it, a download first of all, asks the Hub for the commit of now.
+pub struct Look(());
+
+impl Look {
+    pub fn begin() -> Look {
+        keep_listings();
+        Look(())
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        KEEPS.store(false, Ordering::Relaxed);
+        LISTINGS.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
 }
 
 /// A listing and when it was given; none while it is asked for the first time.
@@ -139,6 +194,24 @@ impl Listings {
         *held = Some((std::time::Instant::now(), r.clone()));
         Ok(r)
     }
+}
+
+/// How long an answer of the Hub's is waited for.
+const ANSWERS: Duration = Duration::from_secs(60);
+
+/// The longest that the Hub refuses, in seconds.
+const LONGEST: u64 = 300;
+
+/// Until when the Hub refuses, by its last refusal to this process, in seconds since 1970.
+static REFUSES: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The seconds that the Hub still takes no more requests from here, where it has said so to this process.
+pub fn busy() -> Option<u64> {
+    REFUSES.load(Ordering::Relaxed).checked_sub(now()).filter(|s| (1..=LONGEST).contains(s))
 }
 
 /// A repo at one commit.
@@ -520,20 +593,34 @@ fn patient<T>(stopped: &dyn Fn() -> bool, nap: &dyn Fn(Duration), ask: impl Fn()
 impl Hub {
     /// The Hub as the environment names it (HF_ENDPOINT, the token, the cache); `GLYD_DOWNLOAD_THREADS` connections for a large file (8); GLYD_IPV4=1 for IPv4 alone.
     pub fn from_env() -> Hub {
+        Hub::of_env(ANSWERS)
+    }
+
+    /// The same for small questions that a person waits for: one that has no answer after 10 seconds is given up.
+    pub fn for_a_look() -> Hub {
+        Hub::of_env(Duration::from_secs(10))
+    }
+
+    fn of_env(answers: Duration) -> Hub {
         let threads = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8usize);
-        let hub = Hub::new(&endpoint(), token(), hub_cache(), RANGE, threads);
+        let hub = Hub::that_answers(answers, &endpoint(), token(), hub_cache(), RANGE, threads);
         hub.v4.store(env_on("GLYD_IPV4"), Ordering::Relaxed);
         hub
     }
 
     pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
+        Hub::that_answers(ANSWERS, endpoint, token, cache, range, threads)
+    }
+
+    /// `new`, each request given up where its answer has not begun after `answers`.
+    fn that_answers(answers: Duration, endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
         let agent = |family| {
             crate::net::Client::new(move |b| {
                 b.ip_family(family)
                     .http_status_as_error(false)
                     .max_redirects(0)
-                    .timeout_connect(Some(Duration::from_secs(15)))
-                    .timeout_recv_response(Some(Duration::from_secs(60)))
+                    .timeout_connect(Some(answers.min(Duration::from_secs(15))))
+                    .timeout_recv_response(Some(answers))
                     .timeout_recv_body(Some(Duration::from_secs(60)))
             })
         };
@@ -647,16 +734,21 @@ impl Hub {
     }
 
     fn json(&self, url: &str) -> Res<Value> {
+        let text = self.said(url, url, 64 << 20)?;
+        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+    }
+
+    /// The text at `url`, which an error calls `name`.
+    fn said(&self, url: &str, name: &str, most: u64) -> Res<String> {
         let mut r = self.get(url, None)?;
         let s = r.status().as_u16();
-        if matches!(s, 401 | 403 | 404) {
-            return Err(HubError::Denied(s));
+        if let Some(e) = refusal(s, &r) {
+            return Err(e);
         }
         if s != 200 {
-            return Err(net(format!("{url}: {s}")));
+            return Err(net(format!("{name}: {s}")));
         }
-        let text = r.body_mut().with_config().limit(64 << 20).read_to_string().map_err(net)?;
-        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+        r.body_mut().with_config().limit(most).read_to_string().map_err(net)
     }
 
     /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for. Asked once for a while where this process
@@ -712,15 +804,7 @@ impl Hub {
 
     /// A small file of a repo as text (config.json of the model's main branch, to see what it is before anything is downloaded).
     pub fn text(&self, repo: &str, revision: &str, path: &str) -> Res<String> {
-        let mut r = self.get(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), None)?;
-        let s = r.status().as_u16();
-        if matches!(s, 401 | 403 | 404) {
-            return Err(HubError::Denied(s));
-        }
-        if s != 200 {
-            return Err(net(format!("{repo}/{path}: {s}")));
-        }
-        r.body_mut().with_config().limit(16 << 20).read_to_string().map_err(net)
+        self.said(&format!("{}/{repo}/resolve/{}/{path}", self.endpoint, revision_in_address(revision)?), &format!("{repo}/{path}"), 16 << 20)
     }
 
     /// The text of `remote`'s root index (`model.safetensors.index.json`) where its checkpoint may be sharded into folders of the repo: the index is at the
@@ -1002,8 +1086,7 @@ impl Hub {
             }
             return match s {
                 200 | 206 => Ok(url),
-                401 | 403 | 404 => Err(HubError::Denied(s)),
-                _ => Err(net(format!("{}: {s}", e.path))),
+                _ => Err(refusal(s, &resp).unwrap_or_else(|| net(format!("{}: {s}", e.path)))),
             };
         }
         Err(other("too many redirects"))
@@ -1754,6 +1837,8 @@ pub(crate) mod tests {
         pub(crate) about: Arc<Mutex<String>>,
         /// Whether the repo's files are refused (a gated repo the token has no access to): 403 to a request with a token, 401 to one without.
         pub(crate) closed: Arc<Mutex<bool>>,
+        /// What is answered to every request in the Hub's place: a status, and headers.
+        instead: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     }
 
     impl Mock {
@@ -1806,7 +1891,10 @@ pub(crate) mod tests {
         };
         let find = |name: &str| mock.files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
         let about = mock.about.lock().unwrap().clone();
-        if path == "/api/models/org/model" {
+        let instead = *mock.instead.lock().unwrap();
+        if let Some((code, headers)) = instead {
+            reply(&mut s, code, headers, b"{}");
+        } else if path == "/api/models/org/model" {
             let body = format!("{{\"id\":\"org/model\"{about}}}");
             reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
         } else if *mock.closed.lock().unwrap() && path.starts_with("/org/model/resolve/") {
@@ -1967,9 +2055,10 @@ pub(crate) mod tests {
             hold: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
             about: Arc::new(Mutex::new(String::new())),
             closed: Arc::new(Mutex::new(false)),
+            instead: Arc::new(Mutex::new(None)),
         };
         let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
-        let (about, closed) = (m.about.clone(), m.closed.clone());
+        let (about, closed, instead) = (m.about.clone(), m.closed.clone(), m.instead.clone());
         let (tx, came) = std::sync::mpsc::channel();
         for l in std::iter::once(listener).chain(six) {
             let tx = tx.clone();
@@ -1986,6 +2075,7 @@ pub(crate) mod tests {
                     hold: hold.clone(),
                     about: about.clone(),
                     closed: closed.clone(),
+                    instead: instead.clone(),
                 };
                 std::thread::spawn(move || serve(&mm, s));
             }
@@ -1993,6 +2083,44 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
         let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), range, 4);
         (m, hub, dir)
+    }
+
+    /// Where the Hub refuses for a while (429) it is said with its time, and so that a person knows what to do; the process knows it until that time is over.
+    #[test]
+    fn a_hub_that_takes_no_more_requests_says_for_how_long() {
+        let (m, hub, dir) = mock();
+        *m.instead.lock().unwrap() = Some(("429 Too Many Requests", "RateLimit: \"api\";r=0;t=171\r\n"));
+        let remote = Remote {
+            repo: "org/model".into(),
+            revision: "main".into(),
+            commit: "c".repeat(40),
+            files: Vec::new(),
+            dtypes: Vec::new(),
+            license: Default::default(),
+            gated: None,
+        };
+        let e = Entry { path: "model.safetensors".into(), size: 10_000, blob: "b".into(), sha256: None };
+        for e in
+            [hub.list("org/model", "main").unwrap_err(), hub.text("org/model", "main", "config.json").unwrap_err(), hub.prefix(&remote, &e, 8).unwrap_err()]
+        {
+            assert!(matches!(e, HubError::Busy(171)), "{e}");
+            assert_eq!((e.to_string().as_str(), e.fix()), ("it takes no more requests from this connection for about 3 minutes", "Run this again then"));
+        }
+        assert!(busy().is_some_and(|s| (100..=171).contains(&s)));
+        // (no time, one that makes no sense, and the older header)
+        for (headers, s) in [("", 300), ("RateLimit: \"api\";r=0;t=99999\r\n", 300), ("Retry-After: 20\r\n", 20)] {
+            *m.instead.lock().unwrap() = Some(("429 Too Many Requests", headers));
+            assert!(matches!(hub.list("org/model", "main"), Err(HubError::Busy(n)) if n == s), "{headers}");
+        }
+        assert_eq!(
+            (no_more(20), no_more(61)),
+            ("takes no more requests from this connection for about a minute".into(), "takes no more requests from this connection for about 2 minutes".into())
+        );
+        REFUSES.store(now() - 1, Ordering::Relaxed);
+        assert_eq!(busy(), None);
+        *m.instead.lock().unwrap() = None;
+        assert!(hub.list("org/model", "main").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked
