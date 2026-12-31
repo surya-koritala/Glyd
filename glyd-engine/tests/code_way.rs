@@ -3,6 +3,7 @@
 //! the prompt, and what it answers is taken for the model's.)
 #![cfg(any(unix, windows))]
 
+mod ends;
 mod two_models;
 
 use sha2::{Digest, Sha256};
@@ -126,7 +127,7 @@ impl Program {
 }
 
 /// A home with the account's secret and an `opencode` in it, and `glyd code` started there on the server that runs.
-struct Home(PathBuf, Child);
+struct Home(PathBuf, Child, #[allow(dead_code)] ends::Ends);
 
 impl Home {
     fn code(name: &str) -> Home {
@@ -139,6 +140,7 @@ impl Home {
         let home = std::env::temp_dir().join(format!("glyd-code-way-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("state/glyd")).unwrap();
+        let ends = ends::Ends::with(&home);
         std::fs::create_dir_all(home.join("bin")).unwrap();
         std::fs::create_dir_all(home.join("project")).unwrap();
         std::fs::write(home.join("state/glyd/service.secret"), secret(name)).unwrap();
@@ -171,7 +173,7 @@ impl Home {
         if ours {
             c.env("GLYD_CODE_PROGRAM", home.join(file));
         }
-        Home(home, c.spawn().unwrap())
+        Home(home, c.spawn().unwrap(), ends)
     }
 
     /// What it said, once it has ended by itself.

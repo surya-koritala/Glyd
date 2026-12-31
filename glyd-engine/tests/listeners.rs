@@ -2,6 +2,8 @@
 //! only, a non-loopback `--host` does not start without a key (or `--insecure-no-auth`), and with a key every /v1 request needs it. The engine's `serve` is scanned the same way by the `gpu` job (`glyd-engine opscheck`, src/opscheck.rs).
 //! Linux (the scan reads /proc); elsewhere the refusals are tested alone.
 
+mod ends;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -95,6 +97,7 @@ fn listeners(pid: u32) -> Vec<(u32, std::net::IpAddr, u16)> {
 fn a_default_install_has_no_listener_off_this_computer() {
     let home = std::env::temp_dir().join(format!("glyd-listeners-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
+    let _ends = ends::Ends::with(&home);
     let port = free_port();
     let mut child = engine(&home, &["service", "--port", &port.to_string()]).spawn().unwrap();
     wait_up(port, &mut child);
@@ -115,6 +118,7 @@ fn a_default_install_has_no_listener_off_this_computer() {
 fn an_address_off_this_computer_needs_a_key_and_the_key_guards_v1() {
     let home = std::env::temp_dir().join(format!("glyd-listeners-key-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
+    let _ends = ends::Ends::with(&home);
     // no key, an address that is not this computer's own: refused, saying how to have it
     for host in ["0.0.0.0", "::", "192.168.1.5"] {
         let o = engine(&home, &["service", "--host", host, "--port", &free_port().to_string()]).output().unwrap();

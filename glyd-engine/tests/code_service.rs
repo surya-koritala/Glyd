@@ -4,20 +4,17 @@
 //! a second copy.
 #![cfg(all(target_os = "linux", feature = "dev"))]
 
+mod ends;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A home with one model downloaded and an agent in it, and the model's name: each home has one of its own, for the tests run side by side and count the servers of theirs.
-struct Home(PathBuf, String);
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+/// A home with one model downloaded and an agent in it, and the model's name: each home has one of its own, for the tests run side by side and count the servers of theirs. Every program
+/// at home there ends with it, the background service too.
+struct Home(PathBuf, String, #[allow(dead_code)] ends::Ends);
 
 /// A process of the test's, killed with it.
 struct Runs(Child, PathBuf);
@@ -63,8 +60,11 @@ fn whole(at: &Path) -> Option<String> {
 
 impl Home {
     fn new(name: &str) -> Home {
-        let home = Home(std::env::temp_dir().join(format!("glyd-code-service-{name}-{}", std::process::id())), format!("org/{name}"));
-        let _ = std::fs::remove_dir_all(&home.0);
+        let dir = std::env::temp_dir().join(format!("glyd-code-service-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ends = ends::Ends::with(&dir);
+        let home = Home(dir, format!("org/{name}"), ends);
         let model = home.0.join(format!("hub/models--org--{name}"));
         let revision = "c".repeat(40);
         let snapshot = model.join("snapshots").join(&revision);

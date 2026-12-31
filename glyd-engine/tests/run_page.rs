@@ -2,6 +2,8 @@
 //! A small random model on the CPU, which a development build's `logitsmodel` makes, and a terminal made for the test.
 #![cfg(all(unix, feature = "dev"))]
 
+mod ends;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -12,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A home with one model downloaded, and the programs of its desktop.
-struct Home(PathBuf);
+struct Home(PathBuf, #[allow(dead_code)] ends::Ends);
 
 impl Drop for Home {
     fn drop(&mut self) {
@@ -22,8 +24,11 @@ impl Drop for Home {
 
 impl Home {
     fn with_a_model(name: &str) -> Home {
-        let home = Home(std::env::temp_dir().join(format!("glyd-run-page-{name}-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&home.0);
+        let dir = std::env::temp_dir().join(format!("glyd-run-page-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ends = ends::Ends::with(&dir);
+        let home = Home(dir, ends);
         let model = home.0.join("hf/hub/models--org--small");
         let revision = "c".repeat(40);
         let snapshot = model.join("snapshots").join(&revision);
