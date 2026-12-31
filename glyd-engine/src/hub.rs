@@ -306,6 +306,16 @@ pub fn token() -> Option<String> {
     pick_token(flag, &|k| std::env::var(k).ok(), std::fs::read_to_string(path).ok())
 }
 
+/// What is said of a token that the Hub does not accept: what helps turns on where it comes from, as one of the environment goes before a saved login (`pick_token`).
+pub fn token_refused() -> String {
+    let set = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    let what = match set {
+        Some(k) => format!("Take {k} out of the environment, or set a new one from https://huggingface.co/settings/tokens"),
+        None => "Run glyd login for a new one".to_string(),
+    };
+    format!("Hugging Face doesn't accept your token. {what}")
+}
+
 /// Whether a variable is switched on the way the Hub's own tools read one.
 fn env_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True" | "yes"))
@@ -2120,7 +2130,8 @@ pub(crate) mod tests {
         assert_eq!(busy(), None);
         *m.instead.lock().unwrap() = None;
         assert!(hub.list("org/model", "main").is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // (nothing was put there)
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What the connection brings is told from the beginning of the file, read and thrown away: nothing of it is kept, of a large file no more than RATE_MOST is asked

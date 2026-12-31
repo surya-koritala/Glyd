@@ -57,6 +57,11 @@ class Hub(http.server.BaseHTTPRequestHandler):
         time.sleep(Hub.trip)
         if Hub.held and path.startswith((f"/api/models/{Hub.held}", f"/{Hub.held}/")):
             Hub.go.wait(600)
+        if self.headers.get("Authorization") == "Bearer not-accepted":
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if Hub.full:
             self.send_response(429)
             self.send_header("RateLimit", f'"api";r=0;t={Hub.full}')
@@ -281,6 +286,17 @@ def main():
         one.env.update({"GLYD_CODE_PROGRAM": str(program), "HF_ENDPOINT": "http://127.0.0.1:9"})
         code, shown, missing = one.person([("--see", "run this again")], words=words, size="250x40", seconds=120)
         check(f"`{name}` says that the Hub cannot be read where there is no network, and not that no model fits", missing is None and code == 1 and "cannot be read" in shown, shown)
+        # (a token of the environment goes before a saved login, so a new login would not help there)
+        for source, helps in (("the environment", "Take HF_TOKEN out of the environment"), ("a saved login", "Run glyd login for a new one")):
+            one = computer()
+            one.env["GLYD_CODE_PROGRAM"] = str(program)
+            if source == "a saved login":
+                (one.home / "hf").mkdir(parents=True, exist_ok=True)
+                (one.home / "hf" / "token").write_text("not-accepted")
+            else:
+                one.env["HF_TOKEN"] = "not-accepted"
+            code, shown, missing = one.person([("--see", "accept your token")], words=words, size="250x40", seconds=120)
+            check(f"and what helps where the Hub does not accept the token of {source}", missing is None and code == 1 and helps in shown, shown)
     Hub.held = None
 
     Hub.asked.clear()

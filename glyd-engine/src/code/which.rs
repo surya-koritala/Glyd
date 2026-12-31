@@ -1200,7 +1200,10 @@ fn unread(manifest: &Manifest, command: &str) -> Option<String> {
         return again(s);
     }
     let all = may_be_offered(manifest, &crate::models::today());
-    match crate::hub::Hub::for_a_look().list(&all.first()?.1.repo, "main") {
+    let hub = crate::hub::Hub::for_a_look();
+    match hub.list(&all.first()?.1.repo, "main") {
+        // (the catalog's models are there for everybody: what is refused is a token that the Hub does not accept)
+        Err(crate::hub::HubError::Denied(401)) if hub.has_token() => Some(crate::hub::token_refused()),
         Ok(_) | Err(crate::hub::HubError::Denied(_)) => None,
         Err(crate::hub::HubError::Busy(s)) => again(s),
         Err(e) => Some(format!("the Hugging Face Hub cannot be read to find one ({e}). {}", e.fix())),
