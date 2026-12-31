@@ -7,9 +7,15 @@ const bytes = Buffer.from(word)
 const same = timingSafeEqual
 const from = Buffer.from
 
+let out = false
+
+/** Whether a page was given out: Glyd Code is then in a browser, and not in a terminal. */
+export const opened = () => out
+
 /** The page `html`, with the word where the browser opens it as a page. */
 export function given(html: string, headers: Readonly<Record<string, string | undefined>>) {
   if (headers["sec-fetch-dest"] !== "document" || headers["sec-fetch-mode"] !== "navigate") return
+  out = true
   return html.replace(/<meta charset="utf-8">/i, (first) => `${first}\n<meta name="glyd-page" content="${word}">`)
 }
 

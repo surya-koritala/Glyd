@@ -898,7 +898,7 @@ impl Server {
             true => format!("Up to {} fit on this computer, which is all this model can read.", grouped(&n.to_string())),
             false => format!("Up to {} fit on this computer.", grouped(&n.to_string())),
         });
-        Ok(json!({"object": "glyd.settings.fits", "context": {"most": longest.map(|l| l.0), "words": words}}))
+        Ok(json!({"object": "glyd.settings.fits", "context": {"most": longest.map(|l| l.0), "all": longest.is_some_and(|l| l.1), "words": words}}))
     }
 
     /// The longest context `spec`'s model loads with here, and whether it is the longest the model reads. None: no plan says it.

@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
-import { given, is, worker } from "../src/glyd-page"
+import { given, is, opened, worker } from "../src/glyd-page"
 
 test("the word is in a page that is opened as one, and in no answer to a script", () => {
   const html = '<!doctype html>\n<html lang="en">\n<meta charset="utf-8">\n<title>x</title>'
+  expect(opened()).toBe(false)
   const page = given(html, { "sec-fetch-dest": "document", "sec-fetch-mode": "navigate" })
+  expect(opened()).toBe(true)
   const word = /<meta name="glyd-page" content="([^"]+)">/.exec(page ?? "")?.[1]
   expect(word).toHaveLength(43)
   expect([is(word), is(`${word}x`), is(word!.toLowerCase()), is(""), is(undefined)]).toEqual([true, false, false, false, false])
