@@ -1,1 +1,0 @@
-- While Glyd Code has the terminal, `glyd` writes nothing across its screen: opening the list of models drew "looking at how ... runs here" over it. What `glyd` says meanwhile is in its log.
