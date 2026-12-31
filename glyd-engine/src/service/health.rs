@@ -712,7 +712,6 @@ mod tests {
     struct Place {
         dir: PathBuf,
         addr: SocketAddr,
-        sv: Arc<Server>,
         now: Arc<Mutex<(Background, Option<String>)>>,
     }
 
@@ -755,7 +754,7 @@ esac
                 staged: Box::new(move || two.lock().unwrap().1.clone()),
                 named: Box::new(|p| Ok(format!("{}:Q4_K_M", p.model))),
             };
-            Place { dir, addr, sv, now }
+            Place { dir, addr, now }
         }
 
         fn ask(&self, body: Value) -> (u16, Value) {

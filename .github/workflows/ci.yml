@@ -20,7 +20,7 @@ name: CI
 # AFTER THE MERGE, on main (the push a merge makes; `slow` in the job `changes`): the slow checks, by the paths main got since its last push whose run
 # passed: the real-GPU tests (in main's next full run, every two hours; on the push itself where no timer's run began in the last three hours or a run of
 # main failed in them), the engine's tests
-# of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
+# of minutes (its #[ignore]d tests that hold a rule, and those of glyd-engine/tests/after-merge.txt and after-merge-programs.txt: job engine-slow, which then saves main's incremental build
 # state of the engine for the gate's parts), the recorded plans,
 # the kernels' compile for every architecture and for AMD (17 to 19 minutes of GitHub's machines, which every batch with a kernel in it waited for until
 # 2026-12-24), the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
@@ -873,9 +873,10 @@ jobs:
       - if: runner.environment == 'github-hosted'
         # (dtolnay/rust-toolchain sets CARGO_INCREMENTAL=0 for the job, which overrides the profile: main's first save, 2026-12-17, held 197 bytes)
         run: printf 'CARGO_INCREMENTAL=1\nCARGO_PROFILE_CI_INCREMENTAL=true\n' >> "$GITHUB_ENV"
-      # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt: each part skips them by name)
+      # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt and after-merge-programs.txt: each part skips them by name)
       - run: |
           { printf 'AFTER_MERGE_SKIP='; grep -v '^#' glyd-engine/tests/after-merge.txt | grep . | sed 's/^/--skip /' | xargs; } >> "$GITHUB_ENV"
+          { printf 'AFTER_MERGE_PROGRAMS_SKIP='; grep -v '^#' glyd-engine/tests/after-merge-programs.txt | awk 'NF { print "--skip", $2 }' | xargs; } >> "$GITHUB_ENV"
       # (as many tests at once as the runner's memory holds, pc-job's `threads`: several of the suite's tests each hold a gibibyte and a half (every family's
       # small model, every recorded release planned), and past the runner's memory the kernel ends the job, which reads "The runner has received a shutdown
       # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores). Where the
@@ -910,7 +911,9 @@ jobs:
         env:
           THREADS: ${{ steps.job.outputs.threads || '4' }}
         run: |
-          cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS"
+          # (unquoted: each word a word of its own)
+          # shellcheck disable=SC2086
+          cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS" $AFTER_MERGE_PROGRAMS_SKIP
           cargo test --profile ci -p glyd-engine --doc
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
@@ -985,7 +988,8 @@ jobs:
   # The engine's tests of minutes, after the merge (a push to main that reaches the engine) and in every full run, not in a landing batch's gate: the
   # #[ignore]d tests that hold a rule (a random test model's noise floor at most a tenth of the kind's bound, the two references' agreement: the `run` lines
   # of glyd-engine/tests/ignored-in-gate.txt, scripts/test_ignored.sh; check_tree.sh fails on an ignored test on neither list), and the library's tests of
-  # glyd-engine/tests/after-merge.txt, each name exactly one test. On main it then saves the engine's incremental build state for the gate's parts.
+  # glyd-engine/tests/after-merge.txt, each name exactly one test, and the integration tests of glyd-engine/tests/after-merge-programs.txt
+  # (scripts/test_after_merge.sh). On main it then saves the engine's incremental build state for the gate's parts.
   engine-slow:
     name: The Rust engine (the tests of minutes, after the merge)
     needs: changes
@@ -1049,6 +1053,11 @@ jobs:
           cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --exact $names 2>&1 | tee "$log" || true
           ran=$(grep -cE '^test .* \.\.\. ok$' "$log" || true)
           [ "$ran" = "$(wc -w <<< "$names")" ] || { echo "::error::ran $ran of the list's $(wc -w <<< "$names") tests"; exit 1; }
+      - name: The integration tests of glyd-engine/tests/after-merge-programs.txt
+        timeout-minutes: 20
+        env:
+          THREADS: ${{ steps.job.outputs.threads || '4' }}
+        run: bash scripts/test_after_merge.sh
       # (main's incremental build state of the engine's library tests, its programs and its integration tests, for the gate's parts)
       - name: The engine's build for the gate's parts
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'

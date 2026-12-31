@@ -11,6 +11,7 @@ const AS: &str = "GLYD_TEST_AS";
 
 /// A test of its own process, where its environment names a folder: it starts a program there that nothing ends, as a service is started, and fails or waits to be killed.
 #[test]
+#[allow(clippy::zombie_processes)] // (it is left on purpose: ending it is what is tested)
 fn as_a_test() {
     let Some(home) = std::env::var_os(AS).map(PathBuf::from) else { return };
     let ends = ends::Ends::with(&home);
