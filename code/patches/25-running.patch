@@ -1,5 +1,33 @@
-The command that the agent waits for, its time and a key that stops it, at the foot of a conversation in the terminal (component/glyd-running.tsx).
+The command that the agent waits for, its time and a key that stops it, at the foot of a conversation in the terminal (component/glyd-running.tsx). One that is stopped ends as a command does, and the agent reads who stopped it.
 
+diff --git a/packages/core/src/shell.ts b/packages/core/src/shell.ts
+index d934b0e..697999b 100644
+--- a/packages/core/src/shell.ts
++++ b/packages/core/src/shell.ts
+@@ -83,6 +83,8 @@ const NON_INTERACTIVE_ENV = {
+ 
+ type Info = Shell.Info
+ export type StopReason = "timeout" | "killed"
++/** What the agent reads of a command that the person stopped while it waited for it. */
++export const STOPPED = "The user stopped this command while it was running. Do not start it again unless they ask for it."
+ export type ResultOptions = {
+   readonly wait?: Duration.Input
+   // Acts as a floor against config.tool_output.max_bytes (clamped to ShellCapture.MAX_RESULT_BYTES).
+@@ -363,7 +365,13 @@ const makeRunPool = <E, Extra = {}>(options: {
+     yield* options.bus.publish(Shell.Event.Deleted, { id }, publishOptions)
+   })
+ 
+-  const remove = (id: Shell.ID) => forget(id, true)
++  // A call of the agent waits for this one: it ends as a command does, so that the call has what it said until then, and is told who stopped it.
++  const remove = (id: Shell.ID) => {
++    const run = runs.get(id)
++    if (!run || !run.toolCall || run.info.status !== "running" || run.info.metadata.background === true) return forget(id, true)
++    run.killed = STOPPED
++    return stop(run, "killed")
++  }
+ 
+   const evict = Effect.fnUntraced(function* () {
+     const evictable = exitOrder.filter((id) => runs.get(id)?.retain !== true)
 diff --git a/packages/tui/src/config/keybind.ts b/packages/tui/src/config/keybind.ts
 index cd4267f..175192e 100644
 --- a/packages/tui/src/config/keybind.ts
