@@ -261,10 +261,11 @@ fn at_port(host: &str, port: u16, key: Option<&str>, tls: Option<(&str, &TlsClie
     Some(There { found, keyed, service, models })
 }
 
-/// The context that the background service would load `f`'s model with, as it says itself: asked for a model that it has not loaded. None: `f` is no such service, or an older one.
-fn would_give(f: &Found, key: Option<&str>) -> Option<usize> {
+/// The context that the background service gives a tool with `f`'s model, as it says itself. `connected`: the tool's file names it since just now. None: `f` is no such service, or an
+/// older one.
+fn given_by(f: &Found, key: Option<&str>, connected: bool) -> Option<usize> {
     let secret = crate::service::account_secret().filter(|_| is_loopback(&f.host) && f.tls_ca.is_none())?;
-    let body = serde_json::json!({"do": "context", "model": f.model}).to_string();
+    let body = serde_json::json!({"do": "context", "model": f.model, "connected": connected}).to_string();
     let a = crate::code::Asker { secret, key: key.map(str::to_string) };
     let v = a.ask(crate::service::Role::Service, f.port, crate::service::SETTINGS, Some(&body), Duration::from_secs(60)).ok()?;
     v["context"].as_u64().map(|n| n as usize)
@@ -445,9 +446,12 @@ pub fn connect(a: &Args) -> i32 {
             eprintln!("glyd: nothing is written: the tool's file needs the model's name, which a running server says");
             return 1;
         }
-        // (the background service says the context of a model that is loaded: of another it is what it would load it with)
-        let f = Found { window: f.window.or_else(|| would_give(&f, key.as_deref())), ..f };
+        let f = Found { window: given_by(&f, key.as_deref(), false).or(f.window), ..f };
         let wrote = write_file(tool, &f, key.is_some());
+        if wrote == 0 {
+            // (it loads the model for the tool from now on)
+            given_by(&f, key.as_deref(), true);
+        }
         return if wrote == 0 && a.has("check") { check::say(tool, &f.host, Some(f.port), key.as_deref(), trust) } else { wrote };
     }
     if let Some(text) = settings(tool, &f, key.is_some(), cfg!(target_os = "linux")) {

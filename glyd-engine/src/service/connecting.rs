@@ -21,13 +21,13 @@ pub(super) struct Around {
     state: PathBuf,
     /// The Glyd servers that a tool can be connected to, with the background service first.
     servers: Box<dyn Fn(&Server) -> Vec<There> + Send>,
-    /// The context that the background service would load a model with.
-    window: Box<dyn Fn(&Server, &str) -> Option<usize> + Send>,
+    /// The context that a service gives an agent with a model; with true, once an app was connected to it.
+    window: Box<dyn Fn(&Server, &There, &str, bool) -> Option<usize> + Send>,
 }
 
 impl Default for Around {
     fn default() -> Around {
-        Around { here: Box::new(tools::Around::here), state: state_dir(), servers: Box::new(lasting), window: Box::new(would_give) }
+        Around { here: Box::new(tools::Around::here), state: state_dir(), servers: Box::new(lasting), window: Box::new(given_by) }
     }
 }
 
@@ -50,11 +50,11 @@ fn lasting(sv: &Server) -> Vec<There> {
     all
 }
 
-/// The context that a background service would load the model `name` with, by its plan with the memory there is once a model that is idle has gone. (Not what a window of Glyd Code
-/// gives it: that is more, and its own.)
-fn would_give(sv: &Server, name: &str) -> Option<usize> {
-    let spec = sv.spec_now(&sv.models(), name).ok()?;
-    settings::planned(&said_plan(&Processes::run_fit(&spec, sv.pool.room_without_idle(&spec.arg))?)?, false).ok()
+/// The context that the service on `s` gives an agent with the model `name`, as it says itself (`Server::context_given`).
+fn given_by(sv: &Server, s: &There, name: &str, connected: bool) -> Option<usize> {
+    let a = crate::code::Asker { secret: sv.secret.clone(), key: sv.key.clone().or_else(api_key).filter(|_| s.keyed) };
+    let body = json!({"do": "context", "model": name, "connected": connected}).to_string();
+    a.ask(Role::Service, s.found.port, SETTINGS, Some(&body), Duration::from_secs(60)).ok()?["context"].as_u64().map(|n| n as usize)
 }
 
 #[derive(Default)]
@@ -152,9 +152,10 @@ impl Connecting {
             None => goal(&servers, v["model"].as_str()),
         };
         let Some((s, f)) = to else { return self.first(sv, t) };
-        // (a model that is not loaded has the context that it would be loaded with; the memory may be another a moment later, and the yes is to the lines that were shown)
-        let said = || v["yes"]["context"].as_u64().map(|n| n as usize);
-        let f = Found { window: f.window.or_else(said).or_else(|| (self.around.window)(sv, &f.model)), ..f };
+        // (a service gives an app more of a chat than a question gets, once the model is loaded for it; the memory may be another a moment later, and the yes is to the lines that were shown)
+        let said = v["yes"]["context"].as_u64().map(|n| n as usize).filter(|_| s.service);
+        let gives = said.or_else(|| s.service.then(|| (self.around.window)(sv, s, &f.model, false)).flatten());
+        let f = Found { window: gives.or(f.window), ..f };
         let p = files::plan(t.name, &f, s.keyed, &here.home).map_err(|why| no(409, format!("{why}.")))?;
         let file = crate::os::tilde_in(&p.path, &here.home);
         let old = p.old.as_deref().unwrap_or("");
@@ -176,6 +177,10 @@ impl Connecting {
             return Ok(asks("connect", t, words, if files::entry(t.name, old).is_some() { "Update" } else { "Connect" }, &change, shown, &v["yes"]));
         }
         files::write(&p, t.name, &self.around.state).map_err(|e| no(409, format!("{file} couldn't be written: {e}.")))?;
+        if s.service {
+            // (it loads the model for the app from now on)
+            (self.around.window)(sv, s, &f.model, true);
+        }
         let mut words = vec![format!("{} is connected to {}.", t.title, f.model)];
         if s.keyed {
             words.push(format!("Glyd asks for a key: set GLYD_API_KEY where you start {}.", t.title));
@@ -287,11 +292,20 @@ impl Server {
         Ok(self.connecting().list(self, v))
     }
 
-    /// `{"do": "context", "model": NAME}`: the context that the model has where it is loaded, or would be loaded with (`glyd connect` writes it into a tool's file).
+    /// `{"do": "context", "model": NAME}`: the context that an app has with the model, which `glyd connect` writes into its file. `"connected": true`: an app was connected just now, so the
+    /// model is loaded for it from here on (`for_agents`).
     pub(super) fn context_given(&self, v: &Value) -> Result<Value, No> {
         let name = v["model"].as_str().unwrap_or("");
-        self.spec_now(&self.models(), name)?;
-        Ok(json!({"object": "glyd.context", "model": name, "context": would_give(self, name)}))
+        let spec = self.spec_now(&self.models(), name)?;
+        if v["connected"] == true && !self.models().agent {
+            self.look_at_the_apps();
+            self.longer_for_an_agent(&spec);
+        }
+        // (one that answers somebody now is not loaded again under them: what it has is what there is)
+        let has = || self.info_of(&spec.arg).and_then(|i| i["limits"]["context_tokens"].as_u64()).map(|n| n as usize);
+        let stays = self.pool.is_loaded(&spec.arg) && (!self.pool.loaded_plain(&spec.arg) || self.pool.in_flight(&spec.arg) > 0);
+        let context = if stays { has() } else { self.context_for_an_agent(&spec) };
+        Ok(json!({"object": "glyd.context", "model": name, "context": context}))
     }
 
     /// `{"do": "connect" | "disconnect", "tool": NAME}`: what would change, and with that as `"yes"` it is done.
@@ -355,7 +369,7 @@ mod tests {
                 here: Box::new(move || tools::Around { home: h.clone(), dirs: vec![h.join("bin")] }),
                 state: home.join("state"),
                 servers: Box::new(move |_| s.lock().unwrap().clone()),
-                window: Box::new(|_, _| Some(40_960)),
+                window: Box::new(|_, s, m, _| s.with(m).and_then(|f| f.window).or(Some(40_960))),
             };
             Place { home, addr, sv, servers }
         }

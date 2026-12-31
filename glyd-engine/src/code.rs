@@ -920,7 +920,7 @@ pub(crate) fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest
 
 /// The model `name` loaded by the service on `port`, and what it says of itself then. `way`: how it is given a yes to the steps of a load (`the_way`).
 fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop> {
-    let (a, body) = (asker.clone(), json!({"model": name}).to_string());
+    let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
     let moving = Moving::start(&format!("reading {name} into memory"));
     let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
     got.map_err(|why| if service::for_memory(&why) { Stop::Room(format!("{why}{}", the_way(&why, way)), 1) } else { Stop::Why(why) })?;
@@ -1124,15 +1124,6 @@ fn shared_in() -> PathBuf {
 fn joined(asker: &Asker) -> Option<(std::net::TcpStream, u16)> {
     let port = std::fs::read_to_string(shared_in()).ok()?.trim().parse().ok()?;
     service::held_for_a_window(port, &asker.secret, asker.key.as_deref()).ok().map(|held| (held, port))
-}
-
-/// Whether the service that `held` holds open has ended: the connection is closed.
-fn has_ended(held: &std::net::TcpStream) -> bool {
-    let _ = held.set_nonblocking(true);
-    match held.peek(&mut [0u8; 1]) {
-        Ok(n) => n == 0,
-        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
-    }
 }
 
 /// In a `glyd serve` that `glyd code` started, or its service: the process ends when its starter does.
@@ -1416,8 +1407,8 @@ pub(crate) fn agents_shell(key: Option<std::ffi::OsString>) -> Option<String> {
         .map(|_| "this is a shell of Glyd Code's agent, and Glyd's settings are the person's to change: in Glyd Code under /settings, Glyd, or in a terminal of their own".into())
 }
 
-/// How the models of `glyd code`'s own service are started: as every service starts them (`Processes`), each with the context an agent is given where nothing
-/// else names one (`given_by`), and ending with the service in whatever way that ends.
+/// How the models of `glyd code`'s own service are started, and those that an agent works on in the background service: as every service starts them (`Processes`), each with the
+/// context an agent is given where nothing else names one (`given_by`).
 pub(crate) struct ForAgent {
     inner: service::Processes,
     /// What each model was given at its first plan, by its key and what was set for it: what it is started with then and again.
@@ -1428,8 +1419,9 @@ pub(crate) struct ForAgent {
 type Chosen = (String, Vec<(String, Option<String>)>);
 
 impl ForAgent {
-    pub(crate) fn new(stop: Duration) -> ForAgent {
-        ForAgent { inner: service::Processes { stop, held: true, degrade: None }, chosen: Default::default() }
+    /// `held`: its models end with the service in whatever way that ends.
+    pub(crate) fn new(stop: Duration, held: bool) -> ForAgent {
+        ForAgent { inner: service::Processes { stop, held, degrade: None }, chosen: Default::default() }
     }
 
     /// What `spec` is started with, planned for `room` bytes of the GPU (none: what is free), and what the plan of it takes. A context that `spec` names is kept.
@@ -1576,6 +1568,36 @@ fn own_service(model: &Model, context: Option<usize>, asker: &Asker, note: &mut 
     let up = loaded_by(asker, own.port, &name, &by_a_yes(&name))?;
     shown_of(&std::fs::read_to_string(&own.log).unwrap_or_default()).into_iter().for_each(&mut *note);
     Ok(Some((own, up)))
+}
+
+/// The background service on `port`, held by this window from here on: it keeps the models that the window works on. Err: why it is not used, for the person.
+fn on_the_background(asker: &Asker, port: u16) -> Result<std::net::TcpStream, String> {
+    let has = asker.ask(Role::Service, port, "/version", None, ANSWER)?["version"].as_str().unwrap_or_default().to_string();
+    let own = env!("CARGO_PKG_VERSION");
+    if has != own {
+        return Err(format!(
+            "the background service is Glyd {has}, and this is Glyd {own}: this window has a service of its own until that one is started again (glyd service restart)"
+        ));
+    }
+    service::held_for_a_window(port, &asker.secret, asker.key.as_deref()).map_err(|e| e.words("the background service", port))
+}
+
+/// A service of this window's own in place of one that has ended, where the next request waits for it: its models are loaded as they are asked for. It is kept in `at`, for as long as the
+/// window is open.
+fn in_its_place(asker: &Asker, at: &std::sync::Mutex<Option<Own>>) -> Result<u16, String> {
+    let said = |s: Stop| match s {
+        Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _) => w,
+        Stop::CtrlC => "it was stopped".into(),
+    };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut c = Command::new(&exe);
+    c.args(service_words(None)).env("GLYD_SERVICE", "0");
+    let mut own = Own::start(c, Role::Service, log_for("again")?, &asker.secret, &mut |_| {}).map_err(said)?;
+    own.shared = Some(asker.clone());
+    let _ = std::fs::write(shared_in(), own.port.to_string());
+    let port = own.port;
+    *at.lock().unwrap_or_else(|e| e.into_inner()) = Some(own);
+    Ok(port)
 }
 
 // ---- the person's own words for OpenCode, and the way back to a conversation -------------------------------------------------------------------------------------
@@ -2345,9 +2367,19 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     // (held from here on, so that it does not end while this window loads a model there)
     let window = if shares { joined(&asker) } else { None };
     let mut services: Vec<(u16, String)> = window.iter().map(|(_, port)| (*port, "the service of the glyd code that is open already".into())).collect();
+    // (the background service, with the connection that holds it)
+    let mut background = None;
     if shares && std::env::var("GLYD_SERVICE").map_or(true, |v| v != "0") {
         let port = service::port_of(a)?;
-        services.extend(service::running(port).then(|| (port, format!("the background service on port {port}"))));
+        if service::running(port) {
+            match on_the_background(&asker, port) {
+                Ok(held) => {
+                    background = Some((held, port));
+                    services.push((port, format!("the background service on port {port}")));
+                }
+                Err(why) => note(why),
+            }
+        }
     }
     let mut model = model;
     let got = match one {
@@ -2377,11 +2409,21 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Whose::Agent.remember(&m);
     }
     // (a service has a model once it is downloaded, a server of one model never has another)
+    // (a service that is not this command's own may end while the window is open: this window then goes on with one of its own)
+    let background = background.filter(|(_, port)| *port == up.port).map(|(held, _)| held);
+    let spare: std::sync::Arc<std::sync::Mutex<Option<Own>>> = Default::default();
+    let behind = match own.is_none() && role == Role::Service && agent.ours {
+        true => {
+            let (asker, spare) = (asker.clone(), spare.clone());
+            service::Behind::or(up.port, background, Box::new(move || in_its_place(&asker, &spare)))
+        }
+        false => service::Behind::at(up.port),
+    };
     let more = (role == Role::Service && agent.ours).then(|| {
-        std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache(), service::state_dir().join("more.kept")))
+        std::sync::Arc::new(more::Downloads::new(asker.clone(), behind.clone(), crate::hub::hub_cache(), service::state_dir().join("more.kept")))
             as std::sync::Arc<dyn service::More>
     });
-    let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more, (agent.ours && (screen || web)).then_some(kept))
+    let way = service::Way::to(behind, role, &asker.secret, asker.key.as_deref(), more, (agent.ours && (screen || web)).then_some(kept))
         .map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
     // (a model that was chosen here is named in the way back to the conversation, as one that the person named; a path is a whole one there)
     let mut named = a.clone();
@@ -2411,7 +2453,11 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
             note(format!("to go on with this conversation on Glyd's model: {line}"));
         }
     }
-    if window.as_ref().is_some_and(|(held, port)| up.port == *port && has_ended(held)) && !sig::ended() {
+    // (the one in its place ends with this window)
+    let spare = spare.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !sig::ended() && spare.is_some() {
+        note(format!("the service that {} used ended while it was open, and it went on with one of its own", agent.name()));
+    } else if window.as_ref().is_some_and(|(held, port)| up.port == *port && service::closed(held)) && !sig::ended() {
         note(format!("the model's server ended while {} was open; glyd code starts another", agent.name()));
     }
     if let Some(o) = own.as_mut().filter(|_| !sig::ended()) {
@@ -2808,7 +2854,7 @@ mod tests {
         assert_eq!(given(0, 0, 0), start(None, false));
         // and the service's model is started so
         let spec = service::Spec { arg: "org/m".into(), ..Default::default() };
-        let agent = ForAgent::new(Duration::from_secs(1));
+        let agent = ForAgent::new(Duration::from_secs(1), true);
         assert_eq!(
             agent.with(&spec, start(Some(TIGHT), true)).own.flags,
             [("context".to_string(), Some("32768".to_string())), ("users".to_string(), Some("1".to_string()))]
@@ -2855,7 +2901,7 @@ mod tests {
     fn a_model_s_server_is_told_to_take_what_was_said_and_never_more() {
         let said = Start { context: Some(32_768), experts: Some(64.6), slow: false, alone: false };
         let spec = service::Spec { arg: "org/moe:kestrel".into(), ..Default::default() };
-        let agent = ForAgent::new(Duration::from_secs(1));
+        let agent = ForAgent::new(Duration::from_secs(1), true);
         // (the person's own word, a no or a yes, reaches the server as it is: it is in the environment that the server has from this process)
         for (start, word, told) in [(said, None, Some("experts")), (said, Some("no"), None), (said, Some("yes"), None), (Start::default(), None, None)] {
             let c = to_serve(Path::new("glyd"), &spec.arg, start, word, Path::new("log"));

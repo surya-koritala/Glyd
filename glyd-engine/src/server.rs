@@ -50,7 +50,7 @@ mod generate;
 pub(crate) mod grpc;
 /// The fields of /v1/glyd/info and the version each came in (`INFO_VERSION`).
 pub(crate) mod info_fields;
-mod ollama;
+pub(crate) mod ollama;
 mod rerank;
 pub mod share;
 pub mod sleep;

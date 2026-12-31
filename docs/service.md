@@ -105,6 +105,15 @@ A model whose section says `load_on_startup = true` (llama.cpp's preset key) is 
 before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
 like the others: unloaded when idle by its keep-alive unless it is pinned too.
 
+### Models that an agent works on
+
+`glyd code` works on this service where it runs, and so do the tools that you connected with `glyd connect` or on Glyd Code's screen. Their models are loaded with a chat length for an
+agent: up to 65,536 tokens, the longest that fits. A chat length that you set yourself (`context`) stays as you set it, and a model that no agent works on is loaded as before. A
+model that is loaded with less already is loaded again when an agent asks for it, but not while it answers somebody.
+
+While a window of Glyd Code is open, the models it works on are not unloaded for being idle; a request's `keep_alive: 0` does not unload them either. Another model that needs their
+room still gets it, as always. When the last window closes, their keep-alive begins; the service and the models of other programs are not touched.
+
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
@@ -255,8 +264,8 @@ What it opens, and what it does not:
 - A pull by such a client still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
 - Any program or user of this computer that reaches the port can then pull and delete models, as with Ollama. Leave it off on a computer you share.
 
-Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model
-where it is not loaded, then unloads it (`keep_alive` "0s") before the delete.
+Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, then unloads
+the model (`keep_alive` "0s") before the delete.
 
 ## Variants
 

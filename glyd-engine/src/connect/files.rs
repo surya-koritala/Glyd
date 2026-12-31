@@ -365,6 +365,13 @@ fn note(tool: &str, state: &Path, d: Option<&Done>) -> std::io::Result<()> {
     replace(&state.join("connected.json"), &format!("{v:#}\n"))
 }
 
+/// What the files that Glyd wrote have of it now: the servers and the models of the connected tools.
+pub(crate) fn connected(state: &Path) -> Vec<Entry> {
+    let noted = list(state);
+    let now = |tool: &String| entry(tool, &std::fs::read_to_string(done(tool, state)?.file).ok()?);
+    noted.as_object().into_iter().flat_map(|o| o.keys()).filter_map(now).collect()
+}
+
 /// Writes `p` into the file of `tool`: the file as it was is copied beside it first, and the new one takes its place in one step. The copy's path, where there was a file. One that
 /// is still as Glyd left it is not copied again: the copy of before that is the person's. A file that is no longer what `p` was made from is left alone.
 pub fn write(p: &Plan, tool: &str, state: &Path) -> std::io::Result<Option<PathBuf>> {

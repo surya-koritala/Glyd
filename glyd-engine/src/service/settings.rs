@@ -574,15 +574,15 @@ fn guards(key: &str) -> Option<&'static str> {
     })
 }
 
-/// What holds where nothing sets `row`, in words. `agent`: in the service that `glyd code` starts.
-fn default_words(row: &Row, agent: bool) -> String {
+/// What holds where nothing sets `row`, in words. `own`: in the service that `glyd code` starts; `agent`: for a model that an agent works on, there or in the background service.
+fn default_words(row: &Row, own: bool, agent: bool) -> String {
     match row.key {
         "level" => "whatever fits this computer".into(),
         "context" if agent => "whatever fits, up to 65,536 tokens".into(),
         "context" => "whatever fits".into(),
         "reply_room" => "Automatic".into(),
         "users" if agent => crate::code::USERS.into(),
-        "keep_alive" if agent => UNTIL_NEEDED.into(),
+        "keep_alive" if own => UNTIL_NEEDED.into(),
         "pin" | "load_on_startup" => "Off".into(),
         "no_draft" => "On".into(),
         "no_think" => "Model's default".into(),
@@ -775,7 +775,7 @@ impl Server {
     }
 
     /// What the server of the loaded model with this key says of itself. None: it is not loaded, or it does not answer.
-    fn info_of(&self, key: &str) -> Option<Value> {
+    pub(super) fn info_of(&self, key: &str) -> Option<Value> {
         let port = self.pool.port_of(key)?;
         let secret = &self.secret;
         let (code, text) =
@@ -801,7 +801,7 @@ impl Server {
                 "level" => level.clone(),
                 _ => None,
             });
-            let usual = default_words(r, models.agent);
+            let usual = default_words(r, models.agent, spec.as_ref().map_or(models.agent, |s| self.for_agent(s)));
             let undrafted = r.key == "no_draft" && packs && matches!(packed, Some(Ok(_)));
             let shown = value.as_deref().or(took.as_deref()).map_or(usual.clone(), |v| r.say(v));
             let shown = if undrafted { "Off".to_string() } else { shown };
@@ -890,7 +890,7 @@ impl Server {
         }
         let context = on["context"].as_u64()? as usize;
         let plain = with_flag(&with_flag(&with_context(spec, context), "kv", Some("bf16")), "no-draft", None);
-        let agent = self.models().agent;
+        let agent = self.for_agent(spec);
         let off = self.plan_of(&plain).filter(|v| v["level"] == on["level"] && planned(v, agent).is_ok_and(|n| n >= context));
         let Some(off) = off else {
             return Some(Ok(format!("With it, this computer has room for a chat length of {} tokens.", grouped(&context.to_string()))));
@@ -921,13 +921,13 @@ impl Server {
 
     /// The longest context `spec`'s model loads with here, and whether it is the longest the model reads. None: no plan says it.
     fn longest(&self, spec: &Spec) -> Option<(usize, bool)> {
-        let now = self.plan_of(spec)?;
-        let least = planned(&now, self.models().agent).ok()?;
+        let (now, agent) = (self.plan_of(spec)?, self.for_agent(spec));
+        let least = planned(&now, agent).ok()?;
         let most = now["model_context"].as_u64()? as usize;
         if least >= most {
             return Some((most, true));
         }
-        let at = |n: usize| self.plan_of(&with_context(spec, n)).and_then(|v| planned(&v, self.models().agent).ok());
+        let at = |n: usize| self.plan_of(&with_context(spec, n)).and_then(|v| planned(&v, agent).ok());
         Some(match at(most) {
             Some(n) => (n, n >= most),
             None => (between(least, most, 1024, 5, &mut |n| at(n).is_some_and(|c| c >= n)), false),
@@ -955,7 +955,8 @@ impl Server {
             }
             return Ok(more);
         };
-        let got = planned(&v, self.models().agent);
+        let agent = self.for_agent(new);
+        let got = planned(&v, agent);
         let want = context_of(new);
         match (got, want) {
             (Ok(n), Some(w)) if n < w && of_context => Err(self.too_long(w, n, "there isn't enough memory")),
@@ -964,7 +965,7 @@ impl Server {
                 None => Err(why.into()),
             },
             (Ok(n), w) if w.is_none_or(|w| n >= w) => {
-                let before = self.plan_of(old).and_then(|v| planned(&v, self.models().agent).ok()).filter(|_| w.is_none());
+                let before = self.plan_of(old).and_then(|v| planned(&v, agent).ok()).filter(|_| w.is_none());
                 Ok(before.filter(|b| *b != n).map_or(more.clone(), |b| {
                     format!("{more} The chat length would then be {} tokens. It's {} now.", grouped(&n.to_string()), grouped(&b.to_string()))
                 }))
@@ -978,7 +979,7 @@ impl Server {
                         let mut s = new.clone();
                         s.own.flags.retain(|(f, _)| f != "users");
                         s.own.flags.push(("users".into(), Some(n.to_string())));
-                        self.plan_of(&s).and_then(|v| planned(&v, self.models().agent).ok()).is_some_and(|c| context_of(&s).is_none_or(|w| c >= w))
+                        self.plan_of(&s).and_then(|v| planned(&v, agent).ok()).is_some_and(|c| context_of(&s).is_none_or(|w| c >= w))
                     };
                     nearest = ok(1).then(|| between(1, n, 1, 6, &mut ok).to_string());
                 }
@@ -991,7 +992,7 @@ impl Server {
     /// That an answer of `n` tokens leaves the conversation its part of the chat length that `spec`'s model has, or would have. Err: the most that does.
     fn leaves_room(&self, n: usize, spec: &Spec) -> Result<(), No> {
         let has = self.info_of(&spec.arg).and_then(|i| i["limits"]["context_tokens"].as_u64()).map(|n| n as usize);
-        let window = has.or_else(|| self.plan_of(spec).and_then(|v| planned(&v, self.models().agent).ok()));
+        let window = has.or_else(|| self.plan_of(spec).and_then(|v| planned(&v, self.for_agent(spec)).ok()));
         let Some((window, most)) = window.map(|w| (w, crate::code::most_room(w))).filter(|(_, most)| n > *most) else { return Ok(()) };
         let [n, w, m] = [n, window, most].map(|n| grouped(&n.to_string()));
         let why = format!("An answer of {n} tokens would leave too little of the chat length of {w} for the rest of the chat. The most you can set is {m}.");
@@ -1177,7 +1178,7 @@ impl Server {
 
     /// The chat length and the requests at once that `spec`'s model is loaded with here, where nothing sets them.
     pub(super) fn usual(&self, spec: &Spec) -> Value {
-        let agent = self.models().agent;
+        let agent = self.for_agent(spec);
         let context = self.plan_of(spec).and_then(|v| planned(&v, agent).ok());
         let users = flag_of(spec, "users").and_then(|n| n.parse::<usize>().ok()).or_else(|| crate::code::USERS.parse().ok().filter(|_| agent));
         json!({"context": context, "users": users})
@@ -1366,7 +1367,7 @@ mod tests {
             assert!(kind != Kind::Switch || r.words.len() == 2, "{}", r.key);
             assert!(r.text.ends_with('.') && r.text.len() < 230 && titles.insert((r.title, r.part)), "{}: {}", r.key, r.text);
             assert!(!r.title.contains("--") && !r.title.contains('_') && !r.title.ends_with('.'), "{}", r.title);
-            let usual = [false, true].map(|agent| default_words(r, agent));
+            let usual = [false, true].map(|agent| default_words(r, agent, agent));
             // (it stands beside the title in one line)
             assert!(usual.iter().all(|u| !u.is_empty() && u.len() < 36 && !u.contains(['(', '{', '_'])), "{}: {usual:?}", r.key);
             // (what opens Glyd to others, or keeps what people write)
@@ -1463,7 +1464,7 @@ mod tests {
         .collect();
         assert_eq!(said, ["16 MiB", "1,000 bytes", "none", "1 second", "never", "16 GiB"]);
         let usual = ["sleep_idle_seconds", "max_queue", "max_image_fetch_size", "no_models_autoload", "tool_strict", "responses_store"]
-            .map(|k| default_words(of(k), true));
+            .map(|k| default_words(of(k), true, true));
         assert_eq!(usual, ["never", "none", "64 MiB", "On", "When a specific tool is requested", "none"]);
         // (a folder that is not there is not taken)
         let here = std::env::temp_dir().display().to_string();

@@ -3,7 +3,7 @@
 //! list has those of the last time, out of a file of this account's. One is downloaded only when it is asked for by its name.
 
 use super::{in_a_query, which, Asker, Stop, ANSWER};
-use crate::service::Role;
+use crate::service::{Behind, Role};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,8 +22,7 @@ struct Looked {
 
 pub(super) struct Downloads {
     asker: Asker,
-    /// The service's port.
-    port: u16,
+    service: Arc<Behind>,
     cache: PathBuf,
     /// Where what was found is kept for the next time.
     kept: PathBuf,
@@ -49,8 +48,8 @@ fn kept(at: &Path, secret: &str) -> Vec<Value> {
 }
 
 impl Downloads {
-    pub(super) fn new(asker: Asker, port: u16, cache: PathBuf, kept: PathBuf) -> Downloads {
-        Downloads { asker, port, cache, kept, looked: Mutex::default() }
+    pub(super) fn new(asker: Asker, service: Arc<Behind>, cache: PathBuf, kept: PathBuf) -> Downloads {
+        Downloads { asker, service, cache, kept, looked: Mutex::default() }
     }
 
     fn looked(&self) -> MutexGuard<'_, Looked> {
@@ -59,15 +58,17 @@ impl Downloads {
 
     /// The bytes of the graphics card's memory that a model has when the service has unloaded those it holds. None: it holds none there.
     fn room(&self) -> Option<u64> {
-        let list = self.asker.ask(Role::Service, self.port, "/v1/models", None, ANSWER).ok()?;
+        let list = self.asker.ask(Role::Service, self.service.port(), "/v1/models", None, ANSWER).ok()?;
         let loaded = list["data"].as_array()?.iter().filter(|m| m["status"] == "loaded").filter_map(|m| m["id"].as_str());
-        room_of(loaded.filter_map(|id| self.asker.ask(Role::Service, self.port, &format!("/v1/glyd/info?model={}", in_a_query(id)), None, ANSWER).ok()))
+        room_of(
+            loaded.filter_map(|id| self.asker.ask(Role::Service, self.service.port(), &format!("/v1/glyd/info?model={}", in_a_query(id)), None, ANSWER).ok()),
+        )
     }
 
     /// The models of the last look that are still not here and that the disk has room for.
     fn of_last_time(&self) -> Vec<Value> {
         let before = kept(&self.kept, &self.asker.secret);
-        let list = self.asker.ask(Role::Service, self.port, "/v1/models", None, ANSWER).unwrap_or_default();
+        let list = self.asker.ask(Role::Service, self.service.port(), "/v1/models", None, ANSWER).unwrap_or_default();
         let here: Vec<&str> = list["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
         let disk = which::room_on_the_disk(&self.cache);
         let there = |m: &Value| m["bytes"].as_u64().is_some_and(|b| which::goes_on(disk, b)) && m["id"].as_str().is_some_and(|id| !here.contains(&id));
@@ -267,7 +268,7 @@ mod tests {
         let manifest = crate::models::Manifest::load();
         let e = manifest.families.iter().flat_map(|f| &f.models).next().unwrap();
         let plan = json!({"level": "linnet", "context": 32_768, "parameters": 8e9, "placement": {"kind": "gpu"}, "degrade": {"loads": true, "steps": []}});
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"), PathBuf::from("more"));
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), PathBuf::from("more"));
         let fits = which::Fits::of(which::Whose::Agent, "fam:8b", &plan).unwrap();
         *d.looked() = Looked { begun: true, on: true, found: vec![which::Offer::of(fits, e, 4_500_000_000, &d.cache)], ..Looked::default() };
         let d = Arc::new(d);
@@ -317,7 +318,7 @@ mod tests {
         next.before = Vec::new();
         assert_eq!(ids(&next), of(&[("new:70b", 9), ("fam:8b", 7)]));
         // (closed while it still looks: what was there and what was found by then are kept)
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"), at.clone());
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), at.clone());
         *d.looked() = Looked { begun: true, on: true, before: l.list(), ..Looked::default() };
         d.found(offer("new:70b", 70.0, 9));
         assert_eq!(kept(&at, "mine"), d.looked().list());
