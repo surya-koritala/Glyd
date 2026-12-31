@@ -104,24 +104,20 @@ impl Thinks {
     }
 }
 
-/// The most tokens of one reply that OpenCode asks for, its thinking with them. It asks for less where the conversation leaves less of the window, and it shortens the
-/// conversation by a rule of its own, which does not know this number (from 32,000 tokens of window on it keeps 16,000 free, or 15 in 100 where that is more): so a
-/// window of 32,768 has room for 16,384 whenever a request is sent, but for the last few hundred. 32,000 is what OpenCode gives a model that says nothing.
+/// The most tokens of one reply that OpenCode asks for, its thinking with them: a quarter of the window, up to the 32,000 that it gives a model that says nothing. It
+/// asks for less where the conversation leaves less, but it counts new text by its letters, and dense text (code, JSON, the tools' own descriptions) has more tokens
+/// than that; a prompt and a reply that do not fit the window together are refused by the server. With half of a window of 32,768 for the reply, instructions of
+/// 17,000 tokens were refused at every message, also after the conversation was shortened.
 pub(crate) fn reply_room(window: usize) -> usize {
     match window {
         0..32_768 => window / 8,
-        32_768..131_072 => 16_384,
-        _ => 32_000,
+        _ => (window / 4).min(32_000),
     }
 }
 
-/// The most tokens of one reply that a person may choose for a window: the conversation keeps its part, 16,000 of a large window and half of a small one.
+/// The most tokens of one reply that a person may choose for a window: a quarter of it, for the same reason.
 pub(crate) fn most_room(window: usize) -> usize {
-    if window < 32_768 {
-        window / 2
-    } else {
-        window - 16_000
-    }
+    window / 4
 }
 
 /// The most tokens of one reply: what the person chose (`--reply-room`), as far as the window has it, else `reply_room`. (`replyRoom` in the provider's own glyd.ts is the same.)
@@ -2492,10 +2488,10 @@ mod tests {
         let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None, room: None });
         assert_eq!(images["providers"]["glyd"]["models"][NAME]["capabilities"]["input"], json!(["text", "image"]));
         // the room kept for a reply is a share of a small window, and never all of it
-        assert_eq!([8_192, 16_384, 32_768, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 16_384, 16_384, 32_000, 32_000]);
+        assert_eq!([8_192, 16_384, 32_768, 49_152, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 8_192, 12_288, 16_384, 32_000, 32_000]);
         // (a chosen one, as far as the window has it)
-        assert_eq!([4_096, 60_000].map(|n| room_of(65_536, Some(n))), [4_096, 49_536]);
-        assert_eq!((room_of(65_536, None), room_of(8_192, Some(8_192)), room_of(32_768, Some(30_000))), (16_384, 4_096, 16_768));
+        assert_eq!([4_096, 60_000].map(|n| room_of(65_536, Some(n))), [4_096, 16_384]);
+        assert_eq!((room_of(65_536, None), room_of(8_192, Some(8_192)), room_of(262_144, Some(60_000))), (16_384, 2_048, 60_000));
         assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_share), [1_024, 2_048, 8_192, 8_192, 16_384]);
         // the models a cloud gives away are not offered
         let env = environment("{}".into(), "of-the-way", None);
@@ -2961,11 +2957,13 @@ mod tests {
     /// The usual place is always among them: where the person named another, named none, or named one that cannot be read.
     #[test]
     fn the_usual_settings_file_is_always_kept_apart() {
-        let usual = || PathBuf::from("/no/home/.config/glyd/config.toml");
+        // (in the computer's own form: Windows puts its drive before a path that begins with a slash)
+        let absolute = |p: &str| std::path::absolute(p).unwrap();
+        let usual = || absolute("/no/home/.config/glyd/config.toml");
         for none in [None, Some(""), Some("none"), Some("/no/home/.config/glyd/config.toml")] {
             assert_eq!(settings_files(usual(), none.map(Into::into)), [usual()], "{none:?}");
         }
-        assert_eq!(settings_files(usual(), Some("/no/such/mine.toml".into())), [usual(), "/no/such/mine.toml".into()]);
+        assert_eq!(settings_files(usual(), Some("/no/such/mine.toml".into())), [usual(), absolute("/no/such/mine.toml")]);
         #[cfg(unix)]
         {
             let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"/no/\xff.toml".to_vec());

@@ -1,0 +1,1 @@
+- A download waits and asks again where the computer has no free port for another connection, as when another program has opened very many. Before, it could end at once with `Only one usage of each socket address` on Windows or `Cannot assign requested address` on Linux.

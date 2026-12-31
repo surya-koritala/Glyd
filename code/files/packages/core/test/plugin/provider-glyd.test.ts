@@ -86,7 +86,7 @@ describe("GlydPlugin", () => {
       state.models = { "one:wren": { status: "loaded", window: 49_152, images: true }, "two:wren": { status: "unloaded", window: 1 }, other: { status: "unloaded", window: 5 } }
       const model = yield* start(http.url.origin)
       expect(yield* model("one:wren")).toMatchObject({
-        limit: { context: 49_152, output: 16_384 },
+        limit: { context: 49_152, output: 12_288 },
         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
       })
       expect(yield* model("two:wren")).toMatchObject({ limit: { context: 65_536 }, capabilities: { input: ["text"] } })
@@ -207,18 +207,18 @@ describe("GlydPlugin", () => {
   )
 
   it.live("the room of a reply is what Glyd's own command plans for", () =>
-    Effect.sync(() => expect([8_192, 32_767, 32_768, 131_071, 131_072].map((window) => replyRoom(window))).toEqual([1_024, 4_095, 16_384, 16_384, 32_000])),
+    Effect.sync(() => expect([8_192, 32_767, 32_768, 65_536, 131_072].map((window) => replyRoom(window))).toEqual([1_024, 4_095, 8_192, 16_384, 32_000])),
   )
 
   it.live("a room that the person chose holds from the next look on, as far as the window has it, and a flag's over what is set", () =>
     Effect.gen(function* () {
-      expect([replyRoom(65_536, 4_096), replyRoom(65_536, 60_000), replyRoom(8_192, 8_192), replyRoom(32_768, 30_000)]).toEqual([4_096, 49_536, 4_096, 16_768])
+      expect([replyRoom(65_536, 4_096), replyRoom(65_536, 60_000), replyRoom(8_192, 8_192), replyRoom(262_144, 60_000)]).toEqual([4_096, 16_384, 2_048, 60_000])
       expect(["4096", "4096!", "", undefined, "x"].map(roomTold)).toEqual([{ tokens: 4_096, flag: false }, { tokens: 4_096, flag: true }, undefined, undefined, undefined])
       for (const [told, first, set, after] of [
-        [undefined, 16_384, 20_000, 20_000],
-        [{ tokens: 5_000, flag: false }, 5_000, 20_000, 20_000],
+        [undefined, 16_384, 12_000, 12_000],
+        [{ tokens: 5_000, flag: false }, 5_000, 12_000, 12_000],
         [{ tokens: 5_000, flag: false }, 5_000, null, 16_384],
-        [{ tokens: 5_000, flag: true }, 5_000, 20_000, 5_000],
+        [{ tokens: 5_000, flag: true }, 5_000, 12_000, 5_000],
       ] as const) {
         const { state, http } = yield* server
         state.models = { "one:wren": { status: "loaded", window: 65_536 } }

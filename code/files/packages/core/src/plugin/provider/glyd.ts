@@ -105,17 +105,15 @@ const own = (base: string) => {
 }
 
 /**
- * The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. `chosen`: the person's own number, as far as it leaves the conversation its part.
+ * The most tokens of one reply that are asked for; fewer where the conversation leaves fewer. `chosen`: the person's own number, up to a quarter of the window.
  * (`room_of` and `reply_room` in Glyd's own code.rs, with the reasons.)
  */
 export const replyRoom = (window: number, chosen?: number) =>
   chosen !== undefined
-    ? Math.max(1, Math.min(chosen, window < 32_768 ? Math.floor(window / 2) : window - 16_000))
+    ? Math.max(1, Math.min(chosen, Math.floor(window / 4)))
     : window < 32_768
       ? Math.floor(window / 8)
-      : window < 131_072
-        ? 16_384
-        : 32_000
+      : Math.min(Math.floor(window / 4), 32_000)
 
 /** The person's number as `glyd code` told it at the start: `N!` by its flag, which goes over what is set while this runs, or `N` out of the settings file. */
 export const roomTold = (text: string | undefined) => {
