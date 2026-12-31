@@ -1740,6 +1740,10 @@ minimal, low, medium, high, xhigh, max, the higher of two as near, so a client a
 and SGLang pass every effort to the template as it is (a template that refuses one answers 400 unless the operator gives vLLM a map); llama.cpp turns `none`
 into thinking off and refuses the others the template does not take.
 
+A chat that goes on with one request without thinking keeps the effort that stands in its first line where the template writes only that word differently (Qwen4's): the
+prompt stays the chat's, so what the cache holds of it is found, and the thinking is closed at the reply. The same messages asked again, or a new chat, are given `off`.
+A template that writes a whole sentence where it thinks and nothing where it does not (Qwen3.8's) is given what the request asks for, and that request reads its chat again.
+
 `reasoning_effort` as a string (the request's, or the one the table names) also turns thinking on, or off for `none`, where neither the request's
 `chat_template_kwargs` nor the table's arguments name `enable_thinking`: so a request that asks for an effort thinks on a server started with `--no-think`. The
 Anthropic endpoint always names `enable_thinking` (from the request's `thinking`), so the default does not reach it.

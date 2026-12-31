@@ -318,7 +318,7 @@ The releases up to v0.43.0 do not have it.
   Glyd's model whatever a project's settings say.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
-  begins as the model's template has it.
+  begins as the model's template has it. Choose it before a long chat: some templates write the choice at the very start, and another choice then has the model read the whole chat again.
 - **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best settings for this computer*,
   the model, its quality (the level), its chat length (the context), thinking and the token speed. Below them, under *All settings*, is everything else that the config file can
   say, in groups: answers, memory and graphics cards, several people at once, images and audio, network and security, log and updates, and other apps. A search finds each of

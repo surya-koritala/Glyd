@@ -2870,12 +2870,34 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         close_thinking(&mut o);
     }
     let kept = wait.then(|| messages.clone());
+    let closes = !wait && !api.continuing && o.kwargs.iter().any(|(k, x)| k == "enable_thinking" && x.as_bool() == Some(false));
     // (the conversation and the options the text is rendered from, where the tokenizer makes its ids of its segments: Qwen4's)
     let segmented = sh.tok.segmented() && !api.continuing;
     let mut rendered = segmented.then(|| (Value::Array(messages.clone()), o.clone()));
-    let mut text = render(&Value::Array(messages), &o)?;
     // (the row's marks of the thinking: `<think>`, or what a row derived from the template found)
     let (think_open, think_close) = c.row().split_marks();
+    // (a request of a chat that asks for no thinking, where the template writes how much of it before everything else: the prompt stays the chat's, and the thinking is closed at the reply)
+    let names = c.thinking_names(&sh.operator.effort_map);
+    let closed = match closes.then(|| efforts::before(v, &messages, &o.kwargs, &names)).flatten() {
+        Some(kwargs) => {
+            let as_before = crate::chat::Options { kwargs, ..o.clone() };
+            let (on, off) = (render(&Value::Array(messages.clone()), &as_before)?, render(&Value::Array(messages.clone()), &o)?);
+            efforts::closed(&on, &off, &think_open).map(|t| (t, as_before))
+        }
+        _ => None,
+    };
+    let mut text = match closed {
+        Some((text, as_before)) => {
+            rendered = rendered.map(|(m, _)| (m, as_before));
+            text
+        }
+        None => {
+            if !closes && r.thinking != Some(false) && c.mentions("reasoning_effort") {
+                efforts::remember(v, &messages, &o.kwargs, &names);
+            }
+            render(&Value::Array(messages), &o)?
+        }
+    };
     let mut in_thinking = text.trim_end().ends_with(think_open.as_str());
     if let Some(messages) = kept {
         use crate::reader::ReaderKind;
@@ -2935,6 +2957,247 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     text.push_str(&prefix);
     let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o, salt_of(v)));
     Ok((text, in_thinking, prefix, urls, ids))
+}
+
+/// How hard the model of a chat thinks, kept from one request of it to the next. A template that writes it in its first line (Qwen4's: "Reasoning effort is set to high.") makes another prompt, from
+/// its first tokens on, of a request that asks for no thinking in the middle of a chat, as an agent does for the step after an answer that was all thinking: nothing of the chat is found in the cache
+/// for it.
+mod efforts {
+    use super::*;
+
+    /// The chats whose word is kept: of the longest unused none is.
+    const CHATS: usize = 256;
+    /// The most characters that two renderings may differ in, in one place: a word of a line.
+    const WORD: usize = 64;
+
+    /// The most of them that are of one scope: nobody's chats push out all of the others'.
+    const EACH: usize = CHATS / 4;
+    /// The most bytes that a chat's switches are, written as JSON.
+    const SWITCHES: usize = 160;
+
+    type Kwargs = Vec<(String, Value)>;
+    static KEPT: std::sync::Mutex<Chats> = std::sync::Mutex::new(Chats(Vec::new()));
+
+    /// The chats, the longest unused first: `CHATS` of them, each of a fixed number of bytes and `SWITCHES` at most.
+    #[derive(Default)]
+    struct Chats(Vec<Kept>);
+
+    struct Kept {
+        /// Who asks: as the pictures of a chat are kept (`media::image`), the caller's address, the key and the `cache_salt`.
+        scope: [u8; 32],
+        /// How the chat begins.
+        begins: [u8; 32],
+        /// The messages that its last request with thinking had: how many, and their digest.
+        had: (usize, [u8; 32]),
+        /// The switches of its thinking (`switches`), as JSON.
+        said: Box<str>,
+    }
+
+    impl Chats {
+        /// `one` in the place of what was known of its chat, and the longest unused let go where there are too many, of its own scope first. `one` with no switches: its chat is not known any more.
+        fn put(&mut self, one: Kept) {
+            self.0.retain(|x| (x.scope, x.begins) != (one.scope, one.begins));
+            if one.said.is_empty() {
+                return;
+            }
+            let of_it = |x: &Kept| x.scope == one.scope;
+            let full = self.0.iter().filter(|x| of_it(x)).count() >= EACH;
+            if full || self.0.len() >= CHATS {
+                let at = self.0.iter().position(|x| !full || of_it(x)).unwrap_or(0);
+                self.0.remove(at);
+            }
+            self.0.push(one);
+        }
+
+        fn get(&self, scope: &[u8; 32], begins: &[u8; 32]) -> Option<&Kept> {
+            self.0.iter().find(|x| x.scope == *scope && x.begins == *begins)
+        }
+    }
+
+    /// Of `kwargs` those that say whether and how hard the model thinks, by the `names` that a template has for it (`Chat::thinking_names`), as JSON. None: there is one that is not a short word, a
+    /// number, a yes or a no, or they are longer than `SWITCHES` together; a client may write there what it likes, and that is not kept for it.
+    fn switches(kwargs: &Kwargs, names: &[String]) -> Option<Box<str>> {
+        let mut o = Vec::new();
+        for (k, v) in kwargs.iter().filter(|(k, _)| names.contains(k)) {
+            if matches!(v, Value::Array(_) | Value::Object(_)) || v.as_str().is_some_and(|s| s.len() > 32) {
+                return None;
+            }
+            o.push((k.clone(), v.clone()));
+        }
+        let said = json::to_compact(&Value::Object(o));
+        (said.len() <= SWITCHES).then(|| said.into())
+    }
+
+    /// `v` told to `h`: of a string of many bytes, a picture's, its length and its ends.
+    fn tell(h: &mut sha2::Sha256, v: &Value) {
+        use sha2::Digest;
+        const ENDS: usize = 1024;
+        match v {
+            Value::String(s) if s.len() > 4 * ENDS => {
+                h.update(b"long");
+                h.update(s.len().to_le_bytes());
+                h.update(&s.as_bytes()[..ENDS]);
+                h.update(&s.as_bytes()[s.len() - ENDS..]);
+            }
+            Value::Array(a) => {
+                h.update(b"[");
+                h.update(a.len().to_le_bytes());
+                a.iter().for_each(|x| tell(h, x));
+            }
+            Value::Object(o) => {
+                h.update(b"{");
+                h.update(o.len().to_le_bytes());
+                o.iter().for_each(|(k, x)| {
+                    h.update(k.len().to_le_bytes());
+                    h.update(k);
+                    tell(h, x);
+                });
+            }
+            x => {
+                let t = json::to_compact(x);
+                h.update(t.len().to_le_bytes());
+                h.update(t);
+            }
+        }
+    }
+
+    fn digest(messages: &[Value]) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        messages.iter().for_each(|m| tell(&mut h, m));
+        h.finalize().into()
+    }
+
+    /// Who asks (`Kept::scope`), and the digest of the messages up to the first of the user's. None: there is none yet.
+    fn of(v: &Value, messages: &[Value]) -> Option<([u8; 32], [u8; 32])> {
+        use sha2::Digest;
+        let first = messages.iter().position(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+        let who = sha2::Sha256::new().chain_update(scope()).chain_update(salt_of(v).to_le_bytes()).chain_update(media::client().to_le_bytes());
+        Some((who.finalize().into(), digest(&messages[..=first])))
+    }
+
+    /// The chat of `messages` was asked for a reply with thinking, the template given `kwargs`: its switches are kept, or nothing where they do not fit.
+    pub(super) fn remember(v: &Value, messages: &[Value], kwargs: &Kwargs, names: &[String]) {
+        let Some((scope, begins)) = of(v, messages) else { return };
+        let one = Kept { scope, begins, had: (messages.len(), digest(messages)), said: switches(kwargs, names).unwrap_or_default() };
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).put(one);
+    }
+
+    /// `now`, the template's arguments of this request, with the switches that the last request with thinking of this very chat had: the messages it had are the first ones here, and more have come
+    /// since. None: no such chat is known.
+    pub(super) fn before(v: &Value, messages: &[Value], now: &Kwargs, names: &[String]) -> Option<Kwargs> {
+        let (scope, begins) = of(v, messages)?;
+        let (had, said) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&scope, &begins).map(|x| (x.had, x.said.clone()))?;
+        if had.0 >= messages.len() || digest(&messages[..had.0]) != had.1 {
+            return None;
+        }
+        let kept = json::parse(&said).ok()?;
+        let kept = kept.as_object()?.iter().map(|(k, x)| (k.to_string(), x.clone()));
+        Some(now.iter().filter(|(k, _)| !names.contains(k)).cloned().chain(kept).collect())
+    }
+
+    /// The prompt `on`, whose end opens the thinking (`open`), with it closed as `off` has it, the same conversation with no thinking: where the two are the same but for one word, before the
+    /// conversation (else a template drops or adds something of it by the switch, and `off` is what it means).
+    pub(super) fn closed(on: &str, off: &str, open: &str) -> Option<String> {
+        let (a, b) = (on.rfind(open)? + open.len(), off.rfind(open)? + open.len());
+        let rest = off[b..].strip_prefix(&on[a..])?;
+        let text = format!("{on}{rest}");
+        let same = text.bytes().zip(off.bytes()).take_while(|(x, y)| x == y).count();
+        let after = text.bytes().rev().zip(off.bytes().rev()).take_while(|(x, y)| x == y).count();
+        let longest = text.len().max(off.len());
+        // (the same altogether: the template says nothing of it, and `off` is as good)
+        (!rest.is_empty() && same < off.len() && same + after + WORD >= longest && same < longest / 2).then_some(text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Qwen4's template, whose first line says the effort: the prompt of a step without thinking is the chat's own, closed as the template closes it. A template that says nothing of the effort,
+        /// or whose switch changes the conversation, keeps its own.
+        #[test]
+        fn a_step_without_thinking_keeps_the_chats_first_line() {
+            let c = Chat::from_template(include_str!("../tests/fixtures/chat_qwen4.jinja")).unwrap();
+            let chat = json::parse(r#"[{"role":"user","content":"fix the build"},{"role":"assistant","content":"done","reasoning_content":"hm"},{"role":"user","content":"and now the tests, all of them"}]"#).unwrap();
+            let with = |kwargs: Kwargs| c.render_json(&chat, &crate::chat::Options { kwargs, ..crate::chat::Options::new(true) }).unwrap();
+            let off = with(vec![("enable_thinking".into(), Value::Bool(false))]);
+            for effort in ["low", "high", "xhigh"] {
+                let on = with(vec![("enable_thinking".into(), Value::Bool(true)), ("reasoning_effort".into(), Value::from(effort))]);
+                let got = closed(&on, &off, "<think>").unwrap();
+                assert_eq!(got, format!("{on}</think>"));
+                assert_eq!(got.replacen(&format!("set to {effort}."), "set to off.", 1), off);
+            }
+            assert_eq!(closed("<|user|>hi<|assistant|><think>", "<|user|>hi<|assistant|><think></think>", "<think>"), None, "nothing is said of it");
+            let (on, off) = (format!("E high {} <think>", "the reasoning of a turn ".repeat(9)), "E off  <think></think>");
+            assert_eq!(closed(&on, off, "<think>"), None, "the conversation is another one");
+            assert_eq!(closed("no marks", "none here", "<think>"), None);
+        }
+
+        fn names() -> Vec<String> {
+            ["reasoning_effort", "enable_thinking"].map(String::from).to_vec()
+        }
+
+        /// A chat is the same where the messages it had stand at the beginning of the present ones: not a new one that begins alike, nor one whose history was changed, nor another caller's.
+        #[test]
+        fn a_chats_effort_is_its_own() {
+            let m = |s: &str| json::parse(s).unwrap().as_array().unwrap().to_vec();
+            let v = |s: &str| json::parse(s).unwrap();
+            // (a scope of this test's own)
+            let me = v(r#"{"cache_salt":"a_chats_effort_is_its_own"}"#);
+            let arg = |k: &str, x: &str| (k.to_string(), Value::from(x));
+            let off = vec![("enable_thinking".to_string(), Value::Bool(false)), arg("lang", "fr")];
+            let before = |v: &Value, m: &[Value]| before(v, m, &off, &names());
+            let picture = "A".repeat(9000);
+            let had = m(&format!(
+                r#"[{{"role":"system","content":"a"}},{{"role":"user","content":[{{"image":"{picture}"}}]}},{{"role":"assistant","content":"c"}},{{"role":"user","content":"d"}}]"#
+            ));
+            let more = [&had[..], &m(r#"[{"role":"assistant","content":"e"},{"role":"user","content":"f"}]"#)].concat();
+            assert_eq!(before(&me, &more), None);
+            remember(&me, &had, &vec![arg("reasoning_effort", "low"), arg("lang", "de")], &names());
+            // (its switches are the chat's, everything else is this request's)
+            assert_eq!(before(&me, &more), Some(vec![arg("lang", "fr"), arg("reasoning_effort", "low")]), "the chat went on");
+            assert_eq!((before(&me, &had), before(&me, &more[..2])), (None, None), "asked the same again, or a new one that begins alike");
+            assert_eq!(before(&me, &m(r#"[{"role":"system","content":"a"}]"#)), None);
+            let mut changed = more.clone();
+            changed[2] = m(r#"[{"role":"assistant","content":"another"}]"#).remove(0);
+            assert_eq!(before(&me, &changed), None, "its history was changed");
+            let elsewhere = |ip: u128| media::within(ip, None, || before(&me, &more));
+            assert_eq!((before(&v("{}"), &more), as_caller(Some("Bearer k"), || before(&me, &more)), elsewhere(7)), (None, None, None), "somebody else");
+            // (it goes on with thinking, and then a step without)
+            remember(&me, &more, &vec![arg("reasoning_effort", "high")], &names());
+            assert_eq!(before(&me, &[&more[..], &had[2..]].concat()), Some(vec![arg("lang", "fr"), arg("reasoning_effort", "high")]));
+            // switches that do not fit: the chat is not known any more, and nothing old is said of it
+            remember(&me, &more, &vec![arg("reasoning_effort", &"x".repeat(33))], &names());
+            assert_eq!(before(&me, &[&more[..], &had[2..]].concat()), None);
+            assert_eq!((digest(&had) == digest(&more[..4]), digest(&had) == digest(&had[..3])), (true, false));
+        }
+
+        /// What is kept has an end, whatever is sent: only the switches, short ones, of so many chats, and of one scope a part of them.
+        #[test]
+        fn what_is_kept_of_the_chats_has_an_end() {
+            let long = "x".repeat(1 << 20);
+            let arg = |k: &str, x: Value| (k.to_string(), x);
+            let all =
+                vec![arg("reasoning_effort", Value::from("low")), arg("documents", Value::from(long.as_str())), arg("enable_thinking", Value::Bool(true))];
+            assert_eq!(switches(&all, &names()).as_deref().map(|s| (s.contains("documents"), s.contains("low"), s.len() < 64)), Some((false, true, true)));
+            for bad in [Value::from("x".repeat(33).as_str()), Value::Array(vec![Value::Bool(true)]), json::parse(r#"{"a":1}"#).unwrap()] {
+                assert_eq!(switches(&vec![arg("reasoning_effort", bad)], &names()), None);
+            }
+            let (many, n): (Vec<String>, Value) = ((0..40).map(|i| format!("thinking_{i}")).collect(), Value::from("on"));
+            assert_eq!(switches(&many.iter().map(|k| arg(k, n.clone())).collect(), &many), None, "each short, and too many");
+            let mut k = Chats::default();
+            let one = |scope: u8, chat: usize| {
+                let mut begins = [0u8; 32];
+                begins[..8].copy_from_slice(&chat.to_le_bytes());
+                Kept { scope: [scope; 32], begins, had: (1, [0; 32]), said: "{}".into() }
+            };
+            k.put(one(1, 0));
+            (0..5000).for_each(|i| k.put(one(2, i)));
+            assert_eq!((k.0.len(), k.get(&[1; 32], &one(1, 0).begins).is_some(), k.get(&[2; 32], &one(2, 4999).begins).is_some()), (EACH + 1, true, true));
+            (3..200u8).for_each(|s| (0..9).for_each(|i| k.put(one(s, i))));
+            assert_eq!(k.0.len(), CHATS);
+        }
+    }
 }
 
 /// The tokens of the marks that open and close the model's thinking (`tools::Row::reasoning`), made once and kept: None for a model with no chat template or no

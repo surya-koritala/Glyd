@@ -197,6 +197,11 @@ pub(crate) fn client_of(peer: Option<std::net::IpAddr>) -> u128 {
     }
 }
 
+/// The caller that the request this thread answers is counted as (`client_of`); 0 outside of one.
+pub(crate) fn client() -> u128 {
+    SCOPE.with(|s| s.borrow().as_ref().map_or(0, |s| s.client))
+}
+
 /// `f`, a request's handler, run as `client`'s, `gone` the flag its connection sets when the client goes: what its media hold is given back when it
 /// returns (or unwinds).
 pub(crate) fn within<T>(client: u128, gone: Option<Arc<AtomicBool>>, f: impl FnOnce() -> T) -> T {
