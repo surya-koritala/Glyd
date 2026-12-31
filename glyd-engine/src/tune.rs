@@ -3,7 +3,7 @@
 //!
 //! What counts as better is here, as rules over what was measured, with no model's name and no card's:
 //! - a setup at another level or in another form of the level holds other weights: it is shown apart, and never the one that is offered first;
-//! - a setup whose chat is shorter than the person set, or shorter than `ENOUGH` where the one in use has as much, or that holds fewer people at once, is shown and not offered;
+//! - a setup whose chat is shorter than the one in use has, or that holds fewer people at once, is never the best, however fast: it stands below, with what it costs in words;
 //! - two setups nearer than `LEVEL`, or nearer than their own rounds are to each other, are level: the longer chat goes first, then the one in use;
 //! - what was measured while something else used the card is said and not offered.
 
@@ -11,8 +11,6 @@ use crate::config::By;
 
 /// Two speeds nearer than this share are level.
 const LEVEL: f64 = 0.05;
-/// The chat length that is not given up for speed where the setup in use has it.
-const ENOUGH: usize = 16_384;
 /// A chat longer by this much is worth a line of its own.
 const LONGER: f64 = 1.25;
 /// A setup whose best round is this much under another's worst is not asked again.
@@ -345,7 +343,7 @@ fn faster(a: &Ran, b: &Ran) -> bool {
     a.speed > b.speed * (1.0 + LEVEL.max(a.spread).max(b.spread))
 }
 
-/// Why a setup that ran is not offered though it holds the same weights.
+/// What a setup that ran would take away though it holds the same weights: it is no better one then, only a faster one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GivesUp {
     /// Its chat is shorter than the one to keep.
@@ -354,10 +352,10 @@ pub enum GivesUp {
     Users,
 }
 
-/// What a setup gives up of the one in use (the first of `all`). `set`: the chat length that the person set.
-fn gives_up(c: &Candidate, now: &Candidate, set: Option<usize>) -> Option<GivesUp> {
-    let keep = set.unwrap_or(now.held.context.min(ENOUGH));
-    if c.held.context < keep {
+/// What a setup gives up of the one in use, `now`, which gives up nothing. (It is held to what is in use, and to no length that was set: where the plan holds less than that, no setup
+/// that has more than now takes anything away.)
+fn gives_up(c: &Candidate, now: &Candidate) -> Option<GivesUp> {
+    if c.held.context < now.held.context {
         Some(GivesUp::Chat)
     } else if c.held.users < now.held.users {
         Some(GivesUp::Users)
@@ -394,12 +392,12 @@ impl Choice {
     }
 }
 
-/// What to offer of `all` (the setup in use first) after `came`, each setup's own. `set`: the chat length that the person set, which is not shortened. `busy`: something else used the
+/// What to offer of `all` (the setup in use first) after `came`, each setup's own. `busy`: something else used the
 /// card meanwhile.
-pub fn choose(all: &[Candidate], came: &[Came], set: Option<usize>, busy: bool) -> Choice {
+pub fn choose(all: &[Candidate], came: &[Came], busy: bool) -> Choice {
     let ran = ran(came);
     let Some(now) = all.first() else { return Choice { busy, ..Choice::default() } };
-    let (may, costs): (Vec<&Ran>, Vec<&Ran>) = ran.iter().filter(|r| all[r.at].same_weights(now)).partition(|r| gives_up(&all[r.at], now, set).is_none());
+    let (may, costs): (Vec<&Ran>, Vec<&Ran>) = ran.iter().filter(|r| all[r.at].same_weights(now)).partition(|r| gives_up(&all[r.at], now).is_none());
     // (those that no other is faster than are level; among them the longest chat, then the one in use, then the faster)
     let top: Vec<&&Ran> = may.iter().filter(|r| !may.iter().any(|o| faster(o, r))).collect();
     let best = top.into_iter().max_by(|a, b| {
@@ -413,6 +411,32 @@ pub fn choose(all: &[Candidate], came: &[Came], set: Option<usize>, busy: bool) 
     let mut costs: Vec<&Ran> = costs.into_iter().filter(|r| best.is_none_or(|b| faster(r, b))).collect();
     costs.sort_by(|a, b| b.speed.total_cmp(&a.speed));
     Choice { best: best.map(|r| r.at), longer, faster_but: costs.into_iter().map(|r| r.at).collect(), busy }
+}
+
+/// What a setup is beside the one in use, in words: how much faster, and what it takes away. (`speeds`: its own, and that of the one in use where that ran.)
+fn costs(c: &Held, now: &Held, speeds: (f64, Option<f64>)) -> String {
+    let mut of = Vec::new();
+    if let (speed, Some(was)) = speeds {
+        of.push(match ((speed / was - 1.0) * 100.0).round() as i64 {
+            n if n.abs() as f64 <= LEVEL * 100.0 => "as fast".to_string(),
+            n if n > 0 => format!("{n}% faster"),
+            n => format!("{}% slower", -n),
+        });
+    }
+    if c.context < now.context {
+        let share = c.context as f64 * 100.0 / now.context as f64;
+        of.push(match share {
+            45.0..=55.0 => "half the chat length".to_string(),
+            22.0..=28.0 => "a quarter of the chat length".to_string(),
+            72.0..=78.0 => "three quarters of the chat length".to_string(),
+            _ => format!("{:.0}% of the chat length", share.max(1.0)),
+        });
+    }
+    if c.users < now.users {
+        let people = if c.users == 1 { "one person at a time".to_string() } else { format!("{} people at once", c.users) };
+        of.push(format!("{people} instead of {}", now.users));
+    }
+    of.join(", ")
 }
 
 /// 17280 as 17,280.
@@ -480,6 +504,12 @@ pub fn before(n: usize, card: &str, minutes: f64) -> String {
     format!("Trying {n} setups on your {card}, {time}.{STOPS}")
 }
 
+/// `costs` of the setup `i` of `all` beside the first, as they ran.
+fn beside(i: usize, all: &[Candidate], ran: &[Ran]) -> String {
+    let speed = |at: usize| ran.iter().find(|r| r.at == at).map(|r| r.speed);
+    costs(&all[i].held, &all[0].held, (speed(i).unwrap_or(0.0), speed(0)))
+}
+
 /// What came of it, for a person: what can be taken, each with its number and its speed first; what is in use; then what is faster and gives something up, what has other weights, and
 /// what did not run.
 pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> String {
@@ -501,18 +531,21 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
     } else if ran.len() == 1 && ran[0].at == 0 && !came.iter().any(|c| matches!(c, Came::Failed(_))) {
         s += "There is nothing to try against what you have now: this model has nothing to guess ahead by.\n";
     } else if choice.best == Some(0) {
-        s += &format!("What you have now is already the best of the {} tried.\n", ran.len());
+        // (one that is faster at this length holds fewer people at once)
+        let as_long = choice.faster_but.iter().any(|i| all[*i].held.context >= all[0].held.context);
+        s += if as_long { "Nothing is faster that keeps all you have now.\n" } else { "Your settings are already the fastest at this chat length.\n" };
     }
     let ran_at = |i: usize| ran.iter().any(|r| r.at == i);
+    let beside = |i: usize| beside(i, all, &ran);
     for i in choice.best.into_iter().chain(choice.longer).filter(|i| *i != 0) {
-        s += &line(i, if Some(i) == choice.best { "best at the same quality" } else { "" });
+        s += &line(i, &if Some(i) == choice.best { "best at the same quality".to_string() } else { beside(i) });
     }
     if ran_at(0) {
         s += &line(0, "");
     }
     if !choice.faster_but.is_empty() {
         s += "Faster, but:\n";
-        choice.faster_but.iter().for_each(|i| s += &line(*i, ""));
+        choice.faster_but.iter().for_each(|i| s += &line(*i, &beside(*i)));
     }
     let other: Vec<usize> = ran.iter().map(|r| r.at).filter(|i| !all[*i].same_weights(&all[0])).collect();
     if !other.is_empty() {
@@ -708,7 +741,8 @@ fn answer(line: &str, choice: &Choice) -> Option<usize> {
     let takes = choice.takes();
     match line.trim().to_ascii_lowercase().as_str() {
         "" => takes.first().copied().filter(|_| choice.changes()),
-        "y" | "yes" => takes.first().copied(),
+        // (where each one takes something away, which of several is meant is said by its number)
+        "y" | "yes" => takes.first().copied().filter(|_| choice.changes() || takes.len() == 1),
         n => n.parse::<usize>().ok().and_then(|n| takes.get(n.checked_sub(1)?).copied()),
     }
 }
@@ -1018,7 +1052,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
             }
         }
     }
-    let choice = choose(all, &came, set, busy);
+    let choice = choose(all, &came, busy);
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stderr());
     // (what each choice writes, worked out once: what is shown is what is written)
     let lists: Vec<(usize, Keys)> = (choice.takes().into_iter())
@@ -1031,7 +1065,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let section = file.sections_for(&given, &crate::config::ident).last().map_or_else(|| crate::levels::split_tag(&given).0.to_string(), |s| s.name.clone());
     let words = text(all, &came, to, &choice);
     if a.has("json") {
-        println!("{}", json(&given, all, &came, set, &choice, (&section, &lists), &words));
+        println!("{}", json(&given, all, &came, &choice, (&section, &lists), &words));
     } else {
         print!("{words}");
     }
@@ -1079,19 +1113,12 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
 
 /// `--json`: every setup with what it holds, its rounds and what it gives up, and what is offered.
 /// `section`, `lists`: where each choice writes and what it sets. `words`: what came of it for a person (`text`).
-fn json(
-    model: &str,
-    all: &[Candidate],
-    came: &[Came],
-    set: Option<usize>,
-    choice: &Choice,
-    (section, lists): (&str, &[(usize, Keys)]),
-    words: &str,
-) -> serde_json::Value {
+fn json(model: &str, all: &[Candidate], came: &[Came], choice: &Choice, (section, lists): (&str, &[(usize, Keys)]), words: &str) -> serde_json::Value {
     let choices: Vec<serde_json::Value> = (lists.iter().enumerate())
         .map(|(n, (i, l))| {
             let sets = l.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", ");
-            serde_json::json!({"n": n + 1, "setup": i, "label": format!("Use {}: {} (sets {sets})", n + 1, named(*i, all)), "sets": l})
+            let more = if choice.best == Some(*i) { String::new() } else { format!(": {}", beside(*i, all, &ran(came))) };
+            serde_json::json!({"n": n + 1, "setup": i, "label": format!("Use {}: {}{more} (sets {sets})", n + 1, named(*i, all)), "sets": l})
         })
         .collect();
     let rows: Vec<serde_json::Value> = all
@@ -1106,7 +1133,7 @@ fn json(
             serde_json::json!({
                 "level": c.held.level, "form": c.held.form, "context": c.held.context, "users": c.held.users, "drafts": c.held.drafts, "compressed": c.held.compressed, "whole_on_gpu": c.held.whole,
                 "in_use": i == 0, "tokens_per_second": rounds, "failed": failed, "same_weights": c.same_weights(&all[0]),
-                "gives_up": gives_up(c, &all[0], set).map(|g| if g == GivesUp::Chat { "chat" } else { "users" }),
+                "gives_up": gives_up(c, &all[0]).map(|g| if g == GivesUp::Chat { "chat" } else { "users" }),
             })
         })
         .collect();
@@ -1191,7 +1218,7 @@ mod tests {
     #[test]
     fn the_fastest_that_gives_up_nothing_is_offered() {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
-        let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), None, false);
+        let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), false);
         assert_eq!(c, Choice { best: Some(1), longer: Some(2), ..Choice::default() });
         assert!(c.changes() && question(&c).as_deref() == Some("Use 1? [Y/n/2] "));
         assert_eq!(["\n", "Y\n", "1", "2\n", "3", "0", "n\n", "what?"].map(|l| answer(l, &c)), [Some(1), Some(1), Some(1), Some(2), None, None, None, None]);
@@ -1200,20 +1227,20 @@ mod tests {
         // (what loads by itself is not written, and so is not held there from then on)
         assert_eq!(keys(&all[1], &all[0], Some(&all[1].held)), std::slice::from_ref(&no_draft));
         assert_eq!(keys(&all[1], &all[0], Some(&held(9_216, true))), [("context", "17280".into()), no_draft]);
-        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), None, &c, ("a/x", &[(1, vec![("no_draft", "false".into())])]), "words");
+        let j = json("m", &all, &speeds(&[96.0, 118.0, 97.0]), &c, ("a/x", &[(1, vec![("no_draft", "false".into())])]), "words");
         assert!(
             j["text"] == "words" && j["choices"][0]["label"] == "Use 1: drafting on (sets no_draft = false)" && j["choices"][0]["sets"][0][0] == "no_draft",
             "{j}"
         );
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
         // (what is in use is the fastest: nothing to change)
-        let slower = choose(&all, &speeds(&[118.0, 96.0, 97.0]), None, false);
+        let slower = choose(&all, &speeds(&[118.0, 96.0, 97.0]), false);
         assert_eq!((slower.best, question(&slower).as_deref()), (Some(0), Some("Use one of them all the same? [N/1] ")));
         assert_eq!(["\n", "y", "1", "n"].map(|l| answer(l, &slower)), [None, Some(2), Some(2), None]);
-        let c = choose(&all[..2], &speeds(&[118.0, 96.0]), None, false);
+        let c = choose(&all[..2], &speeds(&[118.0, 96.0]), false);
         assert!(c.best == Some(0) && !c.changes() && question(&c).is_none());
         let t = text(&all[..2], &speeds(&[118.0, 96.0]), For::Chat, &c);
-        assert_eq!(t, "What you have now is already the best of the 2 tried.\n  now   118 tokens a second   drafting off\n");
+        assert_eq!(t, "Your settings are already the fastest at this chat length.\n  now   118 tokens a second   drafting off\n");
     }
 
     /// Rule 1: other weights are never offered, however fast.
@@ -1223,61 +1250,114 @@ mod tests {
         let form = Held { form: Some("the head at 4 bits".into()), ..held(17_280, true) };
         let all = [cand(held(17_280, false)), cand(lower), cand(form)];
         let came = speeds(&[96.0, 300.0, 200.0]);
-        let c = choose(&all, &came, None, false);
+        let c = choose(&all, &came, false);
         assert_eq!((c.best, c.longer), (Some(0), None));
         let t = text(&all, &came, For::Chat, &c);
         let apart = t.split_once("Another quality (other weights):\n").unwrap().1;
         assert!(apart.lines().count() == 2 && apart.contains("hummingbird") && apart.contains("wren (the head at 4 bits)") && question(&c).is_none(), "{t}");
     }
 
-    /// Rule 2: neither the chat length that the person set nor 16,384 tokens that the setup in use has are given up for speed, nor places for people.
+    /// Rule 2: neither the chat length that the setup in use has, or that the person set, is given up for speed, nor are places for people.
     #[test]
     fn nothing_the_person_has_is_given_up() {
         let all = [cand(held(17_280, false)), cand(held(16_384, true)), cand(held(12_288, true))];
         let came = speeds(&[96.0, 118.0, 200.0]);
-        assert_eq!(choose(&all, &came, None, false).best, Some(1), "16,384 is enough");
-        assert_eq!(choose(&all, &came, Some(17_280), false).best, Some(0), "17,280 was set");
-        // (what is faster and gives something up has a number too, below the rest)
-        let c = choose(&all, &came, None, false);
-        assert_eq!((c.faster_but.clone(), question(&c).as_deref(), answer("2", &c)), (vec![2], Some("Use 1? [Y/n/2] "), Some(2)));
-        assert!(text(&all, &came, For::Chat, &c).contains("Faster, but:\n  2     200 tokens a second   drafting on, shorter chat (12,288)\n"));
+        assert_eq!(choose(&all, &came, false).best, Some(0), "a little shorter is shorter");
+        // (what is faster and gives something up has a number too, and an empty answer takes none of them)
+        let c = choose(&all, &came, false);
+        assert_eq!((c.faster_but.clone(), question(&c).as_deref()), (vec![2, 1], Some("Use one of them all the same? [N/1/2] ")));
+        assert_eq!(["", "1", "2"].map(|l| answer(l, &c)), [None, Some(2), Some(1)]);
+        let t = text(&all, &came, For::Chat, &c);
+        assert_eq!(
+            t,
+            "Your settings are already the fastest at this chat length.\n\
+             \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
+             Faster, but:\n\
+             \x20 1     200 tokens a second   drafting on, shorter chat (12,288)   108% faster, 71% of the chat length\n\
+             \x20 2     118 tokens a second   drafting on, shorter chat (16,384)   23% faster, 95% of the chat length\n"
+        );
         // (one that has less now keeps what it has)
         let small = [cand(held(8_192, false)), cand(held(4_096, true)), cand(held(8_192, true))];
-        assert_eq!(choose(&small, &speeds(&[50.0, 200.0, 60.0]), None, false).best, Some(2));
+        assert_eq!(choose(&small, &speeds(&[50.0, 200.0, 60.0]), false).best, Some(2));
         let places = [cand(Held { users: 8, ..held(17_280, false) }), cand(Held { users: 4, ..held(17_280, false) })];
-        assert_eq!(choose(&places, &speeds(&[96.0, 200.0]), None, false).best, Some(0));
+        let came = speeds(&[96.0, 200.0]);
+        let c = choose(&places, &came, false);
+        assert_eq!((c.best, c.changes()), (Some(0), false));
+        let t = text(&places, &came, For::Chat, &c);
+        assert!(t.starts_with("Nothing is faster that keeps all you have now.\n") && t.contains("108% faster, 4 people at once instead of 8\n"), "{t}");
+    }
+
+    /// The button on a coding agent's settings: half the chat for a little speed is not the one that is selected, nor called the best, and says what it costs. (`changes`: a screen has "Keep
+    /// them" first where it is false.)
+    #[test]
+    fn half_the_chat_is_not_the_best_for_a_little_speed() {
+        let of = |context, users| cand(Held { users, ..held(context, true) });
+        let all = [of(65_536, 2), of(32_768, 2), of(65_536, 4)];
+        let came = speeds(&[275.0, 311.0, 277.0]);
+        let c = choose(&all, &came, false);
+        assert_eq!((c.best, c.changes(), c.faster_but.clone(), answer("", &c)), (Some(0), false, vec![1], None));
+        let t = text(&all, &came, For::Code, &c);
+        assert!(t.starts_with("Your settings are already the fastest at this chat length.\n") && !t.contains("best"), "{t}");
+        assert!(t.ends_with("Faster, but:\n  1     311 tokens a second   shorter chat (32,768)                  13% faster, half the chat length\n"), "{t}");
+        let j = json("m", &all, &came, &c, ("a/x", &[(1, vec![("context", "32768".into())])]), &t);
+        assert!(j["changes"] == false && j["setups"][1]["gives_up"] == "chat", "{j}");
+        assert_eq!(j["choices"][0]["label"], "Use 1: shorter chat (32,768): 13% faster, half the chat length (sets context = 32768)");
+        // (what is faster and takes nothing away is the best, as before)
+        let free = [of(65_536, 2), of(32_768, 2), of(65_536, 4)];
+        let c = choose(&free, &speeds(&[275.0, 311.0, 350.0]), false);
+        assert_eq!((c.best, c.changes(), answer("", &c)), (Some(2), true, Some(2)));
+        let share = |context: usize| costs(&held(context, true), &held(65_536, true), (100.0, Some(100.0)));
+        assert_eq!(
+            [16_384, 49_152, 6_554].map(share),
+            ["as fast, a quarter of the chat length", "as fast, three quarters of the chat length", "as fast, 10% of the chat length"]
+        );
+        assert_eq!(costs(&held(65_536, true), &held(65_536, true), (80.0, Some(100.0))), "20% slower");
+        // (also above 16,384 tokens, and where nobody set a length: shorter is shorter)
+        let all = [of(40_960, 2), of(32_768, 2)];
+        let came = speeds(&[100.0, 300.0]);
+        let c = choose(&all, &came, false);
+        assert_eq!((c.best, c.faster_but.clone(), c.changes()), (Some(0), vec![1], false));
+        assert!(text(&all, &came, For::Code, &c).contains("Faster, but:\n  1     300 tokens a second   shorter chat (32,768)"));
+        // (one alone is meant by a yes; of several, none is)
+        assert_eq!(["y", "1", "", "n"].map(|l| answer(l, &c)), [Some(1), Some(1), None, None]);
+        let two = choose(&[of(65_536, 2), of(32_768, 2), of(16_384, 2)], &speeds(&[100.0, 200.0, 300.0]), false);
+        assert_eq!(["y", "yes", "", "1", "2"].map(|l| answer(l, &two)), [None, None, None, Some(2), Some(1)]);
+        // (the one in use that did not run: there is no best among those that take something away, and none is suggested)
+        let failed = [Came::Failed("it did not start".into()), Came::Speeds(vec![200.0, 201.0])];
+        let c = choose(&all, &failed, false);
+        assert_eq!((c.best, c.faster_but.clone(), c.changes(), answer("", &c)), (None, vec![1], false, None));
     }
 
     /// Rule 4: within 5%, or within what the rounds themselves were apart, is level: the longer chat, then what is in use.
     #[test]
     fn level_goes_to_the_longer_chat_then_to_what_is_in_use() {
         let all = [cand(held(17_280, true)), cand(held(17_280, false)), cand(held(31_040, false))];
-        assert_eq!(choose(&all, &speeds(&[100.0, 102.0, 99.0]), None, false).best, Some(2));
+        assert_eq!(choose(&all, &speeds(&[100.0, 102.0, 99.0]), false).best, Some(2));
         // (97 is not level with 104, and 100 is)
-        assert_eq!(choose(&all, &speeds(&[100.0, 104.0, 97.0]), None, false).best, Some(0));
-        assert_eq!(choose(&all[..2], &speeds(&[100.0, 104.0]), None, false).best, Some(0));
-        assert_eq!(choose(&all[..2], &speeds(&[100.0, 110.0]), None, false).best, Some(1));
+        assert_eq!(choose(&all, &speeds(&[100.0, 104.0, 97.0]), false).best, Some(0));
+        assert_eq!(choose(&all[..2], &speeds(&[100.0, 104.0]), false).best, Some(0));
+        assert_eq!(choose(&all[..2], &speeds(&[100.0, 110.0]), false).best, Some(1));
         // (rounds of 90 and 130 are no clear 10%)
         let loose = [Came::Speeds(vec![99.0, 101.0]), Came::Speeds(vec![90.0, 130.0])];
-        assert_eq!(choose(&all[..2], &loose, None, false).best, Some(0));
+        assert_eq!(choose(&all[..2], &loose, false).best, Some(0));
     }
 
     /// Nothing is offered of what was measured beside another program; a setup that failed is a line; the one in use that failed is not chosen.
     #[test]
     fn a_busy_card_offers_nothing_and_a_failure_is_a_line() {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
-        let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), None, true);
+        let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), true);
         assert!(!c.changes() && question(&c).is_none());
         assert!(text(&all, &speeds(&[96.0, 118.0, 97.0]), For::Chat, &c).contains("nothing is offered"));
         let mut came = speeds(&[96.0, 118.0, 97.0]);
         came[1] = Came::Failed("the graphics card ran out of memory".into());
-        let c = choose(&all, &came, None, false);
+        let c = choose(&all, &came, false);
         assert_eq!(c.best, Some(2));
         let t = text(&all, &came, For::Chat, &c);
         assert!(t.contains("Did not run: drafting on: the graphics card ran out of memory"), "{t}");
         came[0] = Came::Failed("it stopped".into());
-        assert_eq!(choose(&all, &came, None, false).best, Some(2));
-        assert_eq!(choose(&all, &[Came::Failed("a".into()), Came::Speeds(vec![]), Came::Speeds(vec![0.0])], None, false).best, None);
+        assert_eq!(choose(&all, &came, false).best, Some(2));
+        assert_eq!(choose(&all, &[Came::Failed("a".into()), Came::Speeds(vec![]), Came::Speeds(vec![0.0])], false).best, None);
     }
 
     /// A card on which a server takes 10 s to start and a visit 5: setup 1 fails as it starts, the others run at 100 and one more a place.
@@ -1346,7 +1426,7 @@ mod tests {
         let (mut said, four) = (vec![], cand(Held { users: 4, ..held(2000, true) }));
         run(&[cand(Held { users: 1, ..held(2000, true) }), four], 600.0, &mut fake(), &mut |l| said.push(l));
         assert!(said[0].contains("one person at a time") && !said[0].contains("drafting on"), "{said:?}");
-        let c = choose(&both[2..], &came, None, false);
+        let c = choose(&both[2..], &came, false);
         assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There is nothing to try against what you have now"));
         // (one that fails is not started again, and does not end the rest; the one after it starts its own server)
         let mut b = Fake { fails: Some(1), ..fake() };
@@ -1420,7 +1500,7 @@ mod tests {
         let mut b = Falls(vec![]);
         let (came, _) = run(&all, 600.0, &mut b, &mut |_| {});
         assert_eq!((b.0.join(", ").as_str(), &came[1]), ("on, off, on again, off again", &Came::Speeds(vec![75.0; 2])));
-        let c = choose(&all, &came, None, false);
+        let c = choose(&all, &came, false);
         let t = text(&all, &came, For::Chat, &c);
         assert!(c.best == Some(0) && t.contains("The timings were uneven: the same setup gave 58 and 84, so"), "{t}");
     }
@@ -1564,16 +1644,16 @@ mod tests {
     fn what_a_person_reads() {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false)), cand(Held { whole: false, ..held(12_288, true) })];
         let came = speeds(&[96.0, 118.0, 97.0, 130.0]);
-        let c = choose(&all, &came, None, false);
+        let c = choose(&all, &came, false);
         let t = text(&all, &came, For::Chat, &c);
         println!("{}\n{t}{}", before(4, "RTX 4090", 3.4), question(&c).unwrap());
         assert_eq!(
             t,
             "  1     118 tokens a second   drafting on                                                                 best at the same quality\n\
-             \x20 2      97 tokens a second   drafting off, longer chat (31,040)\n\
+             \x20 2      97 tokens a second   drafting off, longer chat (31,040)                                          as fast\n\
              \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
              Faster, but:\n\
-             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), a part of it in the computer's memory\n"
+             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), a part of it in the computer's memory   35% faster, 71% of the chat length\n"
         );
         assert_eq!(before(4, "RTX 4090", 3.4), "Trying 4 setups on your RTX 4090, about 4 minutes. Ctrl-C stops and changes nothing.");
         assert!(before(1, "x", 0.3).contains("less than a minute") && before(1, "x", 1.0).contains(", about a minute."));
