@@ -61,8 +61,15 @@ mkdir -p "$out"
 "$bun" "$here/page-licences.ts" "$src" "$out/licences.json"
 # (the channel of a release: without it the page shows what is there for its makers)
 export OPENCODE_RUNE_BUILD_CHANNEL=stable OPENCODE_RUNE_WINDOW_TITLE="Glyd Code" OPENCODE_RUNE_VERSION=${TAG#v}
+# (their list of the page's parts has each one's packed size where the command brotli is on the computer, and the build's name is made of that list: nothing reads the sizes, and
+# they are left out wherever it is built)
+export RUNE_SPLIT_SKIP_BROTLI=1
 CARGO_INCREMENTAL=0 pwsh -NoProfile -File scripts/web.ps1 -NoServe -Out "$out/web"
 "$bun" "$here/page-names.ts" --read "$out/web" "$src"
+if grep -qE '"brotli_bytes": *[0-9]' "$out/web/split-manifest.json"; then
+  echo "glyd code: the page's split-manifest.json has packed sizes in it, which a computer without the command brotli leaves out: its sum would hold on some computers alone" >&2
+  exit 1
+fi
 packed=$work/page-$(key).tar.gz
 # (build.sh packs each file anew: the page's own packed copies are left out)
 tar --format=ustar --sort=name --mtime="@$time" --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX -C "$out" --exclude='*.br' --exclude='*.map' --exclude=web/SHA256SUMS -cf - licences.json web | gzip -n > "$packed"
