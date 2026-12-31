@@ -10959,6 +10959,14 @@ pub mod sizing {
                 None => {
                     kv_layers = with(0);
                     (fitted, twice) = place(&kv_layers);
+                    // (a server holds that one in pools too where one GPU has the whole model, with a copy of its states at its prompt's end that a run makes none of, and with as many as fit of the pool of
+                    // copies that saves reading a prompt again, `SeqRoom::copies`: the context comes before those. Where it fits so, the plan is a server's, of as many of its users as have room)
+                    let whole = |cut: &Option<(Vec<usize>, Vec<i32>)>| matches!(cut, Some((c, d)) if c.is_empty() && d.len() == 1);
+                    if whole(&fitted.1) {
+                        kv_layers = with(seq.as_ref().map_or(0, |s| s.bare_bytes().saturating_sub(one_seq)));
+                        (fitted, twice) = place(&kv_layers);
+                        served = whole(&fitted.1);
+                    }
                 }
             }
         }
@@ -12226,6 +12234,8 @@ mod tests {
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
     /// matrices are with the stage that holds them (`sizing::Ends`).
+    /// Written anew 2026-12-31 for three served plans on the RTX 4080 SUPER that had one sequence as a run holds it, which a server's pools did not hold (`SeqRoom::copies`): Qwen3.5-9B's at penguin has the
+    /// copies of its states that fit, at the same context; GLM-5.3-Flash's at penguin and hummingbird hold three of the four users.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

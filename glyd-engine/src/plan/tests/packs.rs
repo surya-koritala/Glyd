@@ -57,7 +57,7 @@ fn the_newest_qwen_familys_packs_are_planned_on_16_and_24_gb_cards() {
 }
 
 /// A GPU of `gib` GiB free, numbered `ordinal`, in a computer of `host` bytes free.
-fn free_gpu(ordinal: i32, gib: u64, host: u64) -> Target {
+pub(super) fn free_gpu(ordinal: i32, gib: u64, host: u64) -> Target {
     Target {
         ordinal,
         name: format!("GPU of {gib} GiB"),
