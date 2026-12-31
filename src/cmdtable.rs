@@ -914,8 +914,8 @@ pub const CMDS: &[Cmd] = &[
         flags: &[],
         own: &[
             Flag::new("check", "", "ask whether TOOL will work (the tools of --write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it"),
-            Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
             Flag::new("disconnect", "", "take Glyd out of TOOL's settings file again: the file is given back as it was before --write, and where you have changed it since, only Glyd's lines go"),
+            Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
             Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
         ],
     },

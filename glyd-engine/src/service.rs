@@ -876,9 +876,14 @@ pub fn weights_in(dir: &Path) -> Vec<(PathBuf, u64)> {
     out
 }
 
-/// The weight files of `spec`'s model on this computer: those of its packed copy at its level where it has one (what its server loads), else those of
-/// its release in the Hub's cache `cache` (the newest snapshot's); files of a megabyte or more, each once, with their sizes.
+/// The weight files of `spec`'s model on this computer (`model_dir`); files of a megabyte or more, each once, with their sizes.
 pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u64)> {
+    model_dir(cache, packed, spec).map(|dir| weights_in(&dir)).unwrap_or_default()
+}
+
+/// The folder of `spec`'s model on this computer: that of its packed copy at its level where it has one (what its server loads), else that of its release in the Hub's cache `cache` (the
+/// newest snapshot's).
+fn model_dir(cache: &Path, packed: &Path, spec: &Spec) -> Option<PathBuf> {
     let key = model_key(spec.serve.as_deref().unwrap_or(&spec.arg));
     let (repo, level) = crate::levels::split_tag(key.split('@').next().unwrap_or(key));
     let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
@@ -886,14 +891,12 @@ pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         layout.is_some_and(|l| crate::levels::layout_of(store::layout_word(name.rsplit('-').next().unwrap_or(""))) == Some(l))
     });
-    if let Some(dir) = copy {
-        return weights_in(&dir);
+    if copy.is_some() {
+        return copy;
     }
     let snapshots = cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
-    let newest = std::fs::read_dir(&snapshots)
-        .ok()
-        .and_then(|rd| rd.flatten().filter(|e| e.path().is_dir()).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path()));
-    newest.map(|dir| weights_in(&dir)).unwrap_or_default()
+    let all = std::fs::read_dir(&snapshots).ok()?.flatten().filter(|e| e.path().is_dir());
+    all.max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path())
 }
 
 /// A model that sleeps (`Pool::with_sleep`): unloaded from the GPU, its weight files held in the computer's memory until it is asked for again.
@@ -3675,8 +3678,8 @@ impl Server {
         if self.pool.is_loaded(&spec.arg) {
             return None;
         }
-        let (file, _) = weight_files(&crate::hub::hub_cache(), &store::packed_root(), spec).into_iter().next()?;
-        crate::server::ollama::show_of_files(spec.serve.as_deref().unwrap_or(&spec.arg), &file)
+        let dir = model_dir(&crate::hub::hub_cache(), &store::packed_root(), spec)?;
+        crate::server::ollama::show_of_files(spec.serve.as_deref().unwrap_or(&spec.arg), &dir)
     }
 
     /// `POST /api/show` of a variant: its base's answer, with the variant's Modelfile, its parameters, its system prompt and its base as `parent_model`.

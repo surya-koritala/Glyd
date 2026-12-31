@@ -68,6 +68,11 @@ impl Whose {
         })
     }
 
+    /// The model that was worked on last. None: there was none yet.
+    pub(crate) fn last(self) -> Option<String> {
+        std::fs::read_to_string(self.last_in()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
     /// `model` is the one that the next command with no name opens on.
     pub(crate) fn remember(self, model: &str) {
         let _ = std::fs::write(self.last_in(), model);
