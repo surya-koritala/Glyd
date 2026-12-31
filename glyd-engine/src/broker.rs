@@ -8,12 +8,13 @@
 //! - `DELETE /v1/glyd/holders` with the POST's body: it holds it no longer.
 //!
 //! A pack is known by the SHA-256 of its list of pieces (`glyd.chunks.json`, src/chunks.rs), the list a reader holds each piece to: a holder that lies gives
-//! pieces that do not match, and is left. No page's script is answered. The broker, the servers that share and the machines that read have one key in common (`GLYD_WEIGHTS_KEY`), and
-//! without one the broker answers this computer alone. What it keeps is in its memory: after a restart the servers say it again within a minute.
+//! pieces that do not match, and is left. No page's script is answered. The broker, the servers that share and the machines that read have one key in common (`GLYD_WEIGHTS_KEY`), which
+//! each proves to the other and none sends (src/weights_key.rs); without one the broker answers this computer alone. What it keeps is in its memory: after a restart the servers say it again within a minute.
 
 use crate::args::Args;
 use crate::server::share::KEY;
 use crate::ui::{Done, Refusal, Ui};
+use crate::weights_key::{self, Asked, Asker, Fault, Gate, Key, Once, Seen, Unproved};
 use glyd_gpu::json::{self, Value};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
@@ -102,44 +103,88 @@ impl Read for Until {
     }
 }
 
-/// One connection: a request read whole within `PATIENCE`, answered, closed. `local`: the broker is on this computer's own address alone.
-fn serve_one(s: TcpStream, kept: &Mutex<Holders>, key: Option<&str>, local: bool) {
+/// What a broker goes by.
+struct Broker {
+    kept: Mutex<Holders>,
+    key: Option<Key>,
+    /// The addresses it was told are its own (`--weights-address`), and the requests that changed what it keeps.
+    told: Vec<String>,
+    once: Once,
+    /// It is on this computer's own address alone.
+    local: bool,
+}
+
+/// One connection: a request read whole within `PATIENCE`, answered, closed.
+fn serve_one(s: TcpStream, b: &Broker) {
+    let (kept, key) = (&b.kept, b.key.as_ref());
     s.set_write_timeout(Some(PATIENCE)).ok();
     let Ok(reads) = s.try_clone() else { return };
     let mut r = BufReader::new(Until(reads, Instant::now() + PATIENCE).take(80 << 10));
-    let (code, body) = match crate::server::read_head(&mut r) {
+    let (code, how, body) = match crate::server::read_head(&mut r) {
         Ok(None) => return,
-        Err((code, why)) => (code, said("error", &why)),
+        Err((code, why)) => (code, String::new(), said("error", &why)),
         Ok(Some(h)) => {
-            let (path, query) = h.target();
-            if let Some((code, why)) = h.refused(local) {
-                (code, said("error", &why))
-            } else if !h.has_key(key) {
-                (401, said("error", "the key is needed as `Authorization: Bearer <key>`"))
-            } else if path != PATH {
-                (404, said("error", "not found"))
-            } else if h.method() != "GET" && !h.is_json() {
-                (415, said("error", "the body is Content-Type: application/json"))
+            let bad = |code: u16, why: &str| (code, String::new(), said("error", why));
+            if let Some((code, why)) = h.refused(b.local) {
+                bad(code, &why)
             } else if h.chunked() {
-                (411, said("error", "the request's body needs a Content-Length"))
+                bad(411, "the request's body needs a Content-Length")
             } else if h.length() > BODY {
-                (413, said("error", "the request's body is too large"))
+                bad(413, "the request's body is too large")
             } else {
+                // (read before the key is looked at: the proof of it is over the body)
                 let mut body = vec![0u8; h.length()];
-                match r.read_exact(&mut body) {
-                    Err(_) => return,
-                    Ok(()) => kept.lock().unwrap_or_else(|e| e.into_inner()).answer(h.method(), query, &body, key.is_some(), Instant::now()),
+                if r.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let answer = || {
+                    let (path, query) = h.target();
+                    if path != PATH {
+                        (404, said("error", "not found"))
+                    } else if h.method() != "GET" && !h.is_json() {
+                        (415, said("error", "the body is Content-Type: application/json"))
+                    } else {
+                        kept.lock().unwrap_or_else(|e| e.into_inner()).answer(h.method(), query, &body, key.is_some(), Instant::now())
+                    }
+                };
+                match key.map(|k| h.gate(k, &body)) {
+                    Some(Gate::Out(code, how, why)) => (code, how, said("error", &why)),
+                    Some(Gate::In(pass)) => {
+                        let at = s.local_addr().ok();
+                        let (code, text) = match h.method() {
+                            // (a question put to another address may have been passed on by what is there; and one that changes what is kept does so once)
+                            _ if !weights_key::own(&pass.at, &b.told, at.map(|a| a.ip()), at.map_or(0, |a| a.port())) => (
+                                weights_key::ELSEWHERE,
+                                said("error", "this broker does not know the address it was asked at as its own (--weights-address says those it has)"),
+                            ),
+                            "GET" => answer(),
+                            _ => match b.once.first(&pass, weights_key::now()) {
+                                Some(true) => answer(),
+                                Some(false) => (409, said("error", "this request was made before, and changes nothing a second time")),
+                                None => (503, said("error", "too many requests in five minutes to tell this one from an earlier one")),
+                            },
+                        };
+                        (code, pass.header(code, "", Some(&crate::chunks::hash(text.as_bytes()))), text)
+                    }
+                    old_or_open => {
+                        if old_or_open.is_some() {
+                            weights_key::old_asks(s.peer_addr().ok().map(|a| a.ip()), "asks this broker");
+                        }
+                        let (code, text) = answer();
+                        (code, String::new(), text)
+                    }
                 }
             }
         }
     };
-    let _ = (&s).write_all(&crate::server::response_bytes(code, "application/json", "", body.as_bytes()));
+    let _ = (&s).write_all(&crate::server::response_bytes(code, "application/json", &how, body.as_bytes()));
 }
 
-/// The broker's loop on `l`: each connection on a thread of its own, `AT_ONCE` of them at most.
-fn listen(l: TcpListener, key: Option<String>) {
+/// The broker's loop on `l`: each connection on a thread of its own, `AT_ONCE` of them at most. `told`: `Broker`'s.
+fn listen(l: TcpListener, key: Option<String>, told: Vec<String>) {
     let local = l.local_addr().is_ok_and(|a| a.ip().is_loopback());
-    let (kept, now, key) = (Arc::new(Mutex::new(Holders::default())), Arc::new(AtomicUsize::new(0)), Arc::new(key));
+    let broker = Arc::new(Broker { kept: Mutex::default(), key: key.map(|k| Key::of(&k)), told, once: Once::default(), local });
+    let now = Arc::new(AtomicUsize::new(0));
     for s in l.incoming() {
         let Ok(s) = s else {
             std::thread::sleep(Duration::from_millis(50));
@@ -149,9 +194,9 @@ fn listen(l: TcpListener, key: Option<String>) {
             now.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (kept, mine, key) = (kept.clone(), now.clone(), key.clone());
+        let (broker, mine) = (broker.clone(), now.clone());
         let started = std::thread::Builder::new().name("glyd-broker".into()).spawn(move || {
-            serve_one(s, &kept, key.as_deref(), local);
+            serve_one(s, &broker);
             mine.fetch_sub(1, Ordering::SeqCst);
         });
         if started.is_err() {
@@ -160,7 +205,7 @@ fn listen(l: TcpListener, key: Option<String>) {
     }
 }
 
-/// `glyd broker [--host ADDRESS] [--port N]`.
+/// `glyd broker [--host ADDRESS] [--port N] [--weights-address URL[,URL...]]`.
 pub fn cmd(a: &Args) -> i32 {
     let mut ui = Ui::new();
     let run = || -> Done<()> {
@@ -169,11 +214,11 @@ pub fn cmd(a: &Args) -> i32 {
             None => PORT,
             Some(p) => p.parse().map_err(|_| Refusal::new(format!("--port {p}: not a port"), "Give a number from 1 to 65535"))?,
         };
-        let key = crate::server::share::key();
+        let (key, told) = (crate::server::share::key()?, crate::server::share::own_addresses(a)?);
         let local = host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|i| i.is_loopback());
         if !local && key.is_none() {
             return Err(Refusal::new(
-                format!("a broker on an address other computers reach needs a key in {KEY}: a reader sends that key to the servers it names"),
+                format!("a broker on an address other computers reach needs a key in {KEY}: a reader takes weights from the servers it names"),
                 format!("{KEY}=KEY glyd broker --host {host} (the servers that share and the machines that load are given the same)"),
             ));
         }
@@ -181,7 +226,7 @@ pub fn cmd(a: &Args) -> i32 {
             .map_err(|e| Refusal::new(format!("{host}:{port}: {e}"), "Give another --port or --host"))?;
         let at = l.local_addr().map_or(format!("{host}:{port}"), |a| a.to_string());
         println!("glyd broker: http://{at}{PATH} keeps which servers hold which pack, and no weights. Ctrl-C stops it.");
-        listen(l, key);
+        listen(l, key, told);
         Ok(())
     };
     match run() {
@@ -193,8 +238,8 @@ pub fn cmd(a: &Args) -> i32 {
     }
 }
 
-/// What goes to a broker, or comes from it: one request, with the key, its answer's body.
-fn ask(broker: &str, key: Option<&str>, method: &str, query: &str, body: Option<&str>) -> Result<Value, String> {
+/// What goes to a broker, or comes from it: one request, its answer's body, and whether the two proved the key to each other: not to one that asks for none.
+fn ask(broker: &str, key: Option<&Asker>, method: &str, query: &str, body: Option<&str>) -> Result<(Value, bool), String> {
     let url = format!("{}{PATH}{query}", broker.trim_end_matches('/'));
     if let Some(by) = crate::net::offline() {
         return Err(format!("offline ({by})"));
@@ -203,23 +248,36 @@ fn ask(broker: &str, key: Option<&str>, method: &str, query: &str, body: Option<
     let client = crate::net::Client::new(|b| {
         b.http_status_as_error(false).max_redirects(0).timeout_connect(Some(Duration::from_secs(5))).timeout_global(Some(Duration::from_secs(20)))
     });
-    // (never in plain http through a proxy, which would read it)
-    let auth = key.filter(|_| via.is_none() || url.starts_with("https://")).map(|k| format!("Bearer {k}"));
     let agent = client.agent(via.as_ref());
-    let got = match body {
+    let send = |auth: Option<&str>| match body {
         None => {
             let r = agent.get(&url);
-            auth.iter().fold(r, |r, a| r.header("Authorization", a)).call()
+            auth.iter().fold(r, |r, a| r.header("Authorization", *a)).call()
         }
         Some(b) => {
             let r = if method == "DELETE" { agent.delete(&url).force_send_body() } else { agent.post(&url) };
-            auth.iter().fold(r, |r, a| r.header("Authorization", a)).header("Content-Type", "application/json").send(b)
+            auth.iter().fold(r, |r, a| r.header("Authorization", *a)).header("Content-Type", "application/json").send(b)
         }
     };
-    let mut r = got.map_err(|e| crate::net::why(&e, &url, via.as_ref()).to_string())?;
+    let failed = |e: ureq::Error| crate::net::why(&e, &url, via.as_ref()).to_string();
+    let target = format!("{PATH}{query}");
+    let asked = Asked { method, target: &target, range: "", body: body.unwrap_or("").as_bytes() };
+    let (mut r, sent) = match key.map(|k| k.ask(&url, &asked, send, Seen::of)) {
+        Some(Ok((r, sent))) => (r, Some(sent)),
+        // (it asks for no key: what it says is what anyone may have told it)
+        None | Some(Err(Fault::Key(Unproved::Open))) => (send(None).map_err(failed)?, None),
+        Some(Err(Fault::Key(e))) => return Err(e.words(broker)),
+        Some(Err(Fault::Sent(e))) => return Err(failed(e)),
+    };
     let text = r.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|e| e.to_string())?;
+    if let Some(sent) = &sent {
+        let held = sent.proved(&Seen::of(&r)).map_err(|e| e.words(broker))?;
+        if held != Some(crate::chunks::hash(text.as_bytes())) {
+            return Err(Unproved::Changed.words(broker));
+        }
+    }
     match (r.status().as_u16(), json::parse(&text)) {
-        (200, Ok(v)) => Ok(v),
+        (200, Ok(v)) => Ok((v, sent.is_some())),
         (code, v) => Err(format!(
             "the broker answered {code}{}",
             v.ok().and_then(|v| v.get("error").and_then(Value::as_str).map(|e| format!(": {e}"))).unwrap_or_default()
@@ -227,12 +285,12 @@ fn ask(broker: &str, key: Option<&str>, method: &str, query: &str, body: Option<
     }
 }
 
-/// The servers that hold `pack`, as the broker at `broker` has them, and whether it asked for the key: the key goes to none that a broker anyone can write to named.
+/// The servers that hold `pack`, as the broker at `broker` has them, and whether it proved the key: none that a broker anyone can write to named is asked with a proof of it.
 pub fn holders(broker: &str, key: Option<&str>, pack: &str) -> Result<(Vec<String>, bool), String> {
-    let v = ask(broker, key, "GET", &format!("?pack={pack}"), None)?;
+    let (v, proved) = ask(broker, key.map(Asker::new).as_ref(), "GET", &format!("?pack={pack}"), None)?;
     let all = v.get("holders").and_then(Value::as_array).ok_or("the broker's answer has no holders")?;
     let all = all.iter().filter_map(Value::as_str).filter(|a| is_address(a)).take(NAMED).map(str::to_string).collect();
-    Ok((all, v.get("keyed").and_then(Value::as_bool).unwrap_or(false)))
+    Ok((all, proved && v.get("keyed").and_then(Value::as_bool).unwrap_or(false)))
 }
 
 fn word(pack: &str, address: &str) -> String {
@@ -244,10 +302,11 @@ fn word(pack: &str, address: &str) -> String {
 /// and said once.
 pub fn register(broker: String, key: Option<String>, pack: String, address: String) {
     let body = word(&pack, &address);
+    let key = key.map(|k| Asker::new(&k));
     let run = move || {
         let mut told = false;
         loop {
-            match ask(&broker, key.as_deref(), "POST", "", Some(&body)) {
+            match ask(&broker, key.as_ref(), "POST", "", Some(&body)) {
                 Ok(_) => {
                     if told {
                         eprintln!("glyd: the broker at {broker} answers again");
@@ -274,16 +333,21 @@ pub(crate) mod tests {
 
     /// A broker on a port of this computer, for the tests of what asks it.
     pub(crate) fn started(key: Option<&str>) -> String {
+        told(key, &[])
+    }
+
+    /// The same, with `own` as the addresses it is told are its own.
+    fn told(key: Option<&str>, own: &[&str]) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = format!("http://{}", l.local_addr().unwrap());
-        let key = key.map(str::to_string);
-        std::thread::spawn(move || listen(l, key));
+        let (key, own) = (key.map(str::to_string), own.iter().map(|a| a.to_string()).collect());
+        std::thread::spawn(move || listen(l, key, own));
         at
     }
 
     /// The broker is told that the server at `address` holds `pack`.
     pub(crate) fn tell(broker: &str, key: Option<&str>, pack: &str, address: &str) {
-        ask(broker, key, "POST", "", Some(&word(pack, address))).unwrap();
+        ask(broker, key.map(Asker::new).as_ref(), "POST", "", Some(&word(pack, address))).unwrap();
     }
 
     /// What a server says holds for its time, is said again, and is taken back; one pack's servers are not another's.
@@ -327,9 +391,10 @@ pub(crate) mod tests {
         let nine = word(&pack, "http://10.0.0.9:1");
         for (at, key, keyed) in [(&open, None, false), (&shut, Some("k"), true)] {
             assert_eq!(holders(at, key, &pack), Ok((vec![], keyed)));
-            ask(at, key, "POST", "", Some(&nine)).unwrap();
+            let asker = key.map(Asker::new);
+            ask(at, asker.as_ref(), "POST", "", Some(&nine)).unwrap();
             assert_eq!(holders(at, key, &pack), Ok((vec!["http://10.0.0.9:1".to_string()], keyed)));
-            ask(at, key, "DELETE", "", Some(&nine)).unwrap();
+            ask(at, asker.as_ref(), "DELETE", "", Some(&nine)).unwrap();
             assert_eq!(holders(at, key, &pack), Ok((vec![], keyed)));
         }
         assert!(holders(&shut, None, &pack).is_err_and(|e| e.contains("401")) && holders(&shut, Some("x"), &pack).is_err());
@@ -349,5 +414,83 @@ pub(crate) mod tests {
         assert_eq!(send(&format!("Host: {host}\r\nContent-Type: text/plain\r\n")), "415");
         assert_eq!(holders(&open, None, &pack), Ok((vec![], false)));
         assert_eq!(send(&format!("Host: {host}\r\n{json}")), "200");
+    }
+
+    const KEY: &str = "the key of the weights of the broker's tests";
+
+    fn port_of(at: &str) -> u16 {
+        at.rsplit_once(':').unwrap().1.parse().unwrap()
+    }
+
+    /// What stands between the two and names another server is not believed. One that names its own and asks for no key is, as anyone may be: none that it names is asked with a proof.
+    #[test]
+    fn a_list_that_was_changed_on_the_way_is_not_believed() {
+        use crate::server::share::tests::between;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = format!("http://{}", l.local_addr().unwrap());
+        let (at, pack) = (told(Some(KEY), &[&front]), "d".repeat(64));
+        tell(&at, Some(KEY), &pack, "http://10.0.0.9:1");
+        let other = |_: &str, a: Vec<u8>| String::from_utf8_lossy(&a).replace("10.0.0.9", "10.0.0.8").into_bytes();
+        between(l, vec![port_of(&at)], |q| q, other);
+        assert_eq!(holders(&at, Some(KEY), &pack), Ok((vec!["http://10.0.0.9:1".to_string()], true)));
+        assert!(holders(&front, Some(KEY), &pack).is_err_and(|e| e.contains("changed on the way") && e.contains(&front)));
+        let open = started(None);
+        tell(&open, None, &pack, "http://10.0.0.8:1");
+        assert_eq!(holders(&open, Some(KEY), &pack), Ok((vec!["http://10.0.0.8:1".to_string()], false)));
+        // (and one that says it asks for the key, and did not)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let says = between(l, vec![port_of(&open)], |q| q, |_, a| String::from_utf8_lossy(&a).replace(r#""keyed":false"#, r#""keyed":true "#).into_bytes());
+        assert_eq!(holders(&says, None, &pack), Ok((vec!["http://10.0.0.8:1".to_string()], false)));
+        assert_eq!(holders(&says, Some(KEY), &pack), Ok((vec!["http://10.0.0.8:1".to_string()], false)));
+    }
+
+    /// A broker answers for its own addresses alone, as a server that shares does: the one its connection has, and those it was told.
+    #[test]
+    fn a_broker_answers_for_its_own_addresses_alone() {
+        use crate::server::share::tests::between;
+        let pack = "e".repeat(64);
+        let front = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = format!("http://{}", l.local_addr().unwrap());
+            (l, at)
+        };
+        let (l, passes) = front();
+        let at = started(Some(KEY));
+        between(l, vec![port_of(&at)], |q| q, |_, a| a);
+        let e = holders(&passes, Some(KEY), &pack).unwrap_err();
+        assert!(e.contains(&format!("--weights-address {passes},")), "{e}");
+        let asker = Asker::new(KEY);
+        assert!(ask(&passes, Some(&asker), "POST", "", Some(&word(&pack, "http://10.0.0.9:1"))).is_err());
+        assert_eq!(holders(&at, Some(KEY), &pack), Ok((vec![], true)));
+        let (l, own) = front();
+        between(l, vec![port_of(&told(Some(KEY), &["http://broker.test:11435", &own]))], |q| q, |_, a| a);
+        assert_eq!(holders(&own, Some(KEY), &pack), Ok((vec![], true)));
+    }
+
+    /// Who heard a request that changes what a broker keeps and makes it again changes nothing: a server that has gone is not named again, and one that is there is not taken away.
+    #[test]
+    fn a_request_that_is_made_again_changes_nothing() {
+        use crate::server::share::tests::said;
+        let (at, pack) = (started(Some(KEY)), "f".repeat(64));
+        let (host, nine) = (at.strip_prefix("http://").unwrap(), word(&pack, "http://10.0.0.9:1"));
+        let there = || holders(&at, Some(KEY), &pack).unwrap().0.len();
+        let request = |method: &str, auth: &str| {
+            let len = nine.len();
+            format!(
+                "{method} {PATH} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAuthorization: {auth}\r\nContent-Length: {len}\r\n\r\n{nine}"
+            )
+        };
+        let made = |method: &str| {
+            let asks = said(port_of(&at), &request(method, "none"));
+            let number = asks.split("number=\"").nth(1).unwrap().split('"').next().unwrap();
+            request(method, &weights_key::tests::proof_for(KEY, host, number, method, PATH, nine.as_bytes()))
+        };
+        let answer = |text: &str| said(port_of(&at), text).split(' ').nth(1).unwrap().to_string();
+        let (post, delete) = (made("POST"), made("DELETE"));
+        assert_eq!((answer(&post).as_str(), there()), ("200", 1));
+        assert_eq!((answer(&delete).as_str(), there()), ("200", 0));
+        assert_eq!((answer(&post).as_str(), there()), ("409", 0), "it is not named again");
+        tell(&at, Some(KEY), &pack, "http://10.0.0.9:1");
+        assert_eq!((answer(&delete).as_str(), there()), ("409", 1), "it is not taken away");
     }
 }
