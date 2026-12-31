@@ -28,6 +28,16 @@ pub fn count(bytes: usize) -> usize {
     count_of(bytes, mb)
 }
 
+/// The copies the pool holds where `most` are wanted and `room` fit: 0 (no pool) where that is fewer than are worth one.
+pub(crate) fn fewer(most: usize, room: u64) -> usize {
+    let n = most.min(usize::try_from(room).unwrap_or(usize::MAX));
+    if n < LEAST {
+        0
+    } else {
+        n
+    }
+}
+
 fn count_of(bytes: usize, mb: usize) -> usize {
     if bytes == 0 {
         return 0;
@@ -181,6 +191,13 @@ pub(crate) fn hit(keys: &[u128], every: usize, block: usize, kept: impl Fn(usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a plan has room for fewer copies the pool has as many as fit, and none under two.
+    #[test]
+    fn a_pool_with_less_room_has_fewer_copies_and_none_under_two() {
+        assert_eq!([0, 1, 2, 9, 16, 40].map(|room| fewer(16, room)), [0, 0, 2, 9, 16, 16]);
+        assert_eq!((fewer(0, 9), fewer(5, u64::MAX)), (0, 5));
+    }
 
     /// The pool takes the budget's worth of copies, at most 16, and none where fewer than 2 fit or the model has no state.
     #[test]
