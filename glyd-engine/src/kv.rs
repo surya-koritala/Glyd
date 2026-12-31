@@ -74,8 +74,8 @@ pub fn block_hash(parent: u128, toks: &[u32]) -> u128 {
 }
 
 /// The name a scope's chains begin with: `block_hash`'s construction over the label "glyd-kv-1" and the scope's key (8 bytes little-endian; a request's `cache_salt` as the
-/// server keys it, 0 for none), so no block of one scope has a name of another's. What else must keep two requests' blocks apart (an adapter, an image's bytes) is to be
-/// hashed in here, or with the block it is in.
+/// server keys it, 0 for none), so no block of one scope has a name of another's. An adapter is hashed into the scope (`sched::adapter_scope`), an image into the
+/// blocks that hold its tokens (`block_hash_at`).
 pub fn block_root(scope: u64) -> u128 {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -85,16 +85,63 @@ pub fn block_root(scope: u64) -> u128 {
     u128::from_le_bytes(d[..16].try_into().expect("16 bytes"))
 }
 
-/// The names of the full blocks `tokens` begins with, in the scope whose chains begin at `root` (`block_root`).
-pub fn block_names(root: u128, tokens: &[u32]) -> Vec<u128> {
-    let mut prev = root;
+/// A run of a prompt's tokens that stand for more than their ids say: an image's, whose tokens are all the image token, or a clip's (`vision::Image::runs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// The run's first token in the prompt, and its length.
+    pub at: usize,
+    pub n: usize,
+    /// The SHA-256 of what is shown there: the image's bytes and how they are read (`vision::Image::key`).
+    pub key: [u8; 32],
+    /// Which run of its image it is.
+    pub run: u32,
+}
+
+/// The name of the block that is the tokens `toks` from `at` on: `block_hash`'s, and where it holds tokens of `shown`, with what each of those is: its key, its run
+/// (4 bytes little-endian) and where it begins from the block's first token on (8 bytes little-endian, below 0 where it began before). So a block is told apart from
+/// one with another image in that place, as every block after it is by its parent's name, and those before it are named as if there were none.
+pub fn block_hash_at(parent: u128, at: usize, toks: &[u32], shown: &[Shown]) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut here = shown.iter().take_while(|s| s.at < at + toks.len()).filter(|s| s.at + s.n > at).peekable();
+    if here.peek().is_none() {
+        return block_hash(parent, toks);
+    }
+    let mut h = Sha256::new();
+    h.update(parent.to_le_bytes());
+    for t in toks {
+        h.update(t.to_le_bytes());
+    }
+    for s in here {
+        h.update(b"shown");
+        h.update(s.key);
+        h.update(s.run.to_le_bytes());
+        h.update((s.at as i64 - at as i64).to_le_bytes());
+    }
+    let d: [u8; 32] = h.finalize().into();
+    u128::from_le_bytes(d[..16].try_into().expect("16 bytes"))
+}
+
+/// The names of the full blocks `tokens` begins with, in the scope whose chains begin at `root` (`block_root`); `shown`: what its tokens show beside their ids, in the
+/// order of their places (none: a text).
+pub fn block_names(root: u128, tokens: &[u32], shown: &[Shown]) -> Vec<u128> {
+    let (mut prev, mut past) = (root, 0);
     tokens
         .chunks_exact(PAGE)
-        .map(|c| {
-            prev = block_hash(prev, c);
+        .enumerate()
+        .map(|(b, c)| {
+            while shown.get(past).is_some_and(|s| s.at + s.n <= b * PAGE) {
+                past += 1;
+            }
+            prev = block_hash_at(prev, b * PAGE, c, &shown[past..]);
             prev
         })
         .collect()
+}
+
+/// The first token from which on two prompts of the same tokens may show different things (`usize::MAX`: they show the same).
+pub fn shown_apart(a: &[Shown], b: &[Shown]) -> usize {
+    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    a[same..].first().into_iter().chain(b[same..].first()).map(|s| s.at).min().unwrap_or(usize::MAX)
 }
 
 /// The pages of the cache lent to sequences: a free list, the number of holders of every page, and the full pages of sequences that have ended kept by what their tokens were (a chain of keys), so a
@@ -288,6 +335,44 @@ impl Pager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block's name says what is shown in it: which image, which run of it and where it begins; the blocks before the first image are a text's, and every block after one is told apart by it.
+    #[test]
+    fn a_block_is_named_by_what_it_shows() {
+        let toks: Vec<u32> = (0..96).collect();
+        let shown = |at: usize, n: usize, key: u8, run: u32| Shown { at, n, key: [key; 32], run };
+        let names = |of: &[Shown]| block_names(block_root(3), &toks, of);
+        // (how many blocks two prompts of the same tokens have in common, and none after one they do not)
+        let same = |a: &[Shown], b: &[Shown]| {
+            let (a, b) = (names(a), names(b));
+            let n = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            assert!(a[n..].iter().all(|x| !b.contains(x)), "a block found after one that is not");
+            n
+        };
+        let text = names(&[]);
+        assert_eq!(text, block_names(block_root(3), &toks, &[shown(96, 5, 1, 0)]), "an image past them changes nothing");
+        assert_eq!(text[0], block_hash(block_root(3), &toks[..16]));
+        let one = [shown(20, 6, 1, 0)];
+        assert_eq!((same(&one, &[]), same(&one, &one)), (1, 6));
+        for (other, what) in [(shown(20, 6, 2, 0), "another image"), (shown(20, 6, 1, 1), "another run of it"), (shown(21, 6, 1, 0), "a place further on")] {
+            assert_eq!(same(&one, &[other]), 1, "{what}");
+        }
+        // over a block's end and over a whole block: told apart in each, not in the first alone
+        let long = [shown(30, 40, 1, 0)];
+        assert_eq!(same(&long, &[shown(30, 40, 2, 0)]), 1);
+        let from = |parent, at: usize, of: &[Shown]| block_hash_at(parent, at, &toks[at..at + 16], of);
+        for at in [16, 32, 48, 64] {
+            assert_ne!(from(9, at, &long), from(9, at, &[shown(30, 40, 2, 0)]), "the block at {at}");
+            assert_ne!(from(9, at, &long), from(9, at, &[shown(29, 40, 1, 0)]), "the block at {at}, the image a place before");
+        }
+        assert_eq!(from(9, 80, &long), block_hash(9, &toks[80..96]));
+        // two in a block: both, and which is where
+        let two = |a: u8, b: u8| [shown(33, 3, a, 0), shown(40, 3, b, 0)];
+        assert_eq!((same(&two(1, 2), &two(1, 3)), same(&two(1, 2), &two(2, 1)), same(&two(1, 2), &two(1, 2))), (2, 2, 6));
+        assert_eq!((shown_apart(&two(1, 2), &two(1, 3)), shown_apart(&two(1, 2), &two(1, 2)[..1]), shown_apart(&one, &one)), (40, 40, usize::MAX));
+        // all of them before the first token: nothing in common with any other
+        assert_eq!(same(&[shown(0, 1, 7, u32::MAX), one[0].clone()], &one), 0);
+    }
 
     /// A scope's pages are its own: tokens another scope published are not found, by no scope's lookup but its own, though they are the same tokens.
     #[test]

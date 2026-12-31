@@ -13889,8 +13889,10 @@ pub(crate) mod tests {
                 }
                 assert!(names.len() >= full, "{name}: {} blocks stored of the prompt's {full}", names.len());
                 assert_eq!(&tokens[..full * crate::kv::PAGE], &ids[..full * crate::kv::PAGE], "{name}: the tokens the engine ran");
-                let want: Vec<String> =
-                    crate::kv::block_names(crate::kv::block_root(salt_of(&json::parse(&body).unwrap())), &ids).iter().map(|k| format!("{k:032x}")).collect();
+                let want: Vec<String> = crate::kv::block_names(crate::kv::block_root(salt_of(&json::parse(&body).unwrap())), &ids, &[])
+                    .iter()
+                    .map(|k| format!("{k:032x}"))
+                    .collect();
                 assert_eq!((want.len(), &names[..full]), (full, &want[..]), "{name}: the blocks' names");
             }
             let _ = std::fs::remove_dir_all(&dir);

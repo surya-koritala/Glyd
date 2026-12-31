@@ -2432,6 +2432,10 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   ids (the earlier block's 16 digest bytes as they came, then each id as 4 bytes, little-endian), the 16 bytes read as a little-endian 128-bit number and written
   as 32 digits, so the digits are the digest's bytes in reverse (`kv::block_hash`). A request's chain begins at its scope's root (`cache_salt`):
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
+- A block that holds an image's (or a clip's) tokens has more in its hash, after its ids, for each run of them: the text `shown`, the 32 bytes of the image's key (SHA-256 of its bytes and of how
+  they are read), the run's number in its image as 4 bytes and where it begins, from the block's first token on, as 8 bytes (signed), little-endian (`kv::block_hash_at`). The blocks before a
+  prompt's first image are named as a text's, so they are found by any prompt that begins with them; those from it on are found by a prompt with the same image in the same place. (A model that
+  reads its images as pages has all of a prompt's images in its first block: there a token's place turns on the pages after it.)
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
   says some after `after` are not. The first batch of that answer then has the number of the last one let go and says all that the cache held after it:
   `cleared`, then every block, each after the one before it in its sequence. So a reader that applies what it is given holds what the cache holds, from
@@ -2445,9 +2449,9 @@ three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM
 `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
 indexer that reads vLLM's KV events (llm-d's, Dynamo's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
-vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block of a request with images, a `cache_salt` or an adapter is told by its
-hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of such a request, and one that
-matches by `token_ids` must not take its blocks for a plain request's.
+vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block from a request's first image on, and every block of one with a `cache_salt` or an adapter, is told by its
+hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of those, and one that
+matches by `token_ids` must not take them for a plain request's.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
 with a msgspec decoder of vLLM's shapes.
@@ -2495,7 +2499,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
   tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
   longer than any of them was away gets a place only once in 32 requests, and nothing is copied for one without a place.
-- A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- A block is found only in its scope (`cache_salt`): its name hashes the scope's root. One that shows part of an image is found only under that image, and so is every block after it.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks

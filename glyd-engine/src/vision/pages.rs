@@ -388,15 +388,15 @@ impl Prep {
         if page.tiles() > 1 {
             take(&sized(side, side), side, 0, 0);
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, side, cut.least, cut.most, cut.dense.map(|d| d.most), "page").hash(&mut k);
         Ok(Image {
             gh: page.tiles() * g,
             gw: g,
             patches,
             merge: 1,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,
