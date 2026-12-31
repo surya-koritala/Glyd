@@ -435,7 +435,7 @@ exports.add = (ctx, current, moved, plain) => {
                 { key: "glyd-held-list", title: held.size ? I18n.T("held.title", { size: held.size }) : I18n.T("held.none") },
                 held.data.map((one, at) =>
                     ui.settingsRow(
-                        { key: `held-${one.id}`, id: at === 0 ? "glyd-held" : undefined, title: named(one), description: [one.id, one.own ? I18n.T("held.own", { from: one.from }) : one.size, state(one)].filter(Boolean).join(" \u00b7 ") },
+                        { key: `held-${one.id}`, id: at === 0 ? "glyd-held" : `held-${one.id}`, title: named(one), description: [one.id, one.own ? I18n.T("held.own", { from: one.from }) : one.size, state(one)].filter(Boolean).join(" \u00b7 ") },
                         ui.button({ key: `held-${one.id}-do`, text: I18n.T("held.do"), label: `${named(one)}: ${I18n.T("held.do")}`, variant: "neutral", size: "small", onPress: () => task.spawn(() => tend(one)) }),
                     ),
                 ),
@@ -447,20 +447,27 @@ exports.add = (ctx, current, moved, plain) => {
         ]);
     }
 
+    // How far a download is, where there is one.
+    function way(mine) {
+        const words = {
+            running: () => (mine.all ? I18n.T("more.come", { here: gigabytes(mine.here), all: gigabytes(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
+            stopped: () => I18n.T("more.stopped"),
+            failed: () => mine.trouble,
+            done: () => I18n.T("more.done"),
+        };
+        return words[mine.state]();
+    }
+
+    // The models that can be downloaded, a row each. What stands in the way, or that Glyd still looks, is a row too.
     function downloads() {
+        const none = (words, control) => ui.settingsRow({ key: "get-none", id: "get-none", title: words }, control);
         if (offered == null) {
             task.spawn(offers);
-            return ui.row({ key: "glyd-more-models", gap: 8, align: "center" }, [ui.loader({ size: 14 }), ui.text(I18n.T("more.looking"), TEXT)]);
+            return [none(I18n.T("more.looking"), ui.loader({ size: 14 }))];
         }
-        const way = offered.download;
-        const rows = offered.models.map((one, at) => {
-            const mine = way != null && way.model === one.id ? way : null;
-            const words = {
-                running: () => (mine.all ? I18n.T("more.come", { here: gigabytes(mine.here), all: gigabytes(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
-                stopped: () => I18n.T("more.stopped"),
-                failed: () => mine.trouble,
-                done: () => I18n.T("more.done"),
-            };
+        const now = offered.download;
+        const rows = offered.models.map((one) => {
+            const mine = now != null && now.model === one.id ? now : null;
             const about = `${one.id} \u00b7 ${I18n.T("more.facts", { size: one.size, takes: one.takes, runs: one.runs })}`;
             const control =
                 mine != null && mine.state === "running"
@@ -472,17 +479,17 @@ exports.add = (ctx, current, moved, plain) => {
                             text: I18n.T(mine != null ? "more.again" : "more.get"),
                             variant: "neutral",
                             size: "small",
-                            disabled: way != null && way.state === "running",
+                            disabled: now != null && now.state === "running",
                             onPress: () => task.spawn(() => get(one)),
                         });
-            return ui.settingsRow({ key: `get-${one.id}`, id: at === 0 ? "glyd-get" : undefined, title: one.title || one.id, description: mine != null ? words[mine.state]() : about }, control);
+            return ui.settingsRow({ key: `get-${one.id}`, id: `get-${one.id}`, title: one.title || one.id, description: mine != null ? way(mine) : about }, control);
         });
-        // (a look that stood in the way is begun again when the page is opened anew)
-        const none = offered.looking ? I18n.T("more.looking") : offered.why ? I18n.T("more.none", { why: offered.why }) : rows.length === 0 ? I18n.T("more.all") : "";
-        return ui.col({ key: "glyd-more-models", w: "full", gap: 8 }, [
-            rows.length > 0 ? ui.settingsList({ key: "glyd-more-list", title: I18n.T("more.title") }, rows) : null,
-            none ? ui.text(none, Object.assign({ key: "none" }, TEXT)) : null,
-        ].filter(Boolean));
+        if (offered.looking) {
+            rows.push(none(I18n.T("more.looking"), ui.loader({ size: 14 })));
+        } else if (offered.why || rows.length === 0) {
+            rows.push(none(offered.why ? I18n.T("more.none", { why: offered.why }) : I18n.T("more.all"), null));
+        }
+        return rows;
     }
     const gigabytes = (bytes) => (bytes / 1e9).toFixed(1);
 
@@ -510,21 +517,40 @@ exports.add = (ctx, current, moved, plain) => {
             }),
         );
 
-    const list = (part, before = [], after = []) =>
-        ui.settingsList(
-            { key: `glyd-${part.id}`, title: part.title },
-            before.concat(part.rows.map((row) =>
-                ui.settingsRow(
-                    {
-                        key: `${part.id}.${row.key}`,
-                        id: anchor(part, row),
-                        title: row.title,
-                        description: [row.text, row.held || over(row), row.key === "context" ? fits : "", row.source === "default" ? "" : I18n.T("settings.source", { source: row.source, usual: row.default }), row.flag ? `(${row.flag})` : ""].filter(Boolean).join(" "),
-                    },
-                    control(row),
-                ),
-            ), after),
+    const lines = (part) =>
+        part.rows.map((row) =>
+            ui.settingsRow(
+                {
+                    key: `${part.id}.${row.key}`,
+                    id: anchor(part, row),
+                    title: row.title,
+                    description: [row.text, row.held || over(row), row.key === "context" ? fits : "", row.source === "default" ? "" : I18n.T("settings.source", { source: row.source, usual: row.default }), row.flag ? `(${row.flag})` : ""].filter(Boolean).join(" "),
+                },
+                control(row),
+            ),
         );
+
+    // A group: a line on what is in it with the button that opens it, and its rows below that once it is open. `shown`: a search or a button leads to it or into it, which opens
+    // it until it is closed again.
+    function group(one, target, shown) {
+        const leads = shown && target !== closed;
+        const open = opened.has(one.id) || leads;
+        const toggle = () => {
+            if (open) {
+                opened.delete(one.id);
+                closed = leads ? target : closed;
+            } else {
+                opened.add(one.id);
+                closed = "";
+            }
+            changed.Fire();
+        };
+        const label = I18n.T(open ? "settings.hide" : "settings.show");
+        return ui.settingsList({ key: `glyd-group-${one.id}` }, [
+            ui.settingsRow({ key: "head", id: one.anchor, title: one.title, description: one.text }, ui.button({ key: `${one.id}-open`, text: label, label: `${one.title}: ${label}`, variant: "neutral", size: "small", onPress: toggle })),
+            ...(open ? one.rows() : []),
+        ]);
+    }
 
     // `target`: the row that a search shows; one under More opens that, until it is closed again.
     function page(target) {
@@ -549,40 +575,20 @@ exports.add = (ctx, current, moved, plain) => {
             );
         }
         const few = now.parts.find((part) => part.first) || { id: "first", title: undefined, rows: [] };
-        rows.push(list(few, first(), [speed()]));
+        rows.push(ui.settingsList({ key: "glyd-first", title: few.title }, first().concat(lines(few), [speed()])));
         rows.push(mine());
-        rows.push(downloads());
+        const coming = offered != null && offered.download != null && offered.download.state !== "done" ? offered.download : null;
+        const more = { id: "get", anchor: "glyd-get", title: I18n.T("more.title"), text: coming != null ? `${coming.model}: ${way(coming)}` : I18n.T("more.text"), rows: downloads };
+        rows.push(group(more, target, target === "glyd-get"));
         rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));
-        for (const part of now.parts) {
-            if (part.first || part.rows.length === 0) {
-                continue;
-            }
-            const shown = target != null && target !== closed && part.rows.some((row) => anchor(part, row) === target);
-            const open = opened.has(part.id) || shown;
-            const set = part.rows.filter((row) => row.source !== "default").length;
-            rows.push(
-                ui.collapsible(
-                    {
-                        key: `glyd-group-${part.id}`,
-                        title: set > 0 ? `${part.title} \u00b7 ${I18n.T("settings.set", { count: set })}` : part.title,
-                        open,
-                        arrow: "after-title",
-                        ghost: true,
-                        onToggle: () => {
-                            if (open) {
-                                opened.delete(part.id);
-                                closed = shown ? target : closed;
-                            } else {
-                                opened.add(part.id);
-                                closed = "";
-                            }
-                            changed.Fire();
-                        },
-                    },
-                    open ? [part.text ? ui.text(part.text, Object.assign({ key: "text" }, TEXT)) : null, list(Object.assign({}, part, { title: undefined }))].filter(Boolean) : [],
-                ),
-            );
-        }
+        const groups = now.parts
+            .filter((part) => !part.first && part.rows.length > 0)
+            .map((part) => {
+                const set = part.rows.filter((row) => row.source !== "default").length;
+                const text = [part.text, set > 0 ? I18n.T("settings.set", { count: set }) : ""].filter(Boolean).join(" ");
+                return group({ id: part.id, anchor: `glyd-group-${part.id}`, title: part.title, text, rows: () => lines(part) }, target, part.rows.some((row) => anchor(part, row) === target));
+            });
+        rows.push(ui.col({ key: "glyd-groups", w: "full", gap: 8 }, groups));
         if (now.back) {
             rows.push(ui.row({ key: "glyd-back" }, [ui.button({ key: "glyd-back-button", text: now.back, variant: "neutral", size: "small", onPress: () => task.spawn(back) })]));
         }
