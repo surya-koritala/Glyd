@@ -124,6 +124,8 @@ const env: Record<string, string> = {
   GLYD_SERVICE: "0",
 }
 const plain = (text: string) => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+/** `text` on one line, as it was before Glyd broke it between its words at the terminal's width. */
+const flat = (text: string) => text.replace(/\s+/g, " ")
 const until = async (what: string, seconds: number, seen: () => boolean, said: () => string) => {
   for (let i = 0; i < seconds * 10; i++) {
     if (seen()) return
@@ -132,7 +134,7 @@ const until = async (what: string, seconds: number, seen: () => boolean, said: (
   throw new Error(`no ${what} in ${seconds} s. What was on the screen:\n${said().slice(-3000)}`)
 }
 /** `glyd code WORDS` in a terminal: its exit code and what it showed. `answer`: to the question whether to download it, or null where none may come. */
-async function code(words: string[], answer: string | null, then?: (type: (keys: string) => void, seen: () => string) => Promise<void>) {
+async function code(words: string[], answer: string | null, then?: (type: (keys: string) => void, seen: () => string, ended: () => boolean) => Promise<void>) {
   let screen = ""
   const child = Bun.spawn([glyd!, "code", ...words], {
     cwd: project,
@@ -154,7 +156,7 @@ async function code(words: string[], answer: string | null, then?: (type: (keys:
       } catch (e) {
         if ((e as { code?: string }).code !== "EPIPE") throw e
       }
-    }, seen)
+    }, seen, () => over)
     await until("end", 180, () => over, seen)
   } finally {
     child.kill()
@@ -173,23 +175,23 @@ const holds = (what: string, right: boolean, said: string) => {
 const own = `Glyd Code ${version}`
 const is = ["--", "--version"]
 let one = await code(is, "n")
-holds("the question names OpenCode, its licence and the size", /OpenCode \(https:\/\/opencode\.ai, MIT\)/.test(one.said.replace(/\s+/g, " ")) && /a download of about \d+ MB/.test(one.said.replace(/\s+/g, " ")), one.said)
-holds("a no downloads nothing, and says how to have an OpenCode or Glyd Code", one.code === 1 && asked.length === 0 && (await kept()).length === 0 && one.said.includes("glyd update --glyd-code"), one.said)
+holds("the question names OpenCode, its licence and the size", /OpenCode \(https:\/\/opencode\.ai, MIT\)/.test(flat(one.said)) && /a download of about \d+ MB/.test(flat(one.said)), one.said)
+holds("a no downloads nothing, and says how to have an OpenCode or Glyd Code", one.code === 1 && asked.length === 0 && (await kept()).length === 0 && flat(one.said).includes("glyd update --glyd-code"), one.said)
 
 release = "cut"
 one = await code(is, "")
-holds("a download that breaks off is said, and nothing is kept as if it were whole", one.code === 1 && one.said.includes("cut off at") && !one.said.includes(own) && !(await kept()).some((n) => n.startsWith("glyd-code-")), one.said)
+holds("a download that breaks off is said, and nothing is kept as if it were whole", one.code === 1 && flat(one.said).includes("cut off at") && !flat(one.said).includes(own) && !(await kept()).some((n) => n.startsWith("glyd-code-")), one.said)
 
 release = "whole"
 asked.length = 0
 one = await code(is, "y")
-holds("the next try goes on where it was cut off", asked.some((line) => /^glyd-code-.* bytes=[1-9]\d*-$/.test(line)) && one.said.includes("going on from"), `${asked.join("\n")}\n${one.said}`)
-holds(`it is checked, kept and opened: ${own}`, one.code === 0 && one.said.includes("(sha256)") && one.said.includes(own), one.said)
+holds("the next try goes on where it was cut off", asked.some((line) => /^glyd-code-.* bytes=[1-9]\d*-$/.test(line)) && flat(one.said).includes("going on from"), `${asked.join("\n")}\n${one.said}`)
+holds(`it is checked, kept and opened: ${own}`, one.code === 0 && one.said.includes("(sha256)") && flat(one.said).includes(own), one.said)
 holds("nothing but the program's own folder is left", (await kept()).length === 1 && (await kept())[0]!.startsWith("glyd-code-"), (await kept()).join("\n"))
 
 asked.length = 0
 one = await code(is, null)
-holds("the next start asks nothing and fetches nothing", one.code === 0 && one.said.includes(own) && asked.length === 0, one.said)
+holds("the next start asks nothing and fetches nothing", one.code === 0 && flat(one.said).includes(own) && asked.length === 0, one.said)
 
 // a conversation: Glyd's own part and the program together, on this system's terminal
 const port = await new Promise<number>((resolve, reject) => {
@@ -200,7 +202,7 @@ const port = await new Promise<number>((resolve, reject) => {
   }
   next(8000)
 })
-one = await code([], null, async (type, seen) => {
+one = await code([], null, async (type, seen, ended) => {
   await until("start screen", 90, () => seen().includes("Based on OpenCode"), seen)
   await Bun.sleep(1500)
   type("Say it")
@@ -210,10 +212,11 @@ one = await code([], null, async (type, seen) => {
   await until("answer of the model", 60, () => /THE MODEL[^]*ANSWERED/.test(seen()), () => `${heard.join("\n")}\n${seen()}`)
   await Bun.sleep(500)
   type("\x03")
-  await Bun.sleep(300)
-  type("\x03")
+  // (a second one only where the first has not ended it: one that comes while Glyd itself ends is a person's own way out of it, and ends with 130)
+  for (let i = 0; i < 50 && !ended(); i++) await Bun.sleep(100)
+  if (!ended()) type("\x03")
 })
-holds(`glyd code opens it on the model of the server on port ${port}, which answers`, one.said.includes("which runs on this computer") && heard.includes("POST /v1/chat/completions"), `${heard.join("\n")}\n${one.said.slice(-2000)}`)
+holds(`glyd code opens it on the model of the server on port ${port}, which answers`, flat(one.said).includes("which runs on this computer") && heard.includes("POST /v1/chat/completions"), `${heard.join("\n")}\n${one.said.slice(-2000)}`)
 holds("Ctrl-C ends both", one.code === 0, `it ended with ${one.code}\n${one.said.slice(-2000)}`)
 model.close()
 
@@ -235,14 +238,14 @@ if (windows)
   console.log((await run(["powershell", "-NoProfile", "-Command", `Get-AuthenticodeSignature '${program}' | Format-List Status,StatusMessage; Get-Item '${program}' -Stream * | Format-List Stream`])).said.trim())
 
 one = await code(["--remove"], null)
-holds("--remove takes it away", one.code === 0 && (await kept()).length === 0 && one.said.includes("is taken away"), one.said)
+holds("--remove takes it away", one.code === 0 && (await kept()).length === 0 && flat(one.said).includes("is taken away"), one.said)
 
 release = "wrong"
 one = await code(is, "y")
-holds("a file that is not the one the release lists is refused and not kept", one.code === 1 && one.said.includes("is not the file the release lists") && !one.said.includes(own) && !(await kept()).some((n) => n.startsWith("glyd-code-")), one.said)
+holds("a file that is not the one the release lists is refused and not kept", one.code === 1 && flat(one.said).includes("is not the file the release lists") && !flat(one.said).includes(own) && !(await kept()).some((n) => n.startsWith("glyd-code-")), one.said)
 release = "whole"
 one = await code(is, "y")
-holds("and does not stand in the way of the right one", one.code === 0 && one.said.includes(own), one.said)
+holds("and does not stand in the way of the right one", one.code === 0 && flat(one.said).includes(own), one.said)
 
 const size = (await stat(program)).size
 files.stop(true)
