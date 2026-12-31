@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { ask, here, load, memory, models, more, pull, short, shortens, size, where } from "../src/util/glyd"
+import { ask, here, load, memory, models, more, download, short, shortens, size, where } from "../src/util/glyd"
 
 const GIB = 2 ** 30
 const at = { base: "http://127.0.0.1:8000", model: "org/model:wren" }
@@ -115,9 +115,12 @@ test("the models that can be downloaded, and a server that offers none", async (
 })
 
 test("a download says how far it is, and what stands in its way", async () => {
-  const go = async (lines: string[], status = 200) => {
+  // (what the person's screen says first, and what it is answered)
+  const yes: unknown[] = []
+  const go = async (lines: string[], status = 200, answer: { said: unknown } | { trouble: string } = { said: { object: "glyd.download", ticket: "t1" } }) => {
     const seen: number[][] = []
     const sent: unknown[] = []
+    const ask = async (asked: unknown) => (yes.push(asked), answer)
     const get = async (url: string, init: RequestInit) => {
       sent.push([new URL(url).pathname, init.method, init.body])
       // (cut where a line is not over)
@@ -126,13 +129,17 @@ test("a download says how far it is, and what stands in its way", async () => {
       const parts = [text.slice(0, cut), text.slice(cut, 2 * cut), text.slice(2 * cut)]
       return new Response(new ReadableStream({ start: (c) => (parts.forEach((p) => c.enqueue(p)), c.close()) }), { status })
     }
-    return { said: await pull(at, new AbortController().signal, (here, all) => seen.push([here, all]), get), seen, sent }
+    return { said: await download({ ...at, bytes: 100 }, new AbortController().signal, (here, all) => seen.push([here, all]), ask, get), seen, sent }
   }
   const [a, b] = [{ status: "pulling a", digest: "sha256:a", total: 60 }, { status: "pulling b", digest: "sha256:b", total: 40 }]
   const lines = [{ status: "pulling manifest" }, { status: "2 files", glyd: { total: 100, missing: 40 } }, { ...a, completed: 60 }, { ...b, completed: 0 }, { ...b, completed: 40 }]
   const well = await go([...lines, { status: "success" }].map((line) => JSON.stringify(line)))
   expect(well.said).toBeUndefined()
-  expect(well.sent).toEqual([["/v1/glyd/more", "POST", '{"model":"org/model:wren"}']])
+  expect(yes).toEqual([{ do: "download", model: "org/model:wren", bytes: 100 }])
+  expect(well.sent).toEqual([["/v1/glyd/more", "POST", '{"model":"org/model:wren","ticket":"t1"}']])
+  // (no yes, no download: another size by now, a screen that is not open)
+  const no = await go([], 200, { trouble: "The size of org/model:wren is 2.0 GB by now" })
+  expect([no.said, no.sent]).toEqual([{ trouble: "The size of org/model:wren is 2.0 GB by now" }, []])
   expect(well.seen.slice(0, 4)).toEqual([[0, 100], [60, 100], [60, 100], [100, 100]])
   expect((await go(lines.map((line) => JSON.stringify(line)))).said?.trouble).toContain("What came is kept")
   expect((await go([JSON.stringify({ error: "the disk has 2.0 GB left" })])).said).toEqual({ trouble: "the disk has 2.0 GB left" })

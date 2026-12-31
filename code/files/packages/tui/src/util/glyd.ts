@@ -3,7 +3,7 @@
 import type { Where } from "@opencode/util/glyd-more"
 import type { Status } from "@opencode/util/glyd-speed"
 
-export { look, more, pull, size, type More, type Where } from "@opencode/util/glyd-more"
+export { download, look, more, size, type Chosen, type More, type Where } from "@opencode/util/glyd-more"
 
 export type Said =
   /** the server does not answer, or not as a Glyd server does */

@@ -3,6 +3,11 @@
 /** Where a Glyd server is asked, and for which model. */
 export type Where = { readonly base: string; readonly model: string; readonly key?: string }
 
+/** A download that the person said yes to: the model, and the size that they were shown. */
+export type Chosen = Where & { readonly bytes: number }
+
+import { GlydScreen } from "./glyd-screen.js"
+
 type Ask = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>
 
 const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
@@ -51,7 +56,7 @@ export async function look(at: Where, name: string, get: (url: string, init: Req
  * words; none where the model is here. What was downloaded before `signal` stays, and the next download goes on from there.
  */
 export async function pull(
-  at: Where,
+  at: Where & { readonly ticket?: string },
   signal: AbortSignal,
   shown: (here: number, all: number) => void,
   get: (url: string, init: RequestInit) => Promise<Response> = fetch,
@@ -60,7 +65,7 @@ export async function pull(
     const answer = await get(`${at.base}/v1/glyd/more`, {
       ...asked(at),
       method: "POST",
-      body: JSON.stringify({ model: at.model }),
+      body: JSON.stringify({ model: at.model, ...(at.ticket && { ticket: at.ticket }) }),
       signal,
       timeout: false,
     } as RequestInit)
@@ -90,6 +95,23 @@ export async function pull(
   } catch (error) {
     return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
   }
+}
+
+/**
+ * `pull` for a person who said yes to it on their screen: Glyd hears so on the screen's own way first, and what it answers with is good for this one download. One that goes on after a
+ * stop is said yes to anew.
+ */
+export async function download(
+  at: Chosen,
+  signal: AbortSignal,
+  shown: (here: number, all: number) => void,
+  ask: (asked: Readonly<Record<string, unknown>>) => Promise<GlydScreen.Answer> = GlydScreen.settings,
+  get?: (url: string, init: RequestInit) => Promise<Response>,
+): Promise<{ trouble: string } | undefined> {
+  const answer = await ask({ do: "download", model: at.model, bytes: at.bytes })
+  if ("trouble" in answer) return { trouble: answer.trouble }
+  const ticket = (answer.said as any)?.ticket
+  return pull({ base: at.base, model: at.model, ...(at.key && { key: at.key }), ...(typeof ticket === "string" && { ticket }) }, signal, shown, get)
 }
 
 /** Bytes as a download's size is given. */

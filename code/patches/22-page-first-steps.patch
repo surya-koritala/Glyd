@@ -540,6 +540,29 @@ index fe625faf..f5197292 100644
    "category.mcp": "MCP instructions",
    "category.mcpShort": "MCP",
    "category.toolCatalog": "Tool catalog",
+diff --git a/packages/tui/src/component/dialog-variant.tsx b/packages/tui/src/component/dialog-variant.tsx
+index b2811fb6..04ed1828 100644
+--- a/packages/tui/src/component/dialog-variant.tsx
++++ b/packages/tui/src/component/dialog-variant.tsx
+@@ -23,7 +23,8 @@ export function DialogVariant() {
+       .filter((variant) => variant !== "default")
+       .map((variant) => ({
+         value: variant,
+-        title: variant,
++        // (a model that thinks or does not: "thinking" and "none")
++        title: variant === "none" ? "off" : variant === "thinking" ? "on" : variant,
+         onSelect: () => {
+           dialog.clear()
+           local.model.variant.set(variant)
+@@ -34,7 +35,7 @@ export function DialogVariant() {
+   return (
+     <DialogSelect<string>
+       options={options()}
+-      title={"Select variant"}
++      title={"How much the model thinks"}
+       renderFilter={!newDesigns()}
+       current={local.model.variant.current() ?? "default"}
+       flat={true}
 diff --git a/packages/tui/src/component/prompt/metadata.tsx b/packages/tui/src/component/prompt/metadata.tsx
 index c835e0bf..05599d10 100644
 --- a/packages/tui/src/component/prompt/metadata.tsx
@@ -561,3 +584,47 @@ index c835e0bf..05599d10 100644
        limit: props.limit?.text,
      })
    })
+diff --git a/packages/tui/test/command-selection.test.tsx b/packages/tui/test/command-selection.test.tsx
+index 7f3084ef..c260715d 100644
+--- a/packages/tui/test/command-selection.test.tsx
++++ b/packages/tui/test/command-selection.test.tsx
+@@ -75,7 +75,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     // DialogSelect focuses its filter on a timer; typing earlier is dropped and Enter picks "Default".
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Select variant") &&
++        frame.includes("How much the model thinks") &&
+         frame.includes("low") &&
+         setup.renderer.currentFocusedRenderable instanceof InputRenderable,
+     )
+@@ -84,7 +84,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     setup.mockInput.pressEnter()
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Plan · second model Demo · low") &&
++        frame.includes("Plan · second model Demo · thinks: low") &&
+         setup.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+     )
+     await setup.mockInput.typeText("/review selected input")
+@@ -94,7 +94,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     expect(mutations).toEqual([{ type: "agent", body: { agent: "plan" } }])
+ 
+     // A later local edit must not change the in-flight command's selection.
+-    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · low"))
++    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · thinks: low"))
+     setup.mockInput.pressKey("F7")
+     await waitForFrame(setup, (frame) => frame.includes("high"))
+     agent.resolve(new Response(null, { status: 204 }))
+diff --git a/packages/tui/test/component/dialog-variant.test.tsx b/packages/tui/test/component/dialog-variant.test.tsx
+index fdc46c78..5c9883ac 100644
+--- a/packages/tui/test/component/dialog-variant.test.tsx
++++ b/packages/tui/test/component/dialog-variant.test.tsx
+@@ -11,7 +11,7 @@ test("variant picker can explicitly reset an agent variant", async () => {
+   })
+   expect(setup.local.model.variant.current()).toBe("high")
+   setup.dialog.replace(() => <DialogVariant />)
+-  await setup.waitForFrame((frame) => frame.includes("Select variant") && frame.includes("Default"))
++  await setup.waitForFrame((frame) => frame.includes("How much the model thinks") && frame.includes("Default"))
+   // The dialog paints before its deferred filter focus is ready for typing.
+   if (!(setup.renderer.currentFocusedRenderable instanceof InputRenderable))
+     await once(setup.renderer, CliRenderEvents.FOCUSED_RENDERABLE)

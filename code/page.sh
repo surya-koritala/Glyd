@@ -3,30 +3,45 @@
 #
 #   code/page.sh key      the sum of all that the page is made of
 #   code/page.sh          builds it, and packs it as target/glyd-code/page-KEY.tar.gz, which build.sh puts into the program
-#   code/page.sh sum FILE holds the packed page FILE to the sum that page.sum has for this key (of what is in it: gzip's versions differ)
+#   code/page.sh of FILE  the sum of what is in the packed page FILE: of the sorted list of its files, each with its own sum and its path. (Of the archive itself it would be one
+#                         of the tar and the gzip that wrote it: their versions write the same files with other bytes around them)
+#   code/page.sh sum FILE holds FILE to the sum that page.sum has for this key
 #
 # Building it takes far longer than all the rest, so it is built once for each key and kept (.github/workflows/release.yml); build.sh does not build it.
-# Two builds of one key are the same, byte for byte: each is made in the same folder (paths stand in the finished files) and with the time of OpenCode's commit, whoever builds.
+# Two builds of one key have the same files, byte for byte: each is made in the same folder (paths stand in the finished files) and with the time of OpenCode's commit, whoever builds.
 # Needs what build.sh needs, and rustup, PowerShell (pwsh) and about 20 GB of disk; Linux x86_64. The page is the same for every system.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pin"
 work=${GLYD_CODE_WORK:-$(dirname "$here")/target/glyd-code}
 
+sha() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+of() (
+  at=$(mktemp -d)
+  trap 'cd / && chmod -R u+rwX "$at" && rm -rf "$at"' EXIT
+  tar -xzf "$1" -C "$at"
+  cd "$at"
+  # (a link, or a name that would be two lines of the list, is none of the page's)
+  odd=$(find . ! -type d \( ! -type f -o -name '*[[:cntrl:]]*' \) | head -1)
+  [ -z "$odd" ] || { echo "glyd code: $1 has in it what is no plain file: $odd" >&2; exit 1; }
+  find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s  %s\n' "$(sha < "$f")" "${f#./}"; done | sha
+)
+if [ "${1:-}" = of ]; then of "$2"; exit; fi
+
 # (each file by its name and its sum, in one order everywhere: OpenCode's commit, what changes the page's part of it, and how it is built)
 key() {
   (
     cd "$here"
     { printf '%s\n' pin source.sh page.sh page-names.ts page-licences.ts licences/oxc.txt licences/ghostty.txt; grep -l '^+++ b/packages/desktop/' patches/*.patch; find files/packages/desktop page-icons -type f; } |
-      LC_ALL=C sort | while read -r f; do echo "$(if command -v sha256sum > /dev/null; then sha256sum < "$f"; else shasum -a 256 < "$f"; fi | cut -d' ' -f1)  $f"; done
-  ) | if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-16
+      LC_ALL=C sort | while read -r f; do echo "$(sha < "$f")  $f"; done
+  ) | sha | cut -c1-16
 }
 if [ "${1:-}" = key ]; then key; exit 0; fi
 if [ "${1:-}" = sum ]; then
-  got=$(gzip -dc "$2" | if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1)
+  got=$(of "$2")
   want=$(sed -n "s/^$(key) //p" "$here/page.sum")
   [ "$got" = "$want" ] && { echo "glyd code: the page of $(key), as page.sum has it"; exit 0; }
-  echo "glyd code: the page $2 of the key $(key) has in it what has the sha256 $got, and page.sum has ${want:-none for that key}" >&2
+  echo "glyd code: the page $2 of the key $(key) has the sum $got, and page.sum has ${want:-none for that key}" >&2
   exit 1
 fi
 
@@ -73,4 +88,4 @@ fi
 packed=$work/page-$(key).tar.gz
 # (build.sh packs each file anew: the page's own packed copies are left out)
 tar --format=ustar --sort=name --mtime="@$time" --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX -C "$out" --exclude='*.br' --exclude='*.map' --exclude=web/SHA256SUMS -cf - licences.json web | gzip -n > "$packed"
-say "$packed, $(wc -c < "$packed" | tr -d ' ') bytes; for page.sum: $(key) $(gzip -dc "$packed" | sum)"
+say "$packed, $(wc -c < "$packed" | tr -d ' ') bytes; for page.sum: $(key) $(of "$packed")"
