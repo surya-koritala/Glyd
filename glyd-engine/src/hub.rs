@@ -1751,8 +1751,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Hub in miniature with these files as the repo org/model's.
+    /// The Hub in miniature with these files as the repo org/model's, a file of it asked for in ranges of 1,024 bytes.
     pub(crate) fn mock_with(files: Vec<(String, Vec<u8>)>) -> (Mock, Hub, PathBuf) {
+        mock_in(files, 1024)
+    }
+
+    /// The same, in ranges of `range` bytes. Each is a connection of its own here, whose port the system keeps for minutes after it: a file of many MiB is asked for in large ones, or
+    /// Windows, which has 16,384 ports for them, runs out.
+    pub(crate) fn mock_in(files: Vec<(String, Vec<u8>)>, range: u64) -> (Mock, Hub, PathBuf) {
         let (listener, port, six) = both_of_localhost();
         let m = Mock {
             port,
@@ -1787,7 +1793,7 @@ pub(crate) mod tests {
             }
         });
         let dir = std::env::temp_dir().join(format!("glyd-engine-hub-{}-{port}", std::process::id()));
-        let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), 1024, 4);
+        let hub = Hub::new(&format!("http://127.0.0.1:{port}"), Some("secret".to_string()), dir.clone(), range, 4);
         (m, hub, dir)
     }
 
