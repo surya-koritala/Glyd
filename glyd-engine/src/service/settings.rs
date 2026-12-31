@@ -393,11 +393,34 @@ impl Row {
         if let Some((_, w)) = self.words_of().into_iter().find(|(v, _)| *v == value) {
             return w;
         }
+        let n = value.parse::<f64>().ok();
+        // (a time or an amount that is none is said so)
+        let some = |unit: &str, none: &str| match n {
+            Some(n) if n <= 0.0 => none.to_string(),
+            Some(1.0) => format!("1 {}", unit.trim_end_matches('s')),
+            None => value.to_string(),
+            _ => format!("{} {unit}", grouped(value)),
+        };
         match self.key {
             "keep_alive" if parse_duration(value) == Ok(None) => UNTIL_NEEDED.into(),
-            "context" | "reply_room" => format!("{} tokens", grouped(value)),
-            "kv_host_memory" => format!("{value} GiB"),
-            _ => value.to_string(),
+            "context" => some("tokens", "none"),
+            "reply_room" | "long_prefill_token_threshold" | "max_queued_tokens" | "max_client_batch_tokens" => some("tokens", "no limit"),
+            "reasoning_budget" if n == Some(0.0) => "none".into(),
+            "reasoning_budget" => some("tokens", "no limit"),
+            "kv_host_memory" | "host_memory" | "host_margin" | "sleep_memory" => some("GiB", "none"),
+            "models_memory_margin" => some("MiB", "none"),
+            "waiting_timeout" | "running_timeout" | "busy_timeout" | "sleep_idle_seconds" => some("seconds", "never"),
+            "admission_aging" | "wait_cap" | "first_token_target" | "image_fetch_timeout" | "sse_keep_alive_interval" => some("seconds", "none"),
+            "batch_wait_timeout_ms" | "embed_batch_wait" => some("milliseconds", "not at all"),
+            "max_body_bytes" | "max_body_bytes_per_address" | "max_image_fetch_size" | "media_memory" | "responses_store_bytes" | "max_client_answer_bytes" => {
+                match value.parse::<u64>() {
+                    Ok(0) => "no limit".into(),
+                    Ok(n) if n % (1 << 20) == 0 => format!("{} MiB", grouped(&(n >> 20).to_string())),
+                    _ => format!("{} bytes", grouped(value)),
+                }
+            }
+            "responses_store" => some("answers", "none"),
+            _ => grouped(value),
         }
     }
 
@@ -423,6 +446,12 @@ impl Row {
             }
             Some(Kind::Time) => parse_duration(text).map(|_| text.to_string()).map_err(|_| wrong(A_TIME)),
             _ if text.is_empty() => Err(format!("{}: {}", self.title, self.entry)),
+            _ if self.key == "model_folders" => {
+                let folders = text.split(',').map(str::trim).filter(|f| !f.is_empty());
+                let whole = folders.map(|f| f.strip_prefix("~/").map_or_else(|| PathBuf::from(f), |rest| Path::new(&crate::os::home()).join(rest)));
+                let gone = whole.filter(|p| !p.is_absolute() || !p.is_dir()).map(|p| p.display().to_string()).next();
+                gone.map_or_else(|| Ok(text.to_string()), |f| Err(format!("{}: there is no folder {f} on this computer. Write its whole path.", self.title)))
+            }
             Some(Kind::Object) if !serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object()) => Err(wrong(self.entry)),
             Some(Kind::File) => {
                 // (the file has the whole path: a program that reads it has no `~`)
@@ -562,8 +591,18 @@ fn default_words(row: &Row, agent: bool) -> String {
         "max_long_partial_prefills" => "no limit".into(),
         "long_prefill_token_threshold" => "no limit".into(),
         "prefill_schedule_interval" => "1".into(),
-        "kv_host_memory" => "8 GiB, where the computer has that free".into(),
+        "kv_host_memory" => "8 GiB, where it is free".into(),
         "goal" => "the best quality that fits".into(),
+        "top_p" | "top_k" | "repetition_penalty" | "chat_template" => "the model's own".into(),
+        "served_model_name" => "the model's own name".into(),
+        "max_loaded" => "as many as fit".into(),
+        "host_memory" => "what is free".into(),
+        "host_margin" => "6 GiB or more".into(),
+        "media_memory" => "up to 4 GiB".into(),
+        "max_connections_per_address" => "a quarter of all".into(),
+        "allowed_media_domains" => "every public site".into(),
+        "limit_mm_per_prompt" => "16 pictures, 16 sounds".into(),
+        "allowed_hosts" | "allowed_origins" => "none but this computer's".into(),
         "devices" => "the one with the most free memory".into(),
         "port" => "11434".into(),
         "max_num_active_seqs" => "as many as People at once".into(),
@@ -574,13 +613,11 @@ fn default_words(row: &Row, agent: bool) -> String {
         "default_model" => "the one that is loaded".into(),
         "samplers" => "Glyd's own order".into(),
         _ => row.flag().map_or("none".to_string(), |f| {
-            // (the first word of the table's own, where a switch has a reason behind it)
-            let first = f.default.split([':', '(']).next().unwrap_or("").trim();
-            match first {
+            // (the first words of the table's own: its reasons stand behind them)
+            match f.default.split([':', '(']).next().unwrap_or("").trim() {
                 "" => "none".into(),
-                "off" if !row.words.is_empty() => row.say("false"),
-                _ if row.words.iter().any(|(v, _)| *v == first) => row.say(first),
-                _ => f.default.to_string(),
+                "off" => row.say("false"),
+                first => row.say(first),
             }
         }),
     }
@@ -1312,7 +1349,8 @@ mod tests {
             assert!(r.text.ends_with('.') && r.text.len() < 230 && titles.insert((r.title, r.part)), "{}: {}", r.key, r.text);
             assert!(!r.title.contains("--") && !r.title.contains('_') && !r.title.ends_with('.'), "{}", r.title);
             let usual = [false, true].map(|agent| default_words(r, agent));
-            assert!(usual.iter().all(|u| !u.is_empty() && u.len() < 90), "{}: {usual:?}", r.key);
+            // (it stands beside the title in one line)
+            assert!(usual.iter().all(|u| !u.is_empty() && u.len() < 36 && !u.contains(['(', '{', '_'])), "{}: {usual:?}", r.key);
             // (what opens Glyd to others, or keeps what people write)
             let opens = ["media_allow_private_urls", "allowed_origins", "allowed_hosts", "metrics_no_auth", "enable_log_requests", "enable_log_outputs"];
             assert_eq!(!r.asks.is_empty(), r.key.starts_with("allow_") || r.key == "responses_store" || opens.contains(&r.key), "{}", r.key);
@@ -1393,6 +1431,28 @@ mod tests {
             ]
         );
         assert_eq!([of("keep_alive").say("never"), of("keep_alive").say("5m")], ["Until memory is needed", "5m"]);
+        // (an amount has its unit, and one that is none is said so)
+        let said: Vec<String> = [
+            ("max_body_bytes", "16777216"),
+            ("max_body_bytes", "1000"),
+            ("wait_cap", "none"),
+            ("wait_cap", "1"),
+            ("busy_timeout", "0"),
+            ("sleep_memory", "16"),
+        ]
+        .into_iter()
+        .map(|(k, v)| of(k).say(v))
+        .collect();
+        assert_eq!(said, ["16 MiB", "1,000 bytes", "none", "1 second", "never", "16 GiB"]);
+        let usual = ["sleep_idle_seconds", "max_queue", "max_image_fetch_size", "no_models_autoload", "tool_strict", "responses_store"]
+            .map(|k| default_words(of(k), true));
+        assert_eq!(usual, ["never", "none", "64 MiB", "On", "Where a tool is asked for by name", "none"]);
+        // (a folder that is not there is not taken)
+        let here = std::env::temp_dir().display().to_string();
+        assert_eq!(of("model_folders").read(&here), Ok(here.clone()));
+        for gone in [format!("{here}, /no/such/folder"), "make".into()] {
+            assert!(of("model_folders").read(&gone).unwrap_err().contains("there is no folder"), "{gone}");
+        }
         assert_eq!([seconds(0.4), seconds(1.2), seconds(14.2), seconds(200.0)], ["less than a second", "a second", "14 seconds", "3 minutes"]);
     }
 

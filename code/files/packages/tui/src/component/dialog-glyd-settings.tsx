@@ -60,7 +60,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     title: row.title,
     value: `${row.part}.${row.key}`,
     category,
-    searchText: `${row.text} ${row.key} ${row.flag ?? ""}`,
+    searchText: `${row.title}. ${row.text} ${row.key} ${row.flag ?? ""}`,
     footer: row.shown,
     description: row.source === "default" ? undefined : row.source,
     detail: row.held ?? over(row, model.variant) ?? row.text,
@@ -72,11 +72,11 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     const first = now.parts.filter((part) => part.first)
     const others = now.parts.filter((part) => !part.first && part.rows.length > 0)
     return [
-      ...(now.try ? [{ title: now.try.title, value: "try", category: "Glyd", searchText: "best fastest speed tune try", footer: "open", detail: now.try.text }] : []),
-      { title: "Model", value: "model", category: "Glyd", searchText: "download more get choose", footer: model.shown() || "none chosen", detail: "Which model answers. The list ends with more that this computer runs, to download." },
-      { title: "Your models", value: "models", category: "Glyd", searchText: "remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own." },
+      ...(now.try ? [{ title: now.try.title, value: "try", category: "Glyd", searchText: `${now.try.title}. ${now.try.text} best fastest speed tune`, footer: "open", detail: now.try.text }] : []),
+      { title: "Model", value: "model", category: "Glyd", searchText: "Model. Which model answers. The list ends with more that this computer runs, to download. download more get choose", footer: model.shown() || "none chosen", detail: "Which model answers. The list ends with more that this computer runs, to download." },
+      { title: "Your models", value: "models", category: "Glyd", searchText: "Your models. What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own. remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own." },
       ...first.flatMap((part) => part.rows.map((row) => one(row, "Glyd"))),
-      { title: "Show token speed", value: "speed", category: "Glyd", searchText: "tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "How fast an answer is written: beside it while it comes, and under it once it is done." },
+      { title: "Show token speed", value: "speed", category: "Glyd", searchText: "Show token speed. How fast an answer is written: beside it while it comes, and under it once it is done. tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "How fast an answer is written: beside it while it comes, and under it once it is done." },
       ...(looked() === ""
         ? others.map((part) => {
             const set = part.rows.filter((row) => row.source !== "default").length
