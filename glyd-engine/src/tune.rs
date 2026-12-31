@@ -467,6 +467,9 @@ fn named(i: usize, all: &[Candidate]) -> String {
     of.join(", ")
 }
 
+/// How a person at a terminal stops it. (A screen has a way of its own, and leaves this out: service/trying.rs.)
+pub(crate) const STOPS: &str = " Ctrl-C stops and changes nothing.";
+
 /// What is said before the first server starts. `minutes`: what it is reckoned to take.
 pub fn before(n: usize, card: &str, minutes: f64) -> String {
     let time = match minutes.ceil() as usize {
@@ -474,7 +477,7 @@ pub fn before(n: usize, card: &str, minutes: f64) -> String {
         1 => "about a minute".into(),
         m => format!("about {m} minutes"),
     };
-    format!("Trying {n} setups on your {card}, {time}. Ctrl-C stops and changes nothing.")
+    format!("Trying {n} setups on your {card}, {time}.{STOPS}")
 }
 
 /// What came of it, for a person: what can be taken, each with its number and its speed first; what is in use; then what is faster and gives something up, what has other weights, and

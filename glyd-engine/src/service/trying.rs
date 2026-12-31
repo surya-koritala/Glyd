@@ -65,7 +65,7 @@ impl Trying {
     /// How far it is: that it runs with its last words, or what it found with the choices there are.
     pub(super) fn state(&mut self) -> Value {
         let over = self.over();
-        let line = |l: &String| l.trim().trim_start_matches("glyd: ").to_string();
+        let line = |l: &String| l.trim().trim_start_matches("glyd: ").trim_end_matches(crate::tune::STOPS).to_string();
         let told: Vec<String> = all(&self.told).iter().map(line).filter(|l| !l.is_empty()).collect();
         let Some(found) = self.found() else {
             // (it ended with nothing to choose: its words say why)
