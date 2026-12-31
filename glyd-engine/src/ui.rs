@@ -133,6 +133,42 @@ fn columns() -> usize {
     std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(80)
 }
 
+/// `text` for the terminal of the standard error, each of its lines broken between words where it is longer than the terminal is wide: a terminal breaks it anywhere, in the middle of
+/// a path. Where the standard error is no terminal it is `text`.
+pub fn wrapped(text: &str) -> String {
+    if std::io::stderr().is_terminal() {
+        folded(text, columns())
+    } else {
+        text.to_string()
+    }
+}
+
+/// `text` with no line longer than `width`, but for a word that is; what goes on begins as far in as its line does.
+fn folded(text: &str, width: usize) -> String {
+    let long = |s: &str| s.chars().count();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let words = line.trim_start();
+        let inner = &line[..line.len() - words.len()];
+        if long(line) <= width {
+            out.push(line.to_string());
+            continue;
+        }
+        let mut now = inner.to_string();
+        for word in words.split(' ') {
+            if long(&now) > long(inner) && long(&now) + 1 + long(word) > width {
+                out.push(std::mem::replace(&mut now, inner.to_string()));
+            }
+            if long(&now) > long(inner) {
+                now.push(' ');
+            }
+            now.push_str(word);
+        }
+        out.push(now);
+    }
+    out.join("\n")
+}
+
 /// Whether the lines of a load are kept back (`be_brief`).
 static BRIEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -339,11 +375,14 @@ impl Moving {
     pub fn start(text: &str) -> Moving {
         match Ui::new().tty {
             true => Moving::on_the_terminal(text),
-            false => Moving {
-                shared: Arc::new((Mutex::new(Line { text: String::new(), over: true, shown: false, out: Box::new(|_| {}) }), Condvar::new())),
-                thread: None,
-            },
+            false => Moving::silent(),
         }
+    }
+
+    /// Nothing is printed: of work behind a question.
+    pub fn silent() -> Moving {
+        let line = Line { text: String::new(), over: true, shown: false, out: Box::new(|_| {}) };
+        Moving { shared: Arc::new((Mutex::new(line), Condvar::new())), thread: None }
     }
 
     fn on_the_terminal(text: &str) -> Moving {
@@ -537,6 +576,21 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path is never broken, whatever the terminal's width, nor any other word; a line that is short enough is as it was, and what goes on is as far in as its line.
+    #[test]
+    fn a_line_is_broken_between_its_words() {
+        let said = "It is not on this computer yet: a download of 55 MB, checked as Glyd's other files are, into ~/.cache/glyd/programs. glyd code --remove takes it away again.\n   a list's\n";
+        for width in 24..200 {
+            let got = folded(said, width);
+            assert!(got.lines().all(|l| l.chars().count() <= width), "{width}: {got}");
+            assert!(got.contains("~/.cache/glyd/programs."), "{width}: {got}");
+            assert_eq!(got.split_whitespace().collect::<Vec<_>>(), said.split_whitespace().collect::<Vec<_>>(), "{width}");
+            assert!(got.ends_with("\n   a list's\n"), "{width}: {got}");
+        }
+        assert_eq!(folded("  1  one two three", 12), "  1  one two\n  three");
+        assert_eq!(folded("a /one/long/path/of/its/own b", 10), "a\n/one/long/path/of/its/own\nb");
+    }
 
     #[test]
     fn a_tenth_says_how_far_it_is_and_the_time_to_go() {

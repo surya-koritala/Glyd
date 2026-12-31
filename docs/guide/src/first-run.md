@@ -52,7 +52,7 @@ where it is slow there, a line says so. On a computer with no graphics card it i
 shows the choice for another machine. `glyd ls --all` lists the names and what each is:
 
 ```bash
-glyd ls --all        # name, level, size on disk, repo; "not pulled" for a name not downloaded
+glyd ls --all        # name, level, size, how each runs on this computer, repo; "not pulled" with the size of its download
 glyd pull granite4.2:3b # download a model by name or Hub id
 glyd rm granite4.2:3b   # take it out of the cache
 ```

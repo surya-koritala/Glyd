@@ -49,6 +49,9 @@ pub struct Entry {
     /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
     pub license: Option<String>,
     pub gated: bool,
+    /// The bytes of its weights as released, and its parameters, where the manifest says them: what is known of a model before anything is asked of the network.
+    pub bytes: Option<u64>,
+    pub parameters: Option<u64>,
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -157,6 +160,11 @@ impl Manifest {
                     Some(serde_json::Value::String(r)) if !r.is_empty() && !r.starts_with('/') && !r.contains("..") => {}
                     Some(_) => return Err(format!("{name}:{size}: \"measured\" is null or a path in the repository")),
                 }
+                let count = |k: &str| match m.get(k) {
+                    None => Ok(None),
+                    Some(v) => v.as_u64().filter(|n| *n > 0).map(Some).ok_or_else(|| format!("{name}:{size}: \"{k}\" is not a number of at least 1")),
+                };
+                let (bytes, parameters) = (count("bytes")?, count("parameters")?);
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
                 models.push(Entry {
                     size,
@@ -166,6 +174,8 @@ impl Manifest {
                     packs,
                     license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
                     gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
+                    bytes,
+                    parameters,
                 });
             }
             if models.is_empty() || models.iter().filter(|e| e.default).count() != 1 {
@@ -1234,19 +1244,40 @@ fn listing(m: &Manifest, cache: &Path, packed: &Path) -> Listing {
     Listing { local, copies, adapters, left }
 }
 
+/// What `ls --all` says of the models beside what they are, by their names: how each runs on this computer in a few words, and the bytes of a download.
+#[derive(Default)]
+struct All {
+    runs: std::collections::HashMap<String, String>,
+    bytes: std::collections::HashMap<String, u64>,
+}
+
 /// The lines of `ls`'s table of the models downloaded (`local`, each with its decoded copies in `copies`) and of those `--all` adds (`missing`: name and repo):
 /// the header, then a model and its copies at a time. Every column is as wide as its longest cell, the level's too (`gguf q4_k_m, lossy` and `MLX affine INT4
 /// (groups of 64), lossy` are wider than a level's name: the audit of 2026-12-10 found the size and the repo out of line after them), so that the columns of
 /// every line are where the header's are.
-fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(String, String)], license: bool, root: &Path) -> Vec<String> {
+///
+/// `all`: what `--all` says beside them, by each one's name (`crate::code::runs_here`): how it runs here, and of one that is not downloaded the bytes of its download.
+fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(String, String)], license: bool, root: &Path, all: Option<&All>) -> Vec<String> {
     let w = local.iter().map(|l| l.name.as_deref().unwrap_or("-").len()).chain(missing.iter().map(|(n, _)| n.len())).max().unwrap_or(4).max(4);
     let lw = local.iter().map(|l| l.level.chars().count()).chain(["LEVEL", "decoded"].map(str::len)).max().unwrap_or(0).max(11);
     let rw = local.iter().map(|l| l.repo.len()).chain(missing.iter().map(|(_, r)| r.len())).max().unwrap_or(4).max(4);
+    let hw = all.map_or(0, |a| a.runs.values().map(|r| r.chars().count()).max().unwrap_or(0).max("HERE".len()));
     let repo_col = |r: &str, lic: &str| if license { format!("{r:<rw$}  {lic}") } else { r.to_string() };
-    let mut out = vec![format!("{:<w$}  {:<lw$}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("REPO", "LICENSE"))];
+    let repo_col = |here: &str, r: &str, lic: &str| match all {
+        Some(_) => format!("{here:<hw$}  {}", repo_col(r, lic)),
+        None => repo_col(r, lic),
+    };
+    let here = |id: &str| all.and_then(|a| a.runs.get(id)).map_or("-", String::as_str);
+    let mut out = vec![format!("{:<w$}  {:<lw$}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("HERE", "REPO", "LICENSE"))];
     for (l, c) in local.iter().zip(copies) {
         let lic = l.license.as_ref().map_or("-", |x| x.said());
-        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, lic)));
+        out.push(format!(
+            "{:<w$}  {:<lw$}  {:>10}  {}",
+            l.name.as_deref().unwrap_or("-"),
+            l.level,
+            size(l.bytes),
+            repo_col(here(&crate::service::local_id(l)), &l.repo, lic)
+        ));
         // (a 16-bit copy decoded from its quantized weights or, by an earlier Glyd, its GGUF file, which a run reads; a GGUF's small files, whose weights are read in the GGUF: by its place in the
         // engine's cache)
         for (p, n) in c {
@@ -1255,7 +1286,12 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
         }
     }
     for (n, r) in missing {
-        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", n, "-", "not pulled", repo_col(r, "-")));
+        // (with `--all` the size of its download, in the units that a disk and the Hub say)
+        let (level, bytes) = match all.and_then(|a| a.bytes.get(n)) {
+            Some(b) => ("not pulled", crate::ui::gb(*b)),
+            None => ("-", "not pulled".to_string()),
+        };
+        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", n, level, bytes, repo_col(here(n), r, "-")));
     }
     out
 }
@@ -1281,6 +1317,14 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
             .collect()
     } else {
         Vec::new()
+    };
+    // (how each runs here, by the plan of `glyd fit`, those that are here with nothing asked of the network; and the size of each that is not here)
+    let bytes_of = |n: &str| m.families.iter().flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e.bytes))).find(|x| x.0 == n)?.1;
+    let runs = if a.has("all") {
+        let here = local.iter().map(|l| (crate::service::local_id(l), true));
+        crate::code::runs_here(&here.chain(missing.iter().map(|x| (x.0.clone(), false))).collect::<Vec<_>>())
+    } else {
+        Default::default()
     };
     // (the license a downloaded model's card states, #243: its name, null where the card states none; null for the whole where no card is here)
     let endpoint = crate::hub::endpoint();
@@ -1312,11 +1356,14 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
                 license_json(l)
             )
         }));
-        items.extend(
-            missing
-                .iter()
-                .map(|(n, r)| format!("{{\"name\":{},\"repo\":{},\"level\":\"penguin\",\"bytes\":0,\"downloaded\":false}}", json_str(n), json_str(r))),
-        );
+        items.extend(missing.iter().map(|(n, r)| {
+            let (download, runs) = (bytes_of(n).map_or("null".into(), |b| b.to_string()), runs.get(n).map_or("null".into(), |r| r.json.to_string()));
+            format!(
+                "{{\"name\":{},\"repo\":{},\"level\":\"penguin\",\"bytes\":0,\"downloaded\":false,\"download_bytes\":{download},\"runs_here\":{runs}}}",
+                json_str(n),
+                json_str(r)
+            )
+        }));
         // (a variant: a name over a model, with no weights of its own)
         items.extend(variants.iter().map(|v| format!("{{\"name\":{},\"variant\":true,\"from\":{},\"bytes\":0}}", json_str(&v.name), json_str(&v.from))));
         let left_json: Vec<String> = groups
@@ -1401,7 +1448,11 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     }
     // (`--license`: each model's license as its card states it, after its repo; `-` where no card of it is here)
     let license = a.has("license");
-    for line in model_rows(&local, &copies, &missing, license, &root) {
+    let all = a.has("all").then(|| All {
+        runs: runs.iter().map(|(n, r)| (n.clone(), r.words.clone())).collect(),
+        bytes: missing.iter().filter_map(|(n, _)| Some((n.clone(), bytes_of(n)?))).collect(),
+    });
+    for line in model_rows(&local, &copies, &missing, license, &root, all.as_ref()) {
         println!("{line}");
     }
     if license && local.iter().any(|l| l.license.is_none()) {
@@ -1885,6 +1936,12 @@ mod tests {
             for e in f["models"].as_array().unwrap() {
                 let who = format!("{}:{}", f["name"].as_str().unwrap(), e["size"].as_str().unwrap());
                 assert!(e["license"].as_str().is_some_and(|l| !l.is_empty()), "{who}: no \"license\"");
+                for k in ["bytes", "parameters"] {
+                    assert!(
+                        e[k].as_u64().is_some_and(|n| n > 100_000_000),
+                        "{who}: no \"{k}\" (the Hub's: the bytes of its safetensors files, and their parameters)"
+                    );
+                }
                 assert!(
                     e["gated"].is_boolean() || matches!(e["gated"].as_str(), Some("auto" | "manual")),
                     "{who}: no \"gated\" (true, false, \"auto\" or \"manual\")"
@@ -1909,6 +1966,7 @@ mod tests {
         assert!(bad("\"license\":\"\"").contains("license"));
         assert!(bad("\"gated\":\"yes\"").contains("gated"));
         assert!(bad("\"measured\":\"../x\"").contains("measured"));
+        assert!(bad("\"bytes\":\"7 GB\"").contains("bytes") && bad("\"parameters\":0").contains("parameters"));
         assert!(Manifest::parse("{\"version\":1,\"families\":[{\"name\":\"x\",\"models\":[{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"license\":\"mit\",\"gated\":\"manual\",\"measured\":null}]}]}").is_ok());
     }
 
@@ -2452,7 +2510,7 @@ mod tests {
             name: name.map(Into::into),
             license: None,
         };
-        let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"));
+        let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"), None);
         let wide = [
             local("a/b-GGUF", "gguf q4_k_m, lossy", None),
             local("c/d", "penguin", Some("d:1b")),
@@ -2468,6 +2526,16 @@ mod tests {
             // (and the size ends where the header's does)
             assert!(row[..size].ends_with("iB") || row[..size].ends_with("pulled"), "{row}");
         }
+        // (`--all`: how each runs here, and the size of a download, with the columns under one another)
+        let missing = [("g:1b".to_string(), "g/h".to_string()), ("i:9b".to_string(), "i/j".to_string())];
+        let runs = [("d:1b", "about 90 tokens/s"), ("g:1b", "does not fit"), ("i:9b", "about 41 tokens/s, at wren")];
+        let all = All { runs: runs.iter().map(|(n, r)| (n.to_string(), r.to_string())).collect(), bytes: [("g:1b".to_string(), 7_319_517_120)].into() };
+        let rows = model_rows(&wide[1..2], &[vec![]], &missing, false, Path::new("/x"), Some(&all));
+        let (here, repo) = (rows[0].find("HERE").unwrap(), rows[0].find("REPO").unwrap());
+        for (row, (_, said)) in rows[1..].iter().zip(runs) {
+            assert_eq!(row[here..repo].trim_end(), said, "{rows:#?}");
+        }
+        assert!(rows[2].contains("not pulled") && rows[2].contains("7.3 GB") && rows[3].contains("not pulled"), "{rows:#?}");
         // (a level's own name: the width it always had)
         let narrow = lines(&[local("a/b", "wren", None)], &[vec![]], &[]);
         assert_eq!(narrow[0].find("REPO"), Some(narrow[0].find("LEVEL").unwrap() + 11 + 2 + 10 + 2), "{narrow:#?}");

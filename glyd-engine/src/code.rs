@@ -24,7 +24,7 @@ mod named;
 mod which;
 
 use named::Model;
-pub(crate) use which::first_of;
+pub(crate) use which::{first_of, runs_here};
 use which::{Wanted, Whose};
 
 /// The context an agent is given where the person names none, and the next one tried where the model or the GPU does not hold it. (OpenCode shortens its
@@ -364,13 +364,14 @@ fn agent_here(note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
                 e => e,
             });
         }
-        eprintln!(
+        let said = format!(
             "glyd code opens Glyd Code, a coding agent: Glyd's own build of OpenCode ({SITE}, MIT), which is a project of its own and has no part in this one.\n\
              It is not on this computer yet: a download of {SIZE}, checked as Glyd's other files are, into {}. glyd code --remove takes it away again.",
             crate::os::tilde(&kept)
         );
+        eprintln!("{}", crate::ui::wrapped(&said));
         let instead = if here { " (n opens the OpenCode that is installed here)" } else { "" };
-        eprint!("Download it now?{instead} [Y/n] ");
+        eprint!("{}", crate::ui::wrapped(&format!("Download it now?{instead} [Y/n] ")));
         if !says_yes(answered()?.as_deref()) {
             let theirs = found(theirs()).map_err(|e| match e {
                 Stop::Why(why) => Stop::Why(format!("{why}\n\n{how}")),
@@ -2251,7 +2252,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     if !folder.is_dir() {
         return Err(Stop::Why(format!("--dir {}: not a folder", folder.display())));
     }
-    let mut note = |s: String| eprintln!("glyd: {s}");
+    let mut note = |s: String| eprintln!("{}", crate::ui::wrapped(&format!("glyd: {s}")));
     let from = std::env::current_dir().map_err(|e| format!("this folder: {e}"))?;
     let (model, beside) = a.pos.get(1).map(|m| Model::of(m, &from)).transpose()?.unzip();
     if let Some(line) = beside.flatten() {
@@ -2384,7 +2385,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
 /// rule and in the words of `glyd code` (`which`). Err: none, why is said, and the command's exit status.
 pub(crate) fn for_a_chat(a: &mut Args) -> Result<(), i32> {
     sig::install();
-    let mut note = |s: String| eprintln!("glyd: {s}");
+    let mut note = |s: String| eprintln!("{}", crate::ui::wrapped(&format!("glyd: {s}")));
     let mut chosen = || -> Result<(), Stop> {
         let context = context_of(a)?;
         // (a name is a model's name then, whatever folders are beside the person)

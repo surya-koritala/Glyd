@@ -1,0 +1,4 @@
+- `glyd` with nothing after it, at a terminal, opens a chat: with the model of the last time, or, where none is here, with one that this computer runs well, after one question that says its size and its speed. `glyd help` lists the commands, and so does `glyd` alone in a script.
+- The first question comes as soon as one model is known to run well here; `m` shows the others, which are looked at meanwhile. Before, nine models were looked at before anything was asked.
+- `glyd ls --all` says the size of each model that is not downloaded, whether it fits this computer and about how fast it is.
+- The questions about a download are broken between words, never in the middle of a path.
