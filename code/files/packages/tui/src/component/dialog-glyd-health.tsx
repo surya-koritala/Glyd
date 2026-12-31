@@ -44,12 +44,12 @@ export function DialogGlydHealth(props: { back: () => JSX.Element; current?: str
     dialog.replace(() => <DialogGlydMend title={title} name={name} about={about} ask={props.ask} onEnd={(done) => again(current, done)} />)
 
   const options = (state: Health) => [
-    { title: state.title, value: "all", category: "", footer: state.running ? "looking" : "look again", detail: state.why ?? undefined },
-    ...(state.mending ? [{ title: state.mending.words, value: "mending", category: "", footer: "at work", detail: "It goes on by itself." }] : []),
+    { title: state.title, value: "all", category: "", footer: state.running ? "checking" : "check again", detail: state.why ?? undefined },
+    ...(state.mending ? [{ title: state.mending.words, value: "mending", category: "", footer: "in progress", detail: "It keeps going on its own." }] : []),
     ...state.wrong.map((one) => ({
       title: one.title,
       value: `wrong ${one.id}`,
-      category: "To look at",
+      category: "Needs your attention",
       searchText: `${one.title} ${one.words ?? ""} ${one.detail}`,
       footer: one.label ?? "what to do",
       description: one.words ?? undefined,
@@ -57,13 +57,13 @@ export function DialogGlydHealth(props: { back: () => JSX.Element; current?: str
     })),
     ...(state.fine.length > 0
       ? [
-          { title: state.fine.length === 1 ? "One thing" : `${state.fine.length} things`, value: "fine", category: "What is fine", footer: open() ? "hide" : "show", detail: undefined },
-          ...(open() ? state.fine.map((name) => ({ title: name, value: `fine ${name}`, category: "What is fine", footer: "fine", detail: undefined })) : []),
+          { title: state.fine.length === 1 ? "1 thing is fine" : `${state.fine.length} things are fine`, value: "fine", category: "All good", footer: open() ? "hide" : "show", detail: undefined },
+          ...(open() ? state.fine.map((name) => ({ title: name, value: `fine ${name}`, category: "All good", footer: "ok", detail: undefined })) : []),
         ]
       : []),
     { title: "Version", value: "update", category: "Glyd", footer: state.update.label ?? "", description: state.update.words, detail: state.update.words },
-    ...(state.login ? [{ title: "Start at login", value: "login", category: "Glyd", footer: state.login.on ? "On" : "Off", detail: state.login.words }] : []),
-    { title: "Records", value: "records", category: "Glyd", searchText: "Records log logs", footer: "show", detail: "The last lines of what Glyd wrote down about itself. What you wrote and what was answered is not in them." },
+    ...(state.login ? [{ title: "Start when I log in", value: "login", category: "Glyd", footer: state.login.on ? "On" : "Off", detail: state.login.words }] : []),
+    { title: "Log", value: "records", category: "Glyd", searchText: "Log logs records", footer: "show", detail: "The latest lines from Glyd's log. Your messages and the answers are left out." },
     { title: "Back", value: "back", category: " ", footer: "", detail: undefined },
   ]
 
@@ -73,12 +73,12 @@ export function DialogGlydHealth(props: { back: () => JSX.Element; current?: str
     if (value === "fine") return void setOpen(!open())
     if (value === "records") return dialog.replace(() => <DialogGlydRecords ask={props.ask} back={() => again("records", false)} />)
     if (value === "update") return state.update.mend ? mended("Version", state.update.mend, {}, value) : undefined
-    if (value === "login" && state.login) return mended("Start at login", "login", { on: !state.login.on }, value)
+    if (value === "login" && state.login) return mended("Start when I log in", "login", { on: !state.login.on }, value)
     const one = state.wrong.find((one) => `wrong ${one.id}` === value)
     if (!one) return
     if (one.mend === "downloads") return dialog.replace(() => <DialogGlydCut title={one.title} ask={props.ask} back={(begin) => again("all", begin)} />)
     if (one.mend) return mended(one.title, one.mend, {}, "all")
-    const words = [one.words, one.todo, one.detail && `For those who know: ${one.detail}`].filter(Boolean).join("\n\n")
+    const words = [one.words, one.todo, one.detail && `Technical details: ${one.detail}`].filter(Boolean).join("\n\n")
     dialog.replace(() => <Told title={one.title} words={words} onNo={() => again(value, false)} />)
   }
 
@@ -88,7 +88,7 @@ export function DialogGlydHealth(props: { back: () => JSX.Element; current?: str
         when={now()}
         fallback={
           <DialogLayout header={<DialogHeader title={TITLE} />}>
-            <Spinner>Glyd looks how this computer stands</Spinner>
+            <Spinner>Checking this computer</Spinner>
           </DialogLayout>
         }
       >
@@ -149,14 +149,14 @@ function DialogGlydMend(props: { title: string; name: string; about: Readonly<Re
         fallback={
           <DialogLayout header={<DialogHeader title={props.title} />}>
             <Spinner>{now()?.words[0] ?? "One moment"}</Spinner>
-            <text fg={theme.text.muted}>esc: close this; it goes on</text>
+            <text fg={theme.text.muted}>esc: close this (it keeps going)</text>
           </DialogLayout>
         }
       >
         {(said) => (
           <DialogGlydWays
             title={props.title}
-            words={[other() && "This has changed since you were asked.", ...said.words].filter(Boolean).join("\n\n")}
+            words={[other() && "Something has changed since you were asked.", ...said.words].filter(Boolean).join("\n\n")}
             ways={said.ask ? [{ when: "yes", label: said.label ?? "Yes" }] : []}
             onWay={() => void yes(said.shown)}
             onNo={() => props.onEnd(said.done === true)}
@@ -188,7 +188,7 @@ function DialogGlydCut(props: { title: string; ask?: Ask; back: (begin: boolean)
       <DialogGlydWays
         title={title}
         words={`${one.model}\n${one.words}`}
-        ways={[...(one.resume ? [{ when: "resume", label: "Go on with the download" }] : []), ...(one.free ? [{ when: "downloads", label: "Remove what has come" }] : [])]}
+        ways={[...(one.resume ? [{ when: "resume", label: "Resume the download" }] : []), ...(one.free ? [{ when: "downloads", label: "Remove it" }] : [])]}
         onWay={(way) => run(title, way.when, way.when === "resume" ? { file: one.file } : { files: [one.file] })}
         onNo={here}
       />
@@ -208,8 +208,8 @@ function DialogGlydCut(props: { title: string; ask?: Ask; back: (begin: boolean)
           <DialogSelect
             title={props.title}
             options={[
-              ...all().map((one) => ({ title: GlydName.plain(one.model), value: one.file, category: "", searchText: one.model, footer: one.free ? "choose" : "left alone", detail: one.words })),
-              ...(free().length > 1 ? [{ title: "Remove all of them", value: " all", category: " ", footer: "", detail: "Says first what goes, and asks." }] : []),
+              ...all().map((one) => ({ title: GlydName.plain(one.model), value: one.file, category: "", searchText: one.model, footer: one.free ? "choose" : "in use", detail: one.words })),
+              ...(free().length > 1 ? [{ title: "Remove all", value: " all", category: " ", footer: "", detail: "Shows what would be removed first, and asks." }] : []),
               { title: "Back", value: " back", category: " ", footer: "", detail: undefined },
             ]}
             onSelect={(option) => choose(option.value)}
@@ -230,27 +230,27 @@ function DialogGlydRecords(props: { ask?: Ask; back: () => void }) {
   const lines = () => said()?.files.flatMap((file) => file.lines.map((line, at) => ({ line, value: `${file.name} ${at}`, category: file.name })).reverse()) ?? []
   const out = () => said()?.files.reduce((sum, file) => sum + file.left_out, 0) ?? 0
   return (
-    <Show when={trouble() === undefined && (said() === undefined || lines().length > 0)} fallback={<Told title="Records" words={trouble() ?? "Nothing is written down yet."} onNo={props.back} />}>
+    <Show when={trouble() === undefined && (said() === undefined || lines().length > 0)} fallback={<Told title="Log" words={trouble() ?? "The log is empty."} onNo={props.back} />}>
       <Show
         when={said()}
         fallback={
-          <DialogLayout header={<DialogHeader title="Records" />}>
+          <DialogLayout header={<DialogHeader title="Log" />}>
             <Spinner>One moment</Spinner>
           </DialogLayout>
         }
       >
         <DialogSelect
-          title="Records"
+          title="Log"
           searchInTitle
-          titlePlaceholder="Search the records"
+          titlePlaceholder="Search the log"
           options={[
             ...lines().map((one) => ({ title: one.line, value: one.value, category: one.category, detail: one.line })),
-            { title: "Back", value: " back", category: " ", detail: out() > 0 ? `${out()} lines are not shown: they may hold what somebody wrote.` : undefined },
+            { title: "Back", value: " back", category: " ", detail: out() > 0 ? `${out()} lines are left out because they may contain messages.` : undefined },
           ]}
           onSelect={(option) => {
             const one = lines().find((one) => one.value === option.value)
             if (!one) return props.back()
-            dialog.replace(() => <Told title="Records" words={one.line} onNo={() => dialog.replace(() => <DialogGlydRecords ask={props.ask} back={props.back} />)} />)
+            dialog.replace(() => <Told title="Log" words={one.line} onNo={() => dialog.replace(() => <DialogGlydRecords ask={props.ask} back={props.back} />)} />)
           }}
         />
       </Show>

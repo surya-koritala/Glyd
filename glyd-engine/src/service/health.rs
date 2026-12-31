@@ -141,8 +141,8 @@ impl Default for Around {
 /// `Around::named` by the Hub's list of the model's files: a file is kept by its content's name, so that name says which it is.
 fn named(p: &Part) -> Result<String, String> {
     let blob = p.file.rsplit('/').next().and_then(|n| n.strip_suffix(".incomplete")).unwrap_or("");
-    let listed = crate::hub::Hub::from_env().list(&p.model, "main").map_err(|e| format!("Hugging Face does not say what is left of it: {e}"))?;
-    let gone = || format!("{} has changed on Hugging Face since: this file is none of it any more.", p.model);
+    let listed = crate::hub::Hub::from_env().list(&p.model, "main").map_err(|e| format!("Couldn't check with Hugging Face what's left to download: {e}"))?;
+    let gone = || format!("{} has changed on Hugging Face since then, so this file is no longer part of it.", p.model);
     let file = listed.files.iter().find(|e| e.blob == blob).ok_or_else(gone)?;
     // (one file of several is named by its quantization)
     let one = Some(&file.path).filter(|f| f.to_ascii_lowercase().ends_with(".gguf")).and_then(|f| crate::gguf::quant_of(f));
@@ -226,9 +226,9 @@ impl Health {
         let one = |p: Part| {
             let old = ago(now.saturating_sub(p.written));
             let words = match (p.busy, p.left) {
-                (true, _) => format!("{}, last written to {old}. It may be going on now: it is left alone.", gb(p.bytes)),
-                (_, Some(left)) => format!("{}, last written to {old}. {} are still to come.", gb(p.bytes), gb(left)),
-                _ => format!("{}, last written to {old}. Another program began it.", gb(p.bytes)),
+                (true, _) => format!("{}, last active {old}. It may still be downloading, so Glyd leaves it alone.", gb(p.bytes)),
+                (_, Some(left)) => format!("{} downloaded, {} to go. Last active {old}.", gb(p.bytes), gb(left)),
+                _ => format!("{}, started by another app. Last active {old}.", gb(p.bytes)),
             };
             json!({"file": p.file, "model": p.model, "words": words, "free": !p.busy, "resume": !p.busy && p.left.is_some()})
         };
@@ -254,7 +254,7 @@ impl Health {
             match serde_json::from_str::<Value>(&run.said.text()).ok().filter(|v| v["checks"].is_array()) {
                 // (the checks and the service alone: the rest of what it prints is for a report)
                 Some(v) => self.found = Some(json!({"checks": v["checks"], "background": v["background"], "version": v["glyd_engine"]})),
-                None => why = Some(run.words().pop().unwrap_or_else(|| "glyd doctor ended and did not say why.".into())),
+                None => why = Some(run.words().pop().unwrap_or_else(|| "The check ended without saying why.".into())),
             }
         }
         let found = self.found.clone().unwrap_or_default();
@@ -263,11 +263,11 @@ impl Health {
         let wrong: Vec<Value> = checks().filter(|c| c["asks"] == true && c["id"] != "update").map(shown_wrong).collect();
         let fine: Vec<&Value> = checks().filter(|c| is_fine(c)).map(|c| &c["title"]).collect();
         let title = match (self.found.is_some(), wrong.len()) {
-            (false, _) if why.is_some() => "Glyd could not look how this computer stands".to_string(),
-            (false, _) => "Glyd looks how this computer stands".into(),
+            (false, _) if why.is_some() => "Glyd couldn't check this computer".to_string(),
+            (false, _) => "Checking this computer".into(),
             (_, 0) => "Everything is fine".into(),
-            (_, 1) => "One thing to look at".into(),
-            (_, n) => format!("{n} things to look at"),
+            (_, 1) => "1 thing needs your attention".into(),
+            (_, n) => format!("{n} things need your attention"),
         };
         Ok(json!({
             "object": "glyd.health",
@@ -288,27 +288,27 @@ impl Health {
     fn update(&self) -> Value {
         let own = env!("CARGO_PKG_VERSION");
         if let Some(to) = (self.around.staged)() {
-            return json!({"words": format!("Glyd {to} is downloaded and waits. This is {own}."), "mend": "install", "label": "Put it in place"});
+            return json!({"words": format!("Glyd {to} is ready to install. You have {own}."), "mend": "install", "label": "Install"});
         }
         let Some(u) = &self.newest else {
-            return json!({"words": format!("This is Glyd {own}."), "mend": "look", "label": "Look for a newer one"});
+            return json!({"words": format!("You have Glyd {own}."), "mend": "look", "label": "Check for updates"});
         };
         if u["later"] != true {
-            return json!({"words": update_words(u), "mend": "look", "label": "Look again"});
+            return json!({"words": update_words(u), "mend": "look", "label": "Check again"});
         }
         match self.moves() {
-            Ok(_) => json!({"words": update_words(u), "mend": "download", "label": "Download it"}),
+            Ok(_) => json!({"words": update_words(u), "mend": "download", "label": "Download"}),
             Err(how) => json!({"words": format!("{} {}", update_words(u), how.why()), "mend": null, "label": null}),
         }
     }
 
     /// What the last look for an update found, where `glyd update` moves this Glyd. Err: nobody looked, or another program updates it, and how.
     fn moves(&self) -> Result<&Value, No> {
-        let u = self.newest.as_ref().ok_or_else(|| no(409, "Look for an update first."))?;
+        let u = self.newest.as_ref().ok_or_else(|| no(409, "Check for updates first."))?;
         match (u["moves"] == true, u["by"].as_str(), u["command"].as_str()) {
             (true, ..) => Ok(u),
-            (_, Some(by), Some(c)) => Err(no(409, &format!("{by} installed this Glyd and updates it: {c}"))),
-            _ => Err(no(409, "This Glyd was not installed by Glyd's installer, which is what updates it.")),
+            (_, Some(by), Some(c)) => Err(no(409, &format!("This Glyd was installed with {by}, which also updates it: {c}"))),
+            _ => Err(no(409, "This Glyd wasn't installed with Glyd's installer, so it can't be updated from here.")),
         }
     }
 
@@ -323,61 +323,62 @@ impl Health {
             "start" => {
                 let b = (around.background)();
                 if b.running {
-                    return Err(no(409, "The background service runs already."));
+                    return Err(no(409, "The background service is already running."));
                 }
                 if b.login.is_none() {
-                    return Err(no(409, "The background service is not set up. Turning on its start at login sets it up."));
+                    return Err(no(409, "The background service isn't set up. Turn on \"Start when I log in\" to set it up."));
                 }
-                let words = format!("Glyd's background service is started, on port {}. Other programs on this computer can use its models then.", b.port);
+                let words = format!("Start Glyd in the background, on port {}? Other apps on this computer can then use your models.", b.port);
                 Asked {
                     words,
-                    label: "Start it",
+                    label: "Start",
                     shown: json!({"port": b.port}),
                     does: runs(&["service", "start"]),
-                    during: "The background service starts".into(),
-                    after: "The background service runs.".into(),
+                    during: "Starting Glyd in the background".into(),
+                    after: "Glyd is running in the background.".into(),
                 }
             }
             "login" => {
                 let on = v["on"].as_bool().ok_or_else(|| no(400, "\"on\": true or false"))?;
                 let b = (around.background)();
                 let (words, label, does) = match (b.login, on) {
-                    (Some(now), _) if now == on => return Err(no(409, if on { "It starts at login already." } else { "It does not start at login." })),
-                    (None, false) => return Err(no(409, "It does not start at login.")),
+                    (Some(now), _) if now == on => {
+                        return Err(no(409, if on { "It already starts when you log in." } else { "It doesn't start when you log in." }))
+                    }
+                    (None, false) => return Err(no(409, "It doesn't start when you log in.")),
                     (None, true) => (
                         format!(
-                            "Glyd's background service is set up for your account. It starts now and each time you log in, and other programs on this computer can use its models, on port {}.",
+                            "Set up Glyd to start when you log in? It starts now too, and other apps on this computer can use your models on port {}.",
                             b.port
                         ),
-                        "Set it up",
+                        "Set up",
                         runs(&["service", "install"]),
                     ),
-                    (_, true) => ("Glyd's background service starts each time you log in.".into(), "Turn it on", runs(&["service", "login", "on"])),
-                    (_, false) => (
-                        "Glyd's background service does not start any more when you log in. If it runs now, it goes on running.".into(),
-                        "Turn it off",
-                        runs(&["service", "login", "off"]),
-                    ),
+                    (_, true) => ("Start Glyd in the background each time you log in?".into(), "Turn on", runs(&["service", "login", "on"])),
+                    (_, false) => {
+                        ("Stop starting Glyd when you log in? If it's running now, it keeps running.".into(), "Turn off", runs(&["service", "login", "off"]))
+                    }
                 };
                 let after = match (b.login, on) {
-                    (None, _) => "The background service is set up. It runs now, and starts each time you log in.",
-                    (_, true) => "The background service starts each time you log in.",
-                    _ => "The background service does not start any more when you log in.",
+                    (None, _) => "Glyd is set up. It's running now, and starts each time you log in.",
+                    (_, true) => "Glyd now starts each time you log in.",
+                    _ => "Glyd no longer starts when you log in.",
                 };
                 let shown = json!({"on": on, "installed": b.login.is_some(), "port": b.port});
                 Asked { words, label, shown, does, during: "One moment".into(), after: after.into() }
             }
             "kernels" => {
-                let m = mended("kernels").ok_or_else(|| no(409, "Nothing of Glyd's is missing for this graphics card."))?;
+                let m = mended("kernels").ok_or_else(|| no(409, "Nothing is missing for this graphics card."))?;
                 let (package, bytes) = (m["package"].as_str().unwrap_or(""), m["bytes"].as_u64().unwrap_or(0));
-                let words = format!("Glyd downloads its part for this graphics card, {}, from its own release, and checks it.", gb(bytes));
+                let words =
+                    format!("Download the files Glyd needs for this graphics card ({})? They come from Glyd's own release, and Glyd checks them.", gb(bytes));
                 Asked {
                     words,
-                    label: "Download it",
+                    label: "Download",
                     shown: json!({"package": package, "bytes": bytes}),
                     does: runs(&["backend", "fetch", package]),
                     during: format!("Downloading {}", gb(bytes)),
-                    after: "Glyd's part for this graphics card is here.".into(),
+                    after: "The files for this graphics card are ready.".into(),
                 }
             }
             "downloads" => {
@@ -385,13 +386,13 @@ impl Health {
                 let here = crate::unfinished::scan(&around.hub, now_secs());
                 let picked: Vec<Part> = here.into_iter().filter(|p| !p.busy && names.contains(&p.file.as_str())).collect();
                 if names.is_empty() || picked.len() != names.len() {
-                    return Err(no(409, "These downloads are not as they were shown any more, or something goes on with one of them now. Look again."));
+                    return Err(no(409, "These downloads have changed since you saw them, or one of them is active again. Check again."));
                 }
                 let each: Vec<String> =
-                    picked.iter().map(|p| format!("{}, {}, last written to {}", p.model, gb(p.bytes), ago(now_secs().saturating_sub(p.written)))).collect();
+                    picked.iter().map(|p| format!("{}, {}, last active {}", p.model, gb(p.bytes), ago(now_secs().saturating_sub(p.written)))).collect();
                 let words = format!(
-                    "What has come of {} is taken off this computer, which frees {}: {}. To have it later it has to be downloaded from the start.",
-                    if picked.len() == 1 { "this download" } else { "these downloads" },
+                    "Remove {} and free up {}? {}. If you want it later, the download starts over.",
+                    if picked.len() == 1 { "this unfinished download" } else { "these unfinished downloads" },
                     gb(picked.iter().map(|p| p.bytes).sum()),
                     each.join("; ")
                 );
@@ -399,14 +400,14 @@ impl Health {
             }
             "resume" => {
                 let here = crate::unfinished::scan(&around.hub, now_secs());
-                let p = here.into_iter().find(|p| p.file == v["file"] && !p.busy).ok_or_else(|| no(409, "This download is not as it was shown any more."))?;
-                let left = p.left.ok_or_else(|| no(409, "Another program began this download: it goes on with it there."))?;
+                let p = here.into_iter().find(|p| p.file == v["file"] && !p.busy).ok_or_else(|| no(409, "This download has changed since you saw it."))?;
+                let left = p.left.ok_or_else(|| no(409, "Another app started this download. Continue it there."))?;
                 let name = (around.named)(&p).map_err(|why| no(409, &why))?;
-                let words = format!("Glyd goes on with the download of {}: {} are still to come.", p.model, gb(left));
+                let words = format!("Continue downloading {}? There's {} to go.", p.model, gb(left));
                 let shown = json!({"file": p.file, "left": left, "model": name});
                 Asked {
                     words,
-                    label: "Go on",
+                    label: "Resume",
                     shown,
                     does: runs(&["pull", &name]),
                     during: format!("Downloading {}", p.model),
@@ -418,39 +419,38 @@ impl Health {
                 let to = (around.staged)().ok_or_else(|| self.moves().err().unwrap_or_else(|| no(409, "Download it first.")))?;
                 let own = env!("CARGO_PKG_VERSION");
                 let service = (around.background)().running;
-                let mut words =
-                    format!("Glyd {to} takes the place of {own}. Glyd Code has to be closed and opened again afterwards: until then it is the old one.");
+                let mut words = format!("Install Glyd {to} in place of {own}? Close Glyd Code and open it again afterward to use the new version.");
                 if service {
-                    words += " The background service starts again by itself, once it answers nobody.";
+                    words += " The background service restarts on its own once it isn't answering anyone.";
                 }
                 let restarts: &[&str] = if service { &["Glyd Code", "the background service"] } else { &["Glyd Code"] };
                 Asked {
                     words,
-                    label: "Put it in place",
+                    label: "Install",
                     shown: json!({"version": to, "from": own, "restarts": restarts}),
                     does: runs(&["update", &to]),
-                    during: format!("Putting Glyd {to} in place"),
-                    after: format!("Glyd {to} is in place. Close Glyd Code and open it again to use it."),
+                    during: format!("Installing Glyd {to}"),
+                    after: format!("Glyd {to} is installed. Close Glyd Code and open it again to use it."),
                 }
             }
             "download" => {
                 let u = self.moves()?;
-                let to = u["newest"].as_str().filter(|_| u["later"] == true).ok_or_else(|| no(409, "This is the newest Glyd."))?;
+                let to = u["newest"].as_str().filter(|_| u["later"] == true).ok_or_else(|| no(409, "You have the latest Glyd."))?;
                 if (around.staged)().as_deref() == Some(to) {
-                    return Err(no(409, "It is downloaded already."));
+                    return Err(no(409, "It's already downloaded."));
                 }
-                let size = u["bytes"].as_u64().map_or("its size is not known".into(), gb);
+                let size = u["bytes"].as_u64().map_or("size unknown".into(), gb);
                 let words = format!(
-                    "Glyd {to} is downloaded ({size}, and the part for this graphics card) and checked. This Glyd, {}, stays as it is until you put the new one in place.",
+                    "Download Glyd {to} ({size}, plus the files for this graphics card)? Glyd checks it, and you keep using {} until you install the new version.",
                     env!("CARGO_PKG_VERSION")
                 );
                 Asked {
                     words,
-                    label: "Download it",
+                    label: "Download",
                     shown: json!({"version": to, "bytes": u["bytes"]}),
                     does: runs(&["update", "--download", to]),
                     during: format!("Downloading Glyd {to}"),
-                    after: format!("Glyd {to} is downloaded and checked."),
+                    after: format!("Glyd {to} is downloaded and ready to install."),
                 }
             }
             _ => return Err(no(400, "\"mend\": start, login, kernels, downloads, resume, look, download or install")),
@@ -486,13 +486,13 @@ impl Health {
         let now = self.progress();
         let Some(name) = v["mend"].as_str() else { return Ok(now) };
         if now["running"] == true {
-            return Err(no(409, "Glyd is at something else here: one at a time."));
+            return Err(no(409, "Glyd is busy with something else here. Try again in a moment."));
         }
         // (a look changes nothing: it is not asked about)
         if name == "look" {
             let words = ["update", "--check", "--json"].map(str::to_string);
             let run = Run::start(self.command(&words, None)?, &self.around.papers, false)?;
-            self.mending = Some(Mending { name: name.into(), run, during: "Looking for a newer Glyd".into(), after: String::new() });
+            self.mending = Some(Mending { name: name.into(), run, during: "Checking for updates".into(), after: String::new() });
             return Ok(self.progress());
         }
         let a = self.asked(name, v)?;
@@ -507,10 +507,10 @@ impl Health {
                 let (n, bytes) = crate::unfinished::free(&self.around.hub, &parts, now_secs()).map_err(|why| no(409, &why))?;
                 let left = match parts.len() - n {
                     0 => String::new(),
-                    more => format!(" {more} stayed: something holds it."),
+                    more => format!(" {more} couldn't be removed because something is using it."),
                 };
                 self.mending = None;
-                Ok(json!({"object": "glyd.mend", "mend": name, "running": false, "done": n > 0, "words": [format!("{} are free.{left}", gb(bytes))]}))
+                Ok(json!({"object": "glyd.mend", "mend": name, "running": false, "done": n > 0, "words": [format!("Freed up {}.{left}", gb(bytes))]}))
             }
             Does::Runs(words) => {
                 let run = Run::start(self.command(&words, file)?, &self.around.papers, false)?;
@@ -550,9 +550,9 @@ fn is_fine(c: &Value) -> bool {
 /// for those who know.
 fn shown_wrong(c: &Value) -> Value {
     let (mend, label) = match c["mend"]["name"].as_str() {
-        Some("start") => (Some("start"), "Start it"),
-        Some("kernels") => (Some("kernels"), "Download it"),
-        Some("downloads") => (Some("downloads"), "Show them"),
+        Some("start") => (Some("start"), "Start"),
+        Some("kernels") => (Some("kernels"), "Download"),
+        Some("downloads") => (Some("downloads"), "Show"),
         _ => (None, ""),
     };
     let detail = [&c["found"], &c["fix"]].iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(". ");
@@ -563,9 +563,9 @@ fn shown_wrong(c: &Value) -> Value {
 fn login_words(b: &Value) -> Value {
     let on = b["login"] == true;
     let words = match (on, b["running"] == true) {
-        (true, _) => "Glyd's background service starts each time you log in, so that other programs on this computer can use its models.",
-        (_, true) => "Glyd's background service runs now, and does not start when you log in.",
-        _ => "Other programs on this computer can use Glyd's models where its background service runs. Glyd Code does not need it.",
+        (true, _) => "Glyd starts in the background each time you log in, so other apps can use your models.",
+        (_, true) => "Glyd is running in the background now, but doesn't start when you log in.",
+        _ => "Keeps Glyd running in the background so other apps can use your models. Glyd Code works without it.",
     };
     json!({"on": on, "words": words})
 }
@@ -574,10 +574,10 @@ fn login_words(b: &Value) -> Value {
 fn update_words(u: &Value) -> String {
     let (own, to) = (u["installed"].as_str().unwrap_or(""), u["newest"].as_str());
     match (to, u["later"] == true, u["staged"].as_str()) {
-        (Some(to), true, Some(staged)) if staged == to => format!("Glyd {to} is out and downloaded already. This is {own}."),
-        (Some(to), true, _) => format!("Glyd {to} is out. This is {own}."),
-        (Some(_), false, _) => format!("This is the newest Glyd, {own}."),
-        _ => format!("It is not known whether there is a newer Glyd than {own}: {}", u["why"].as_str().unwrap_or("nobody said")),
+        (Some(to), true, Some(staged)) if staged == to => format!("Glyd {to} is available and already downloaded. You have {own}."),
+        (Some(to), true, _) => format!("Glyd {to} is available. You have {own}."),
+        (Some(_), false, _) => format!("You have the latest version, Glyd {own}."),
+        _ => format!("You have Glyd {own}. Couldn't check for a newer one: {}", u["why"].as_str().unwrap_or("no reason was given")),
     }
 }
 
@@ -764,7 +764,7 @@ esac
             let before = self.ran();
             let (code, asked) = self.ask(body.clone());
             assert_eq!((code, &asked["ask"], &asked["running"], &asked["changed"]), (200, &json!(true), &json!(false), &json!(false)), "{asked}");
-            assert!(asked["words"][0].as_str().unwrap().ends_with('.') && !asked["label"].as_str().unwrap().is_empty(), "{asked}");
+            assert!(asked["words"][0].as_str().unwrap().ends_with(['.', '?']) && !asked["label"].as_str().unwrap().is_empty(), "{asked}");
             // (a yes to something else is no yes)
             let with = |yes: Value| {
                 let mut b = body.clone();
@@ -808,23 +808,20 @@ esac
         let p = Place::new();
         let (_, v) = p.ask(json!({"do": "health"}));
         assert_eq!((&v["object"], &v["running"], &v["wrong"], &v["login"]), (&json!("glyd.health"), &json!(false), &json!([]), &Value::Null), "{v}");
-        assert_eq!((&v["title"], &v["update"]["mend"]), (&json!("Glyd looks how this computer stands"), &json!("look")));
+        assert_eq!((&v["title"], &v["update"]["mend"]), (&json!("Checking this computer"), &json!("look")));
         assert!(p.ran().is_empty(), "only where it is asked for");
         // a doctor that says nothing is said
         assert_eq!(p.ask(json!({"do": "health", "begin": true})).1["running"], true);
         let v = p.end(json!({"do": "health"}));
-        assert_eq!((&v["why"], &v["title"]), (&json!("no doctor here"), &json!("Glyd could not look how this computer stands")));
+        assert_eq!((&v["why"], &v["title"]), (&json!("no doctor here"), &json!("Glyd couldn't check this computer")));
         p.put("doctor", DOCTOR);
         p.ask(json!({"do": "health", "begin": true}));
         let v = p.end(json!({"do": "health"}));
-        assert_eq!((&v["title"], &v["why"], &v["login"]["on"]), (&json!("2 things to look at"), &Value::Null, &json!(true)), "{v}");
+        assert_eq!((&v["title"], &v["why"], &v["login"]["on"]), (&json!("2 things need your attention"), &Value::Null, &json!(true)), "{v}");
         // (what is not here, and what is short but asks nothing, is not called fine)
         assert_eq!(v["fine"], json!(["Hugging Face", "Graphics card"]));
         let one = &v["wrong"][0];
-        assert_eq!(
-            (&one["words"], &one["mend"], &one["label"], &one["todo"]),
-            (&json!("It is missing."), &json!("kernels"), &json!("Download it"), &Value::Null)
-        );
+        assert_eq!((&one["words"], &one["mend"], &one["label"], &one["todo"]), (&json!("It is missing."), &json!("kernels"), &json!("Download"), &Value::Null));
         let two = &v["wrong"][1];
         assert_eq!(
             (&two["mend"], &two["label"], &two["todo"], &two["detail"]),
@@ -841,10 +838,10 @@ esac
         // the service: started where it is set up, set up where start at login is turned on
         p.background(false, Some(true));
         let (asked, v) = p.mended(json!({"do": "mend", "mend": "start"}));
-        assert_eq!((&asked["shown"], &v["done"], &v["words"]), (&json!({"port": 11434}), &json!(true), &json!(["The background service runs."])));
+        assert_eq!((&asked["shown"], &v["done"], &v["words"]), (&json!({"port": 11434}), &json!(true), &json!(["Glyd is running in the background."])));
         p.background(false, None);
         let (asked, _) = p.mended(json!({"do": "mend", "mend": "login", "on": true}));
-        assert!(asked["words"][0].as_str().unwrap().contains("set up for your account"), "{asked}");
+        assert!(asked["words"][0].as_str().unwrap().contains("start when you log in"), "{asked}");
         // (what came of it is said, a failure too)
         p.background(true, Some(true));
         let (_, v) = p.mended(json!({"do": "mend", "mend": "login", "on": false}));
@@ -869,25 +866,25 @@ esac
     #[cfg(unix)]
     fn an_update_is_looked_for_downloaded_and_put_in_place() {
         let p = Place::new();
-        assert!(p.why(json!({"do": "mend", "mend": "download"}), 409).contains("Look for an update first"));
+        assert!(p.why(json!({"do": "mend", "mend": "download"}), 409).contains("Check for updates first"));
         // a look that fails is said, and is no news
         p.ask(json!({"do": "mend", "mend": "look"}));
         assert_eq!(p.end(json!({"do": "mend"}))["done"], false);
         p.put("look", &release(""));
         p.ask(json!({"do": "mend", "mend": "look"}));
         let v = p.end(json!({"do": "mend"}));
-        assert_eq!((&v["done"], &v["words"]), (&json!(true), &json!(["Glyd 9.9.9 is out. This is 0.48.0."])));
+        assert_eq!((&v["done"], &v["words"]), (&json!(true), &json!(["Glyd 9.9.9 is available. You have 0.48.0."])));
         let next = |p: &Place| p.ask(json!({"do": "health"})).1["update"].clone();
-        assert_eq!(next(&p), json!({"words": "Glyd 9.9.9 is out. This is 0.48.0.", "mend": "download", "label": "Download it"}));
+        assert_eq!(next(&p), json!({"words": "Glyd 9.9.9 is available. You have 0.48.0.", "mend": "download", "label": "Download"}));
         // the download, with its size; nothing else beside it
         let (_, asked) = p.ask(json!({"do": "mend", "mend": "download"}));
         assert_eq!(asked["shown"], json!({"version": "9.9.9", "bytes": 105_000_000}));
         assert!(asked["words"][0].as_str().unwrap().contains("105 MB"), "{asked}");
         let (_, v) = p.ask(json!({"do": "mend", "mend": "download", "yes": asked["shown"]}));
-        assert_eq!((&v["running"], &v["words"]), (&json!(true), &json!(["Downloading Glyd 9.9.9"])));
+        assert!(v["running"] == true && v["words"][0].as_str().unwrap().starts_with("Downloading Glyd"), "{v}");
         p.background(false, Some(true));
-        assert!(p.why(json!({"do": "mend", "mend": "start"}), 409).contains("one at a time"));
-        assert!(p.why(json!({"do": "mend", "mend": "look"}), 409).contains("one at a time"));
+        assert!(p.why(json!({"do": "mend", "mend": "start"}), 409).contains("busy with something else"));
+        assert!(p.why(json!({"do": "mend", "mend": "look"}), 409).contains("busy with something else"));
         // (what it is, until it has said how far it is)
         let mut seen: Vec<Value> = Vec::new();
         while seen.last().is_none_or(|w| w == "Downloading Glyd 9.9.9" || w == "Downloading Glyd: 10% (10 MB of 105 MB)") && seen.len() < 500 {
@@ -898,19 +895,19 @@ esac
         }
         assert_eq!(seen.last().unwrap(), "Downloading Glyd: 40% (42 MB of 105 MB, 3s left)");
         p.put("go", "");
-        assert_eq!(p.end(json!({"do": "mend"}))["words"], json!(["Glyd 9.9.9 is downloaded and checked."]));
+        assert_eq!(p.end(json!({"do": "mend"}))["words"], json!(["Glyd 9.9.9 is downloaded and ready to install."]));
         // in place: what restarts is said and is part of the yes
         assert!(p.why(json!({"do": "mend", "mend": "install"}), 409).contains("Download it first"));
         p.now.lock().unwrap().1 = Some("9.9.9".into());
-        assert!(p.why(json!({"do": "mend", "mend": "download"}), 409).contains("downloaded already"));
-        assert_eq!((&next(&p)["mend"], &next(&p)["label"]), (&json!("install"), &json!("Put it in place")));
+        assert!(p.why(json!({"do": "mend", "mend": "download"}), 409).contains("already downloaded"));
+        assert_eq!((&next(&p)["mend"], &next(&p)["label"]), (&json!("install"), &json!("Install")));
         let old = p.ask(json!({"do": "mend", "mend": "install"})).1;
         assert_eq!(old["shown"]["restarts"], json!(["Glyd Code"]));
         p.background(true, Some(true));
         assert_eq!(p.ask(json!({"do": "mend", "mend": "install", "yes": old["shown"]})).1["changed"], true, "the service restarts now too");
         let (asked, v) = p.mended(json!({"do": "mend", "mend": "install"}));
         let words = asked["words"][0].as_str().unwrap();
-        assert!(words.contains("closed and opened again") && words.contains("background service starts again"), "{words}");
+        assert!(words.contains("Close Glyd Code and open it again") && words.contains("background service restarts"), "{words}");
         assert_eq!(asked["shown"]["restarts"], json!(["Glyd Code", "the background service"]));
         assert!(v["words"][0].as_str().unwrap().contains("Close Glyd Code and open it again"), "{v}");
         assert_eq!(p.ran(), ["update --check --json", "update --check --json", "update --download 9.9.9", "update 9.9.9"]);
@@ -925,11 +922,12 @@ esac
         p.end(json!({"do": "mend"}));
         let brew = next(&p);
         assert!(
-            brew["mend"].is_null() && brew["words"].as_str().unwrap().ends_with("Homebrew installed this Glyd and updates it: brew upgrade glyd"),
+            brew["mend"].is_null()
+                && brew["words"].as_str().unwrap().ends_with("This Glyd was installed with Homebrew, which also updates it: brew upgrade glyd"),
             "{brew}"
         );
         for m in ["download", "install"] {
-            assert!(p.why(json!({"do": "mend", "mend": m}), 409).contains("Homebrew installed this Glyd and updates it: brew upgrade glyd"));
+            assert!(p.why(json!({"do": "mend", "mend": m}), 409).contains("This Glyd was installed with Homebrew, which also updates it: brew upgrade glyd"));
         }
     }
 
@@ -990,11 +988,11 @@ esac
             [&json!(true), &json!(true), &json!(true), &json!(false)]
         );
         assert_eq!([&of(busy)["free"], &of(busy)["resume"]], [&json!(false), &json!(false)]);
-        assert!(of(ours)["words"].as_str().unwrap().contains("3 days ago") && of(busy)["words"].as_str().unwrap().contains("left alone"), "{v}");
+        assert!(of(ours)["words"].as_str().unwrap().contains("3 days ago") && of(busy)["words"].as_str().unwrap().contains("leaves it alone"), "{v}");
         // on with it: Glyd's own alone
         let (asked, _) = p.mended(json!({"do": "mend", "mend": "resume", "file": ours}));
         assert_eq!((&asked["shown"]["model"], p.ran()), (&json!("org/a:Q4_K_M"), vec!["pull org/a:Q4_K_M".to_string()]));
-        assert!(p.why(json!({"do": "mend", "mend": "resume", "file": theirs}), 409).contains("Another program began"));
+        assert!(p.why(json!({"do": "mend", "mend": "resume", "file": theirs}), 409).contains("Another app started"));
         // away: not what is written to, not what is no download, not a place elsewhere, and not one that is right beside one that is not
         for files in [json!([busy]), json!([]), json!(["models--org--a/blobs/whole"]), json!(["../doctor"]), json!([theirs, busy]), Value::Null] {
             p.why(json!({"do": "mend", "mend": "downloads", "files": files}), 409);

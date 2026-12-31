@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { answer, changed, fits, health, look, mend, over, records, save, show, tried, trying, type Row, defaults } from "../src/util/glyd-settings"
+import { answer, changed, fits, health, keeps, look, mend, over, records, save, show, tried, trying, type Row, defaults } from "../src/util/glyd-settings"
 
 const row = (more: Partial<Row> = {}): Row => ({
   key: "context",
@@ -20,7 +20,7 @@ const row = (more: Partial<Row> = {}): Row => ({
 test("the settings are what Glyd says", async () => {
   const parts = [{ id: "model", title: "This model: m", rows: [row()] }]
   expect(await show("m", async (body) => ({ said: { ...body, parts } }))).toEqual({ do: "show", model: "m", parts } as never)
-  expect(await show("m", async () => ({ said: { object: "error" } }))).toEqual({ trouble: "This Glyd has no settings to show: update it with glyd update." })
+  expect(await show("m", async () => ({ said: { object: "error" } }))).toEqual({ trouble: "This version of Glyd has no settings to show. Update it with glyd update." })
   expect(await show("m", async () => ({ trouble: "it does not answer" }))).toEqual({ trouble: "it does not answer" })
   expect(await fits("m", async () => ({ said: { context: { words: "Up to 8,192 fit on this computer" } } }))).toBe("Up to 8,192 fit on this computer")
   expect(await fits("m", async () => ({ said: { context: { words: null } } }))).toBeUndefined()
@@ -45,7 +45,7 @@ test("the choice of a conversation goes over the setting for thinking", () => {
 })
 
 test("a change of the settings file by another program is told, and answered for the state that was shown", async () => {
-  const change = { title: "changed", text: "by another", ways: [{ when: "back", label: "Put it back" }], lines: ["- a = 1", "+ a = 2"], sum: "ab" }
+  const change = { title: "changed", text: "by another", ways: [{ when: "back", label: "Undo the changes" }], lines: ["- a = 1", "+ a = 2"], sum: "ab" }
   expect(await changed(async () => ({ said: { changed: true, ...change } }))).toEqual({ changed: true, ...change } as never)
   expect([await changed(async () => ({ said: { changed: false } })), await changed(async () => ({ trouble: "no answer" }))]).toEqual([undefined, undefined])
   const asked: unknown[] = []
@@ -95,4 +95,12 @@ test("health is what Glyd says, and a mend carries what was shown", async () => 
   // (a Glyd that knows none of it)
   for (const old of [await health(true, async () => ({ said: { object: "error" } })), await records(async () => ({ said: {} })), await mend("look", {}, undefined, async () => ({ said: {} }))])
     expect(old).toHaveProperty("trouble")
+})
+
+test("to keep the settings as they are is offered once", () => {
+  const use = { when: "1", label: "Use 1" }
+  expect(keeps([{ when: "stop", label: "Keep my settings" }, use])).toBe(false)
+  expect(keeps([use])).toBe("Keep my settings")
+  // (nothing was found: there is only a way back)
+  expect(keeps([])).toBeUndefined()
 })

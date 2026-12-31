@@ -26,7 +26,7 @@ test("the server's own page alone asks for Glyd's settings", async () => {
     { "x-glyd-page": word, host },
     { "x-glyd-page": word, origin: page.origin },
   ])
-    expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+    expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Glyd's settings can only be changed from Glyd Code's own page." })
   expect(await GlydSettings.call(page, "shutdown", {}, ask)).toEqual({ trouble: "Glyd's settings have no shutdown." })
   expect(asked).toHaveLength(1)
   // (how this computer stands, one mend and the records go the same way)
@@ -54,15 +54,15 @@ test("the page's download is one at a time, goes on by itself and says how far i
   }
   const listed = async () => ((await download("more", {})) as any).said
   // (nothing is said yes to that the page has not shown)
-  expect(await download("pull", { model: one.id })).toEqual({ trouble: `${one.id} was not shown here: look at the list first.` })
-  expect(await listed()).toMatchObject({ looking: false, models: [{ id: one.id, size: "19.5 GB", about: expect.stringContaining("19.5 GB to download into ~/models, which takes about 9 minutes.") }] })
+  expect(await download("pull", { model: one.id })).toEqual({ trouble: `${one.id} wasn't in the list you were shown. Open the list again first.` })
+  expect(await listed()).toMatchObject({ looking: false, models: [{ id: one.id, size: "19.5 GB", about: expect.stringContaining("19.5 GB download, about 9 minutes. It's saved in ~/models.") }] })
   expect(begun).toHaveLength(0)
   await download("pull", { model: one.id })
   begun[0]!.shown(5, 10)
   expect((await listed()).download).toEqual({ model: one.id, here: 5, all: 10, state: "running" })
   // (asked for again it is the same one, and another waits its turn)
   await download("pull", { model: one.id })
-  expect(await download("pull", { model: "another" })).toEqual({ trouble: `${one.id} is on its way: one model is downloaded at a time.` })
+  expect(await download("pull", { model: "another" })).toEqual({ trouble: `${one.id} is still downloading. Only one model can download at a time.` })
   expect(begun).toHaveLength(1)
   await download("pull", { stop: true })
   expect([begun[0]!.signal.aborted, (await listed()).download.state]).toEqual([true, "stopped"])
@@ -77,9 +77,9 @@ test("the page's download is one at a time, goes on by itself and says how far i
   begun[2]!.end()
   await Bun.sleep(1)
   expect((await listed()).download.state).toBe("done")
-  expect(await GlydSettings.downloads(() => undefined, from)("pull", { model: one.id })).toEqual({ trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." })
+  expect(await GlydSettings.downloads(() => undefined, from)("pull", { model: one.id })).toEqual({ trouble: "Models can't be downloaded from here. Use glyd pull MODEL in a terminal." })
   // (no plugin of the page begins one)
-  expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+  expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Glyd's settings can only be changed from Glyd Code's own page." })
 })
 
 test("a download that was stopped says how much of it is kept, and goes on with what is missing", async () => {

@@ -83,7 +83,7 @@ impl Downloads {
 
     fn look(&self) -> Result<(), String> {
         if let Some(by) = crate::net::offline() {
-            return Err(format!("nothing is downloaded offline ({by})"));
+            return Err(format!("Glyd is offline ({by}), so nothing can be downloaded"));
         }
         let before = self.of_last_time();
         self.looked().before = before;
@@ -105,7 +105,7 @@ impl Downloads {
             };
             *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
         };
-        which::ranked(&wanted, &manifest, room, &seen).map_err(|_| "it could not be worked out what this computer runs".to_string())?;
+        which::ranked(&wanted, &manifest, room, &seen).map_err(|_| "Glyd couldn't work out what this computer can run".to_string())?;
         let why = why.into_inner().unwrap_or_else(|e| e.into_inner());
         why.map_or(Ok(()), Err)
     }
@@ -161,7 +161,7 @@ impl Downloads {
     fn one(&self, typed: &str) -> Result<which::Offer, String> {
         let name = named(typed);
         if let Some(by) = crate::net::offline() {
-            return Err(format!("nothing is downloaded offline ({by})"));
+            return Err(format!("Glyd is offline ({by}), so nothing can be downloaded"));
         }
         let manifest = crate::models::Manifest::load();
         let (repo, _) = crate::service::hub_model(&name, &manifest).map_err(|(_, why)| why)?;
@@ -185,16 +185,16 @@ impl Downloads {
         let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
         let fits = match which::one_named(&wanted, &name, room).map_err(words)? {
             Ok(fits) => fits,
-            Err(why) => return Err(format!("{name} does not run on this computer: {why}")),
+            Err(why) => return Err(format!("{name} doesn't run on this computer: {why}")),
         };
         let (fits, bytes) = which::as_downloaded(&wanted, fits, &entry, room)
             .map_err(words)?
-            .ok_or_else(|| format!("{name} calls no tools, and a coding agent does all of its work through them: glyd run {name} chats with it"))?;
+            .ok_or_else(|| format!("{name} can't use tools, and a coding agent needs them for everything it does. To chat with it: glyd run {name}"))?;
         if bytes == 0 {
-            return Err(format!("{} is on this computer already.", fits.name));
+            return Err(format!("{} is already on this computer.", fits.name));
         }
         if !which::goes_on(which::room_on_the_disk(&self.cache), bytes + fits.grows) {
-            return Err(format!("{} is a download of {}, and the disk has not that much room.", fits.name, crate::models::size(bytes)));
+            return Err(format!("{} is a {} download, and there isn't enough room on the disk.", fits.name, crate::models::size(bytes)));
         }
         Ok(which::Offer::of(fits, &entry, bytes, &self.cache))
     }
@@ -204,7 +204,7 @@ impl Downloads {
 fn said(o: &which::Offer) -> Value {
     json!({
         "id": o.fits.name, "repo": o.repo, "released": o.released, "license": o.license, "bytes": o.bytes, "into": o.into,
-        "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, which::LINE)),
+        "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbps", which::how_long(o.bytes, which::LINE)),
     })
 }
 
@@ -240,7 +240,7 @@ impl crate::service::More for Downloads {
         let name = v["model"].as_str().unwrap_or("");
         match self.looked().list().iter().any(|m| m["id"] == name) {
             true => Ok(name.to_string()),
-            false => Err(format!("{name} is none of the models offered here for a download: glyd pull has any")),
+            false => Err(format!("{name} isn't one of the models offered here. glyd pull downloads any model.")),
         }
     }
 
@@ -278,11 +278,11 @@ mod tests {
         assert_eq!(one["repo"], e.repo);
         assert_eq!(
             (one["takes"].as_str(), one["runs"].as_str()),
-            (Some("6 minutes at 100 Mbit/s"), Some("on the graphics card, with a context of 32,768 tokens"))
+            (Some("6 minutes at 100 Mbps"), Some("on the graphics card, with a chat length of 32,768 tokens"))
         );
         assert_eq!(d.wanted(br#"{"model":"fam:8b:linnet"}"#).as_deref(), Ok("fam:8b:linnet"));
         for other in [&br#"{"model":"fam:8b"}"#[..], b"{}", b"words"] {
-            assert!(d.wanted(other).unwrap_err().contains("none of the models offered"));
+            assert!(d.wanted(other).unwrap_err().contains("isn't one of the models offered"));
         }
     }
 

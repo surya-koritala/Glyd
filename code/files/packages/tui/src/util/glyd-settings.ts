@@ -42,7 +42,7 @@ export type Trouble = { readonly trouble: string; readonly nearest?: string }
 export type Ask = (body: Readonly<Record<string, unknown>>) => Promise<Answer>
 
 const read = <T>(answer: Answer, well: (said: any) => boolean): T | Trouble =>
-  "trouble" in answer ? answer : well(answer.said) ? (answer.said as T) : { trouble: "This Glyd has no settings to show: update it with glyd update." }
+  "trouble" in answer ? answer : well(answer.said) ? (answer.said as T) : { trouble: "This version of Glyd has no settings to show. Update it with glyd update." }
 
 /** The settings for `model`; those of all models alone where the conversation's model is not Glyd's (""). */
 export const show = async (model: string, ask: Ask = GlydScreen.settings) =>
@@ -88,6 +88,9 @@ export const own = async (one: Own, yes = false, ask: Ask = GlydScreen.settings)
 export const trying = async (model: string, begin: boolean, ask: Ask = GlydScreen.settings) =>
   read<Try>(await ask({ do: "try", model, ...(begin && { begin }) }), (said) => Array.isArray(said?.words) && Array.isArray(said.choices))
 
+/** What the way back is called beside `choices`: to keep what there is stands once, among Glyd's own choices or there. */
+export const keeps = (choices: readonly Way[]) => (choices.some((one) => one.when === "stop") ? false : choices.length > 0 ? "Keep my settings" : undefined)
+
 /** Ends it: with the choice `when`, which Glyd then writes, or with none (`stop`). */
 export const tried = async (model: string, when: string, ask: Ask = GlydScreen.settings) =>
   read<{ words: string | readonly string[] }>(await ask({ do: "try", model, answer: when }), (said) => said?.words !== undefined)
@@ -95,7 +98,7 @@ export const tried = async (model: string, when: string, ask: Ask = GlydScreen.s
 /** What the conversation itself asks for, which goes over the setting: the choice under /variants, sent with every message. */
 export function over(row: Row, variant: string | undefined) {
   if (row.key !== "no_think" || !variant || variant === "default") return
-  return `This conversation asks for "${variant}" (/variants), and that holds for it.`
+  return `This chat is set to "${variant}" (/variants), which overrides this.`
 }
 
 /** A change of Glyd's settings file that the person has not answered for, in Glyd's words, with their two answers. */

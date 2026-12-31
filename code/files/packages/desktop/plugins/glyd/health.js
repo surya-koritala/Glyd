@@ -191,7 +191,7 @@ exports.part = (ctx, ask, changed, plain) => {
                 fine = !fine;
                 changed.Fire();
             };
-            all.push(row("fine", I18n.T("health.fine", { count: now.fine.length }), fine ? now.fine.join(" \u00b7 ") : "", ui.row({ key: "fine-do", gap: 8 }, [...(now.running ? [] : [again()]), button("fine-open", I18n.T(fine ? "settings.hide" : "settings.show"), I18n.T("health.title"), toggle, { disabled: false })])));
+            all.push(row("fine", now.fine.length === 1 ? I18n.T("health.fine.one") : I18n.T("health.fine", { count: now.fine.length }), fine ? now.fine.join(" \u00b7 ") : "", ui.row({ key: "fine-do", gap: 8 }, [...(now.running ? [] : [again()]), button("fine-open", I18n.T(fine ? "settings.hide" : "settings.show"), I18n.T("health.title"), toggle, { disabled: false })])));
         }
         const next = now.update.mend;
         all.push(row("version", version, now.update.words, next == null ? null : busy === next ? working("version") : button("version-do", now.update.label, version, () => mend(version, next))));

@@ -3796,7 +3796,7 @@ impl Server {
         let missing = hub.missing(&remote, &wanted);
         if let Some(shown) = most.filter(|&shown| missing > shown) {
             let [now, shown] = [missing, shown].map(crate::ui::gb);
-            return Err((409, format!("{name} is a download of {now} by now, and {shown} were shown: look at it again, and say yes to that")));
+            return Err((409, format!("{name} is a {now} download now, and you were shown {shown}. Look at it again, then say yes.")));
         }
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
         let gb = crate::ui::gb;
@@ -3824,7 +3824,7 @@ impl Server {
             return Err((
                 507,
                 format!(
-                    "the disk holding {} has {} left, and {} are to be downloaded: free some space, or keep the models on another drive (HF_HOME)",
+                    "the disk holding {} has {} left, and the download needs {}: free up some space, or keep your models on another drive (HF_HOME)",
                     hub.cache().display(),
                     gb(f),
                     gb(missing)
@@ -3848,7 +3848,7 @@ impl Server {
                         (403, format!("{}. {}", r.what, r.fix))
                     }
                     crate::hub::HubError::Network(m) => {
-                        (502, format!("the download of {} stopped ({m}): pull it again, and it goes on where it stopped", remote.repo))
+                        (502, format!("the download of {} stopped ({m}): start it again, and it picks up where it left off", remote.repo))
                     }
                     crate::hub::HubError::Other(m) => (500, m),
                 })?;
@@ -4511,7 +4511,7 @@ impl Screen {
         if v["do"] != "download" {
             return None;
         }
-        let Some(more) = more else { return Some(Err((404, "no model can be downloaded from here".into()))) };
+        let Some(more) = more else { return Some(Err((404, "Models can't be downloaded from here.".into()))) };
         let model = match more.wanted(body) {
             Ok(model) => model,
             Err(why) => return Some(Err((404, why))),
@@ -4519,7 +4519,7 @@ impl Screen {
         let now = more.bytes(&model);
         if now.is_none() || v["bytes"].as_u64() != now {
             let size = now.map_or("not known".to_string(), crate::ui::gb);
-            return Some(Err((409, format!("The size of {model} is {size} by now, which is not what was shown: look at it again, and say yes to that."))));
+            return Some(Err((409, format!("{model} is a {size} download now, which isn't what you were shown. Look at it again, then say yes."))));
         }
         let ticket = random_hex(32);
         let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
@@ -4546,18 +4546,16 @@ impl Screen {
             ("file", None) => Ok(serde_json::json!({"object": "glyd.settings.file", "changed": false})),
             ("file", Some(c)) => {
                 let (title, text) = c.words(&kept.map_or(String::new(), |k| crate::os::tilde(k.path())));
-                let keep = serde_json::json!({"when": "keep", "label": "Keep it"});
+                let keep = serde_json::json!({"when": "keep", "label": "Keep the changes"});
                 // (with no earlier state there is none to put back)
-                let ways = if c.first { vec![keep] } else { vec![serde_json::json!({"when": "back", "label": "Put it back"}), keep] };
+                let ways = if c.first { vec![keep] } else { vec![serde_json::json!({"when": "back", "label": "Undo the changes"}), keep] };
                 Ok(
                     serde_json::json!({"object": "glyd.settings.file", "changed": true, "title": title, "text": text, "lines": c.short(), "sum": c.sum, "ways": ways}),
                 )
             }
-            ("keep", _) => {
-                kept.map_or(Ok(()), |k| k.keep(v["sum"].as_str().unwrap_or(""))).map(|()| serde_json::json!({"words": "The settings file is kept as it is."}))
-            }
-            ("back", _) => kept.map_or(Ok(()), |k| k.put_back()).map(|()| serde_json::json!({"words": "That change is out of the settings file."})),
-            ("check" | "save", Some(_)) => Err("The settings file has a change that you have not answered for: say first whether to keep it.".into()),
+            ("keep", _) => kept.map_or(Ok(()), |k| k.keep(v["sum"].as_str().unwrap_or(""))).map(|()| serde_json::json!({"words": "The changes are kept."})),
+            ("back", _) => kept.map_or(Ok(()), |k| k.put_back()).map(|()| serde_json::json!({"words": "The changes are undone."})),
+            ("check" | "save", Some(_)) => Err("Your settings file has a change you haven't decided on yet. Choose whether to keep it first.".into()),
             _ => return None,
         })
     }
@@ -4734,7 +4732,7 @@ impl Towards {
             if let Some(ticket) = asked["ticket"].as_str() {
                 match self.screen.as_ref().and_then(|s| s.takes(ticket, body["model"].as_str().unwrap_or(""))) {
                     Some(bytes) => body["chosen"] = bytes.into(),
-                    None => return error(&mut client, 403, "this download is not one that was said yes to just now: choose it again"),
+                    None => return error(&mut client, 403, "This download wasn't one you just said yes to. Choose it again."),
                 }
             }
             let body = body.to_string();
@@ -9784,11 +9782,11 @@ pub(crate) mod tests {
         is_off(post(MORE, "", serde_json::json!({"model": model, "chosen": whole})));
         is_off(post(MORE, &key, serde_json::json!({"model": model})));
         let (code, why) = begin("a guess");
-        assert!(code == 403 && why.contains("choose it again"), "{why}");
+        assert!(code == 403 && why.contains("Choose it again"), "{why}");
         // the yes itself is said on the screen alone, for a model of the list and the size that was shown
         assert_eq!((yes("", model, whole).0, yes(&way.key, model, whole).0, yes(&key, "org/another", whole).0), (403, 403, 404));
         let (code, why) = yes(&key, model, whole - 1);
-        assert!(code == 409 && why.contains("not what was shown"), "{why}");
+        assert!(code == 409 && why.contains("isn't what you were shown"), "{why}");
         assert!(nothing());
         // said yes to: fetched, and that was it
         let one = ticket(whole);

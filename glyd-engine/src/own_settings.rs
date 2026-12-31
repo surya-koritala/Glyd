@@ -144,7 +144,7 @@ impl Change {
             out.push(format!("... and {} more lines", self.lines.len() - SHOWN));
         }
         if out != self.lines {
-            out.push("(glyd config keep, in a terminal, shows all of it)".into());
+            out.push("(run glyd config keep in a terminal to see all of it)".into());
         }
         out
     }
@@ -152,8 +152,8 @@ impl Change {
     /// The question, and what is to be said beside it (`at`: the file).
     pub(crate) fn words(&self, at: &str) -> (&'static str, String) {
         (
-            "Your settings file has values that Glyd Code did not write. Is that you?",
-            format!("This is {at}. Nothing of it is used here until you say so. What is new:"),
+            "Your settings file has changes that Glyd Code didn't make. Did you make them?",
+            format!("The file is {at}. Nothing in it is used here until you say so. What's new:"),
         )
     }
 

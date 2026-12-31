@@ -55,7 +55,7 @@ export type Answer = { readonly said: unknown } | { readonly trouble: string; re
 
 /** Asks Glyd about its settings, or has it change one (`do`: show, fits, check, save, load; file, keep, back: a change of its file by another program). What stands in the way, in Glyd's own words. */
 export async function settings(asked: Readonly<Record<string, unknown>>): Promise<Answer> {
-  if (!screen) return { trouble: "Glyd's settings cannot be changed from here: glyd config set changes them, in a terminal." }
+  if (!screen) return { trouble: "Glyd's settings can't be changed from here. Use glyd config set in a terminal." }
   try {
     // (what fits is planned anew, some seconds for each look)
     const answer = await ask(screen.url, screen.pass, apply(decode, decoder, [screen.key]), write(asked), 600_000)
@@ -70,7 +70,7 @@ export async function settings(asked: Readonly<Record<string, unknown>>): Promis
     const nearest = said?.error?.nearest
     return { trouble: said?.error?.message ?? `Glyd answered ${answer.status}`, ...(typeof nearest === "string" && { nearest }) }
   } catch (error) {
-    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : words(error)}` }
+    return { trouble: `Glyd isn't responding: ${error instanceof Error ? error.message : words(error)}` }
   }
 }
 

@@ -9,7 +9,7 @@ glyd tune MODEL
 
 It takes a few minutes and says how long before it starts. Ctrl-C stops it and changes nothing.
 
-In Glyd Code it is a line of the settings: `/glyd`, *Find the best for this computer*, in the terminal, and *Settings*, *Glyd* on the page. It tries what a coding agent does,
+In Glyd Code it is a line of the settings: `/glyd`, *Find the best settings for this computer*, in the terminal, and *Settings*, *Glyd* on the page. It tries what a coding agent does,
 shows what it found, and writes only what you choose. You can stop it at any time.
 
 ## What it tries

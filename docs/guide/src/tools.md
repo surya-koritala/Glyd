@@ -293,7 +293,7 @@ The releases up to v0.43.0 do not have it.
   forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
 - **Many chats in less memory.** *Compress chat memory*, under *More* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
   16, with every value as it was. It is worth it with many people at once: with 16 of them it can be about a fifth less memory. For one request at a time it saves nothing, and for two
-  very little, for room is set aside for values that do not compress. While it is on the model does not draft, so it is off unless you turn it on. The setting says what it saves with your
+  very little, for room is set aside for values that do not compress. While it is on the model does not guess ahead (draft), so it is off unless you turn it on. The setting says what it saves with your
   model as it is set, or why it is not for that model. `glyd serve MODEL --kv lossless` and `kv = "lossless"` in the config file do the same, and `glyd fit MODEL
   --users N --kv lossless` shows the plan with it.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
@@ -304,17 +304,17 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
-- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best for this computer*,
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best settings for this computer*,
   the model, its quality (the level), its chat length (the context), thinking and the token speed. Below them, under *All settings*, is everything else that the config file can
-  say, in groups: answers, memory and graphics cards, several people at once, pictures and sound, network and safety, records and updates, and other programs. A search finds each of
+  say, in groups: answers, memory and graphics cards, several people at once, images and audio, network and security, log and updates, and other apps. A search finds each of
   them. Each says what it does and when to change it, which value holds, where that comes from, what the default is, and the flag that sets the same.
   Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the model has to load again, you are
   asked first, and it is loaded once the reply that is being written has ended, unless you say now. What lets others do more, or keeps what people write, says so and asks. What you
-  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
-  default* takes one out again, and *All back to the default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
+  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Reset to
+  default* takes one out again, and *Reset all to default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
   cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
-- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, taken out of memory, kept there, or
-  removed, which says first how much room that frees and asks. *Find a model by its name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
+- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, unloaded, always kept loaded, or
+  removed, which says first how much room that frees and asks. *Find a model by name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
@@ -327,7 +327,7 @@ The releases up to v0.43.0 do not have it.
   `glyd service` read the file as it is.
 - **Tokens per second.** While the model writes, its speed runs beside the answer, thinking included; the line under a finished answer keeps it, and the side panel shows the last
   one. It counts from the first token to the last, without the wait before it and without the time a tool runs. Where it cannot be told, as with several answers at once, there is none.
-  `/settings`, *Session*, *Speed of an answer* turns it off in the terminal, and *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
+  *Show token speed*, in Glyd's own settings, turns it off.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
 - **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set

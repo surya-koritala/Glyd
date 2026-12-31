@@ -27,13 +27,13 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
   const shown = (one: GlydMore.More) => (sizes.set(one.id, one.bytes), { ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
   return async (method: "more" | "look" | "pull", input: { readonly name?: unknown; readonly model?: unknown; readonly stop?: unknown }): Promise<GlydScreen.Answer> => {
     const at = place()
-    if (!at) return { trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." }
+    if (!at) return { trouble: "Models can't be downloaded from here. Use glyd pull MODEL in a terminal." }
     if (method === "more") {
       const offered = await from.more({ ...at, model: "" })
       return { said: { looking: offered?.looking === true, models: (offered?.models ?? []).map(shown), ...(offered?.why && { why: offered.why }), ...way() } }
     }
     if (method === "look") {
-      const found = typeof input.name === "string" && input.name.trim() !== "" && from.look ? await from.look({ ...at, model: "" }, input.name) : { trouble: "No model is named." }
+      const found = typeof input.name === "string" && input.name.trim() !== "" && from.look ? await from.look({ ...at, model: "" }, input.name) : { trouble: "No model was named." }
       return "trouble" in found ? found : { said: shown(found) }
     }
     if (input.stop === true) {
@@ -51,10 +51,10 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
       return { said: way() }
     }
     const model = input.model
-    if (typeof model !== "string" || !model) return { trouble: "No model is named." }
-    if (one?.state === "running") return one.model === model ? { said: way() } : { trouble: `${one.model} is on its way: one model is downloaded at a time.` }
+    if (typeof model !== "string" || !model) return { trouble: "No model was named." }
+    if (one?.state === "running") return one.model === model ? { said: way() } : { trouble: `${one.model} is still downloading. Only one model can download at a time.` }
     const bytes = sizes.get(model)
-    if (bytes === undefined) return { trouble: `${model} was not shown here: look at the list first.` }
+    if (bytes === undefined) return { trouble: `${model} wasn't in the list you were shown. Open the list again first.` }
     const mine: Download = { model, stop: new AbortController(), here: 0, all: 0, state: "running" }
     one = mine
     void from.download({ ...at, model, bytes }, mine.stop.signal, (here, all) => {
@@ -81,7 +81,7 @@ export function own(headers: Readonly<Record<string, string | undefined>>) {
 
 /** The answer to the page's `method`: what Glyd said, or what stands in the way. */
 export async function call(headers: Readonly<Record<string, string | undefined>>, method: string, input: unknown, ask = GlydScreen.settings) {
-  if (!own(headers)) return { trouble: "Glyd's settings are changed from Glyd Code's own page alone." }
+  if (!own(headers)) return { trouble: "Glyd's settings can only be changed from Glyd Code's own page." }
   if (method === "more" || method === "look" || method === "pull") return download(method, typeof input === "object" && input !== null ? input : {})
   if (!calls.includes(method)) return { trouble: `Glyd's settings have no ${method}.` }
   return ask({ ...(typeof input === "object" ? input : {}), do: method })

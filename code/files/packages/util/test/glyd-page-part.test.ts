@@ -28,7 +28,7 @@ const first = { id: "model", title: "This model: m", text: "", first: true, rows
 
 /** What Glyd says to each question of the page. */
 const answers: Record<string, (asked: any) => unknown> = {
-  show: () => ({ parts: [first, group("answers"), group("network")], all: "All settings", back: "All back", last: "Kept.", try: { title: "Find the best", text: "Tries.", label: "Try them" } }),
+  show: () => ({ parts: [first, group("answers"), group("network")], all: "All settings", back: "All back", last: "Kept.", try: { title: "Find the best", text: "Tries.", label: "Start" } }),
   fits: () => ({ context: { words: "Up to 65,536 fit." } }),
   file: () => ({ changed: false }),
   load: () => ({ words: "loaded" }),
@@ -37,17 +37,17 @@ const answers: Record<string, (asked: any) => unknown> = {
   save: () => ({ words: "Saved", again: true }),
   defaults: (asked) => (asked.yes ? { words: "done", again: true } : { words: "These go back", label: "All back" }),
   models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }] }),
-  remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove it" }),
-  own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace it" }),
+  remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove" }),
+  own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace" }),
   more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped", kept: 9e8 } }),
   look: () => ({ id: "org/x", title: "X", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/x" }),
   pull: () => ({}),
   health: () => ({
-    running: false, title: "2 things to look at", why: null, fine: ["Processor"], mending: null, login: { on: false, words: "Not at login." }, update: { words: "Glyd 9 is out.", mend: "download", label: "Download it" },
+    running: false, title: "2 things need your attention", why: null, fine: ["Processor"], mending: null, login: { on: false, words: "Not at login." }, update: { words: "Glyd 9 is out.", mend: "download", label: "Download" },
     wrong: [
-      { id: "service", title: "Background service", words: "It does not run.", todo: null, detail: "", mend: "start", label: "Start it" },
-      { id: "driver", title: "Driver", words: "It is old.", todo: "Update it.", detail: "12.2", mend: null, label: null },
-      { id: "unfinished", title: "Cut off", words: "They take room.", todo: null, detail: "", mend: "downloads", label: "Show them" },
+      { id: "service", title: "Background service", words: "It does not run.", todo: null, detail: "", mend: "start", label: "Start" },
+      { id: "driver", title: "Driver", words: "It's old.", todo: "Update it.", detail: "12.2", mend: null, label: null },
+      { id: "unfinished", title: "Cut off", words: "They take room.", todo: null, detail: "", mend: "downloads", label: "Show" },
     ],
     downloads: [{ file: "a", model: "org/a", words: "3 GB", free: true, resume: true }, { file: "b", model: "org/b", words: "2 GB", free: true, resume: false }],
   }),

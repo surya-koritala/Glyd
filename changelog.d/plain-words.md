@@ -1,0 +1,1 @@
+- The words of Glyd's settings, of *Your models*, of downloads and of *Find the best settings for this computer* in Glyd Code are plainer, in the terminal and on the page.

@@ -13,7 +13,7 @@ import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
-const cut = { file: "models--org--one-8b/blobs/aa.incomplete", model: "org/one-8b", words: "3 GB, last written to 3 days ago.", free: true, resume: true }
+const cut = { file: "models--org--one-8b/blobs/aa.incomplete", model: "org/one-8b", words: "3 GB downloaded, 1 GB to go. Last active 3 days ago.", free: true, resume: true }
 const fine: Health = {
   running: false,
   title: "Everything is fine",
@@ -21,16 +21,16 @@ const fine: Health = {
   wrong: [],
   fine: ["Processor", "Graphics card"],
   downloads: [],
-  update: { words: "This is Glyd 0.48.0.", mend: "look", label: "Look for a newer one" },
-  login: { on: false, words: "Other programs can use Glyd's models where its background service runs." },
+  update: { words: "You have Glyd 0.48.0.", mend: "look", label: "Check for updates" },
+  login: { on: false, words: "Keeps Glyd running in the background." },
   mending: null,
 }
 const two: Health = {
   ...fine,
-  title: "2 things to look at",
+  title: "2 things need your attention",
   wrong: [
-    { id: "service", title: "Background service", words: "It is set up, and does not run.", todo: null, detail: "", mend: "start", label: "Start it" },
-    { id: "driver", title: "Driver of the graphics card", words: "The driver is older than Glyd needs.", todo: "Update the driver.", detail: "CUDA 12.2", mend: null, label: null },
+    { id: "service", title: "Background service", words: "It's set up but not running.", todo: null, detail: "", mend: "start", label: "Start" },
+    { id: "driver", title: "Graphics card driver", words: "The driver is too old for Glyd.", todo: "Update your driver.", detail: "CUDA 12.2", mend: null, label: null },
   ],
 }
 
@@ -88,10 +88,10 @@ async function screen(answer: (body: any) => unknown) {
 
 test("a line for all, what is fine folded under it", async () => {
   let looks = 0
-  await using it = await screen(() => (looks++ === 0 ? { ...fine, running: true, title: "Glyd looks how this computer stands", login: null, fine: [] } : fine))
-  await it.sees("Glyd looks how this computer stands", "looking")
-  const frame = await it.sees("Everything is fine", "Version", "Start at login", "Records", "What is fine", "2 things")
-  expect(frame).not.toContain("To look at")
+  await using it = await screen(() => (looks++ === 0 ? { ...fine, running: true, title: "Checking this computer", login: null, fine: [] } : fine))
+  await it.sees("Checking this computer", "checking")
+  const frame = await it.sees("Everything is fine", "Version", "Start when I log in", "Log", "All good", "2 things are fine")
+  expect(frame).not.toContain("Needs your attention")
   expect(frame).not.toContain("Processor")
   expect(it.asked.slice(0, 2)).toEqual([{ do: "health", begin: true }, { do: "health" }])
   it.down(1)
@@ -104,18 +104,18 @@ test("what is wrong has one button, and nothing is done before the yes to what w
   let mended = false
   await using it = await screen((body) => {
     if (body.do === "health") return mended ? fine : two
-    if (body.yes?.port !== port) return { running: false, ask: true, words: [`It starts on port ${port}.`], label: "Start it", shown: { port } }
+    if (body.yes?.port !== port) return { running: false, ask: true, words: [`It starts on port ${port}.`], label: "Start", shown: { port } }
     mended = true
-    return { running: false, done: true, words: ["The background service runs."] }
+    return { running: false, done: true, words: ["Glyd is running in the background."] }
   })
-  await it.sees("2 things to look at", "Background service", "Start it", "Driver of the graphics card", "what to do")
+  await it.sees("2 things need your attention", "Background service", "Start", "Graphics card driver", "what to do")
   it.down(1)
   it.app.mockInput.pressEnter()
   await it.sees("It starts on port 11434.", "Not now")
   // (it is another one by the time of the yes: the person is asked again)
   port = 11500
   it.app.mockInput.pressEnter()
-  await it.sees("This has changed since you were asked.", "It starts on port 11500.")
+  await it.sees("Something has changed since you were asked.", "It starts on port 11500.")
   expect(mended).toBe(false)
   it.app.mockInput.pressEnter()
   await it.sees("Everything is fine")
@@ -130,45 +130,45 @@ test("what is wrong has one button, and nothing is done before the yes to what w
 
 test("where Glyd cannot mend it, the person reads what they can do", async () => {
   await using it = await screen(() => two)
-  await it.sees("Driver of the graphics card")
+  await it.sees("Graphics card driver")
   it.down(2)
   it.app.mockInput.pressEnter()
-  await it.sees("The driver is older than Glyd needs.", "Update the driver.", "For those who know: CUDA 12.2", "Back")
+  await it.sees("The driver is too old for Glyd.", "Update your driver.", "Technical details: CUDA 12.2", "Back")
   expect(it.asked).toHaveLength(1)
 })
 
 test("an update is followed to its end, and says that Glyd Code has to be opened again", async () => {
-  const waits: Health = { ...fine, update: { words: "Glyd 9.9.9 is downloaded and waits.", mend: "install", label: "Put it in place" } }
-  const words = ["Putting Glyd 9.9.9 in place"]
+  const waits: Health = { ...fine, update: { words: "Glyd 9.9.9 is ready to install.", mend: "install", label: "Install" } }
+  const words = ["Installing Glyd 9.9.9"]
   let looks = 0
   await using it = await screen((body) => {
     if (body.do === "health") return waits
-    if (!body.mend) return looks++ < 1 ? { mend: "install", running: true, words } : { mend: "install", running: false, done: true, words: ["Glyd 9.9.9 is in place. Close Glyd Code and open it again to use it."] }
-    return body.yes ? { running: true, words } : { running: false, ask: true, words: ["Glyd 9.9.9 takes the place of 0.48.0."], label: "Put it in place", shown: { version: "9.9.9" } }
+    if (!body.mend) return looks++ < 1 ? { mend: "install", running: true, words } : { mend: "install", running: false, done: true, words: ["Glyd 9.9.9 is installed. Close Glyd Code and open it again to use it."] }
+    return body.yes ? { running: true, words } : { running: false, ask: true, words: ["Install Glyd 9.9.9 in place of 0.48.0?"], label: "Install", shown: { version: "9.9.9" } }
   })
-  await it.sees("Everything is fine", "Put it in place")
+  await it.sees("Everything is fine", "Install")
   it.down(2)
   it.app.mockInput.pressEnter()
-  await it.sees("takes the place of 0.48.0")
+  await it.sees("in place of 0.48.0")
   it.app.mockInput.pressEnter()
-  await it.sees("Putting Glyd 9.9.9 in place", "it goes on")
+  await it.sees("Installing Glyd 9.9.9", "it keeps going")
   await it.sees("Close Glyd Code and open it again")
 })
 
 test("a download that was cut off is gone on with or removed, by the file that was shown", async () => {
   const some: Health = {
     ...fine,
-    title: "One thing to look at",
-    wrong: [{ id: "unfinished", title: "Downloads that were cut off", words: "They take room on your disk.", todo: null, detail: "", mend: "downloads", label: "Show them" }],
-    downloads: [cut, { ...cut, file: "x/blobs/b.incomplete", free: false, resume: false, words: "It may be going on now." }],
+    title: "1 thing needs your attention",
+    wrong: [{ id: "unfinished", title: "Unfinished downloads", words: "They're taking up space on your disk.", todo: null, detail: "", mend: "downloads", label: "Show" }],
+    downloads: [cut, { ...cut, file: "x/blobs/b.incomplete", free: false, resume: false, words: "It may still be downloading." }],
   }
   await using it = await screen((body) => (body.do === "health" ? some : { running: false, ask: true, words: ["3 GB are free then."], label: "Remove", shown: {} }))
-  await it.sees("Downloads that were cut off", "Show them")
+  await it.sees("Unfinished downloads", "Show")
   it.down(1)
   it.app.mockInput.pressEnter()
-  await it.sees("choose", "left alone")
+  await it.sees("choose", "in use")
   it.app.mockInput.pressEnter()
-  await it.sees("org/one-8b", "Go on with the download", "Remove what has come")
+  await it.sees("org/one-8b", "Resume the download", "Remove")
   it.down(1)
   it.app.mockInput.pressEnter()
   await it.sees("3 GB are free then.", "Not now")
@@ -177,7 +177,7 @@ test("a download that was cut off is gone on with or removed, by the file that w
 
 test("the records are shown, and trouble in Glyd's words", async () => {
   await using it = await screen((body) => (body.do === "health" ? fine : { files: [{ name: "service-a.log", lines: ["glyd: first", "glyd: last"], left_out: 2 }] }))
-  await it.sees("Records")
+  await it.sees("Log")
   it.down(4)
   it.app.mockInput.pressEnter()
   await it.sees("service-a.log", "glyd: last", "glyd: first")

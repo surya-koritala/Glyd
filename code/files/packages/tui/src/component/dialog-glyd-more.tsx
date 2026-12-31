@@ -39,7 +39,7 @@ export function DialogGlydPull(props: { at: Chosen; onHere: () => void }) {
     if (over || !all) return
     void GlydMore.kept(props.at, all).then((bytes) => {
       if (bytes === undefined) return
-      const words = bytes < 1e6 ? "Too little had come to keep, so the download starts from the beginning." : `${size(bytes)} of ${size(all)} are kept, and the download goes on from there.`
+      const words = bytes < 1e6 ? "Not enough was downloaded to keep, so it starts over next time." : `${size(bytes)} of ${size(all)} is kept, and the download picks up from there.`
       toast.show({ variant: "info", message: `Stopped. ${words}` })
     })
   })
@@ -51,12 +51,12 @@ export function DialogGlydPull(props: { at: Chosen; onHere: () => void }) {
   })
   const words = () => {
     const now = come()
-    return now ? `${size(now[0])} of ${size(now[1])} (${Math.floor((100 * now[0]) / now[1])}%)` : "the list of its files"
+    return now ? `${size(now[0])} of ${size(now[1])} (${Math.floor((100 * now[0]) / now[1])}%)` : "getting the list of files"
   }
 
   return (
-    <DialogLayout header={<DialogHeader title={trouble() ? "Not downloaded" : "Downloading"} />}>
-      <Show when={trouble()} fallback={<Spinner>{`Glyd downloads ${props.at.model}: ${words()}`}</Spinner>}>
+    <DialogLayout header={<DialogHeader title={trouble() ? "Download failed" : "Downloading"} />}>
+      <Show when={trouble()} fallback={<Spinner>{`Downloading ${props.at.model}: ${words()}`}</Spinner>}>
         {(why) => (
           <box>
             <text fg={theme.text.base}>{props.at.model}</text>
@@ -65,7 +65,7 @@ export function DialogGlydPull(props: { at: Chosen; onHere: () => void }) {
         )}
       </Show>
       <text fg={theme.text.muted}>
-        {trouble() ? "esc: back to the conversation" : "esc: stop; what came is kept, and the next download goes on from there"}
+        {trouble() ? "esc: back to the chat" : "esc: stop (the next download picks up where this one left off)"}
       </text>
     </DialogLayout>
   )
