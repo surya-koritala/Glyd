@@ -58,8 +58,8 @@ glyd connect codex --check
 
 asks the server what the tool will ask it, and answers in one line each: that a server is there, that it takes the key, that the tool's own file names this server and its
 model, that the context has room for an agent, and that the model calls a tool it is given, asked the way the tool asks. A line that is not right ends with what mends it, and the
-command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the last line's request is the only one the model answers. With the
-background service that request loads the model.
+command then ends with status 1. It does so for the tools that `--write` writes for; nothing is written, and the model answers for the last line alone: where its reply isn't that
+call it is asked again, three times at most, for a model that calls tools well slips now and then too. With the background service that loads the model.
 
 It has been run for each of the eight tools against a small LFM model on Linux ([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/rtxa6000-connect-check-2026-12-30)).
 
