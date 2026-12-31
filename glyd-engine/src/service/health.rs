@@ -233,7 +233,7 @@ impl Health {
             let old = ago(now.saturating_sub(p.written));
             let words = match (p.busy, p.left) {
                 (true, _) => format!("{}, last active {old}. It may still be downloading, so Glyd leaves it alone.", gb(p.bytes)),
-                (_, Some(left)) => format!("{} downloaded, {} to go. Last active {old}.", gb(p.bytes), gb(left)),
+                (_, Some(left)) => format!("{} on disk, {} to go. Last active {old}.", gb(p.bytes), gb(left)),
                 _ => format!("{}, started by another app. Last active {old}.", gb(p.bytes)),
             };
             json!({"file": p.file, "model": p.model, "words": words, "free": !p.busy, "resume": !p.busy && p.left.is_some()})

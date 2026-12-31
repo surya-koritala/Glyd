@@ -13,7 +13,7 @@ import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
-const cut = { file: "models--org--one-8b/blobs/aa.incomplete", model: "org/one-8b", words: "3 GB downloaded, 1 GB to go. Last active 3 days ago.", free: true, resume: true }
+const cut = { file: "models--org--one-8b/blobs/aa.incomplete", model: "org/one-8b", words: "3 GB on disk, 1 GB to go. Last active 3 days ago.", free: true, resume: true }
 const fine: Health = {
   running: false,
   title: "Everything is fine",
