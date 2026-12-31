@@ -247,15 +247,17 @@ impl File {
     }
 
     /// The sections that are `model`'s, the one that names its level last: a section is a model's where both names stand for the same model (`ident`) and the
-    /// section names no level, or the model's. Of two that are under two names of it, the one under the name that was used is the last.
+    /// section names no level, or the model's. Of two that are at the same level, the later one of the file goes over the earlier. One under a ready-made download's own name, where the model is
+    /// asked for by its name (or the other way round), goes under all others: it fills in what they leave out.
     pub fn sections_for(&self, model: &str, ident: Ident) -> Vec<&Section> {
         let (repo, level) = ident(model);
+        let ready_made = |name: &str| crate::levels::repo_level(crate::levels::split_tag(name).0).is_some();
         let mut mine: Vec<(&Section, (bool, bool))> = self
             .models
             .iter()
             .filter_map(|s| {
                 let (r, l) = ident(&s.name);
-                (r == repo && (l.is_none() || l == level)).then_some((s, (l.is_some(), s.name == model)))
+                (r == repo && (l.is_none() || l == level)).then_some((s, (ready_made(&s.name) == ready_made(model), l.is_some())))
             })
             .collect();
         mine.sort_by_key(|x| x.1);
@@ -826,12 +828,18 @@ mod tests {
         pack(name, r#"{"source": {"repo": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"}}"#);
         let without = crate::models::Manifest { updated: "2099-01-01".into(), families: Vec::new() };
         assert_eq!(ident_in(name, &without, &cache), of("nemotron3.5:30b-a3b:wren"));
-        // two sections under two names of one model: the one of the name that is used goes first, then the other, then one for all levels
+        // two sections under two names of one model: under the download's own name it fills in what the others leave out, or they do where the download's name is asked
         let text = format!("[model.\"{name}\"]\ncontext = 4096\nusers = 4\n\n[model.\"nemotron3.5:30b-a3b:wren\"]\ncontext = 8192\n\n[model.\"nemotron3.5:30b-a3b\"]\nusers = 9\ntop_k = 7\n");
         let file = File::parse(&text, Path::new("config.toml")).unwrap();
         let has = |model: &str| ["context", "users", "top-k"].map(|f| file.value_of(f, model, &of).unwrap_or_default());
-        assert_eq!([has(name), has("nemotron3.5:30b-a3b:wren")], [["4096", "4", "7"], ["8192", "4", "7"]]);
+        assert_eq!([has(name), has("nemotron3.5:30b-a3b:wren")], [["4096", "4", "7"], ["8192", "9", "7"]]);
         assert_eq!(has("nemotron3.5:30b-a3b"), ["", "9", "7"]);
+        // (a release and its short name are one name, as ever: the later section of the file goes over the earlier)
+        let both = "[model.\"nemotron3.5:30b-a3b\"]\ncontext = 1111\n[model.\"nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16\"]\ncontext = 2222\n";
+        let file = File::parse(both, Path::new("config.toml")).unwrap();
+        for asked in ["nemotron3.5:30b-a3b", "nemotron3.5:30b-a3b:wren", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", name] {
+            assert_eq!(file.value_of("context", asked, &of).as_deref(), Some("2222"), "{asked}");
+        }
         // every other name is itself: a release, a folder, a file, a model of another program's folder, one of the person's own
         assert_eq!(of("org/model:wren"), is("org/model", Some("wren")));
         for name in
