@@ -1630,7 +1630,7 @@ fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Resul
             info["limits"]["context_tokens"].as_u64()
         };
         let has = window(port);
-        asker.ask(Role::Service, port, "/v1/glyd/unload", Some(&json!({"all": true}).to_string()), LOAD)?;
+        gone_from(asker, port)?;
         let gets = quietly_loaded(asker, to, &name).map_err(said).and_then(|up| match has.is_some_and(|has| (up.window as u64) < has) {
             true => Err(format!("there it would have a chat length of {} tokens only", crate::term::grouped(up.window))),
             false => Ok(()),
@@ -1644,6 +1644,22 @@ fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Resul
     }
     drop(own.lock().unwrap_or_else(|e| e.into_inner()).take());
     Ok((to, held))
+}
+
+/// The service on `port` has let go of every model. A model that has just answered counts as in use for a moment longer, and one in use stays: it is asked until none is left.
+fn gone_from(asker: &Asker, port: u16) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        asker.ask(Role::Service, port, "/v1/glyd/unload", Some(&json!({"all": true}).to_string()), LOAD)?;
+        let list = asker.ask(Role::Service, port, "/v1/models", None, ANSWER)?;
+        if !list["data"].as_array().into_iter().flatten().any(|m| m["status"] == "loaded") {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err("the model is busy".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// A service of this window's own in place of one that has ended, where the next request waits for it: its models are loaded as they are asked for. It is kept in `at`, for as long as the
