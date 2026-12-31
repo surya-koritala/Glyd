@@ -1435,6 +1435,10 @@ fn a_servers_only_user_has_places_for_the_states_after_its_guesses() {
             // (the same plan on a GPU that it fills to the last byte: none, and nothing else is given up for them)
             let full = LoadPlan { free: p.gpu_total(), ..p.clone() };
             assert_eq!(sizing::with_notes(&a, full.clone(), low, &[]), full);
+            // (and one with fewer of the copies of the states that save reading a prompt again: more bytes are more of those, by the engine's rule, and hold no places)
+            let fewer = LoadPlan { kv: p.kv - 3 * state, ..p.clone() };
+            assert_eq!(sr.copies(1, p.kv) - sr.copies(1, fewer.kv), 3, "{}", p.text());
+            assert_eq!(sizing::with_notes(&a, fewer.clone(), low, &[]), fewer);
         }
         for words in
             [&words("4")[..], &[&words("1")[..], &["--no-draft".to_string()]].concat(), &["run".into(), name.into(), "--context".into(), asked.clone()]]

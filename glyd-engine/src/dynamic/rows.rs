@@ -1336,12 +1336,15 @@ impl SeqRoom {
 
     /// What a plan of `kv` bytes for one sequence takes more of the GPU, of the `spare` bytes it leaves there, for places of the states after its guessed rows (src/dynamic/places.rs), and what they
     /// all take: as many as the engine makes of such a room (`places::count`), or as `spare` holds. Several sequences' are of the room they share; one's is its whole context and no more.
+    /// None too where the pools would not hold them beside that context (`holds_notes`, the engine's own rule): a plan with fewer of the copies of the states than there could be (`copies`) has more of
+    /// those in more bytes, and they come before a guess.
     pub(crate) fn placed(&self, kv: u64, spare: u64) -> Option<(u64, u64)> {
         let budget = self.pool_budget(1, kv, 0);
         let beside = budget.saturating_sub(self.budget_of(1));
         let n = super::places::count(self.state as usize, budget as usize, super::places::MOST, None) as u64;
         let all = n.min((beside + spare) / self.state.max(1)) * self.state;
-        (matches!(self.hold, Hold::Pooled) && all > 0).then_some((all, all.saturating_sub(beside)))
+        let more = all.saturating_sub(beside);
+        (all > 0 && self.holds_notes(1, kv + more, all)).then_some((all, more))
     }
 
     /// The sequences a plan of `kv` bytes holds where each has rings of its own: as many as it has the bytes of, at most `users`, at least one.
