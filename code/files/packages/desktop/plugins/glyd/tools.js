@@ -12,6 +12,7 @@ exports.part = (ctx, ask, changed, name) => {
     const I18n = ctx.GetService("I18n");
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
+    const System = ctx.GetService("System");
     let apps = null;
     let servers = null;
     // (what stood in the way, by the part)
@@ -43,6 +44,18 @@ exports.part = (ctx, ask, changed, name) => {
     }
 
     const told = (title, body) => Dialog.AlertAsync({ title, body });
+
+    const copy = (title, text) => {
+        System.CopyText(text);
+        Toast.Success(title, I18n.T("apps.copied"));
+    };
+
+    // Words with a text in them that the person needs elsewhere, and a button that copies it.
+    async function handed(title, body, text) {
+        if (await Dialog.ConfirmAsync({ title, body, confirmLabel: I18n.T("apps.copy"), cancelLabel: I18n.T("apps.close") })) {
+            copy(title, text);
+        }
+    }
 
     // Runs `what` for the row `key`: one thing at a time.
     async function run(key, what) {
@@ -78,7 +91,7 @@ exports.part = (ctx, ask, changed, name) => {
             }
             const said = answer.said;
             if (!said.ask) {
-                await told(app.title, said.words.concat(said.start ? [I18n.T("apps.start", { command: said.start })] : []).join("\n\n"));
+                await (said.start ? handed(app.title, said.words.concat([I18n.T("apps.start", { command: said.start })]).join("\n\n"), said.start) : told(app.title, said.words.join("\n\n")));
                 return look("apps");
             }
             if (!(await Dialog.ConfirmAsync({ title: app.title, body: body(said, said.change), confirmLabel: said.label, cancelLabel: I18n.T("settings.no") }))) {
@@ -132,8 +145,11 @@ exports.part = (ctx, ask, changed, name) => {
         }
         const does = (it) => () => run(key, () => (it.do === "works" ? test(one) : change(one, it.do)));
         const controls = one.does.map((it, at) => button(`${key}-${it.do}`, it.label, one.title, does(it), at > 0 || it.do === "works" ? { variant: "ghost" } : {}));
+        if (one.connected && one.start) {
+            controls.unshift(button(`${key}-copy`, I18n.T("apps.copy"), one.title, () => copy(one.title, one.start)));
+        }
         if (controls.length === 0 && one.lines) {
-            controls.push(button(`${key}-lines`, I18n.T("apps.lines"), one.title, () => told(one.title, [one.words, one.lines.trimEnd()].join("\n\n"))));
+            controls.push(button(`${key}-lines`, I18n.T("apps.lines"), one.title, () => handed(one.title, [one.words, one.lines.trimEnd()].join("\n\n"), one.lines.trimEnd())));
         }
         const words = one.group === "missing" ? one.what : one.connected && one.start ? `${one.words} ${I18n.T("apps.start", { command: one.start })}` : one.does.length === 0 || one.words === I18n.T("apps.not") ? one.what : one.words;
         return row(key, one.title, words, controls.length > 0 ? ui.row({ key: `${key}-do`, gap: 8 }, controls) : null);
