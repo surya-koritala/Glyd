@@ -51,6 +51,10 @@ exports.add = (ctx, current, moved, plain) => {
         const [model, mine] = [name(), ++turn];
         asked = model;
         const answer = await ask("show", { model });
+        // (the models of this computer are there with the first that is drawn: after it, they would push the row that a search shows out of sight. A slow disk is not waited for)
+        if (held == null) {
+            await Promise.race([holds(), task.wait(2)]);
+        }
         if (mine !== turn) {
             return;
         }
