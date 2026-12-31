@@ -121,7 +121,7 @@ const ROWS: &[Row] = &[
     ),
     typed("reasoning_budget", Part::Answers, "Thinking limit", "a number of tokens, 0 for none, -1 for no limit", -1.0, 16777216.0, "Stops the model's thinking after this many tokens. Use it if a model thinks too long before it answers."),
     typed("reasoning_budget_message", Part::Answers, "Message when thinking is cut short", "a sentence, such as Let me answer now.", 0.0, 0.0, "What the model sees as its own words when the limit above stops its thinking. It helps some models start their answer."),
-    pick("no_draft", Part::Answers, "Guess ahead", &[("false", "On"), ("true", "Off")], "The model guesses a few words ahead and checks each guess. It's often faster and never lowers the quality. Turn it off to compare.").own(),
+    pick("no_draft", Part::Answers, "Drafting", &[("false", "On"), ("true", "Off")], "The model guesses a few words ahead and checks each guess. It's often faster and never lowers the quality. Turn it off to compare.").own(),
     pick("exact_replies", Part::Answers, "Repeatable answers", ON, "The same question gets exactly the same answer, no matter who else is using the model. Prompts are read more slowly, and some models can't do it."),
     typed("top_p", Part::Answers, "Likely words only, by share (top p)", "a number from 0 to 1", 0.0, 1.0, "Only considers the most likely words that together make up this share. Lower is more careful. Leave it alone unless the model's maker recommends a value."),
     typed("top_k", Part::Answers, "Likely words only, by count (top k)", "a number of words, 0 for all", 0.0, 1000000.0, "Only considers this many of the most likely words. Leave it alone unless the model's maker recommends a value."),
@@ -194,7 +194,7 @@ const ROWS: &[Row] = &[
         "Compress chat memory",
         &[("bf16", "Off"), ("lossless", "On")],
         "Useful with many people at once: stores their chats in up to about a fifth less memory, with nothing lost. \
-         Guess ahead is off while this is on.",
+         Drafting is off while this is on.",
     ),
     typed("sleep_memory", Part::Memory, "Memory for sleeping models", "a number of GiB, 0 for none", 0.0, 65536.0, "Keeps the files of unloaded models in system memory so they load again faster. Use it if you have memory to spare."),
     typed("sleep_idle_seconds", Part::Memory, "Free the graphics card when idle", "a number of seconds, -1 for never", -1.0, 31536000.0, "Frees the graphics card's memory after this long without a message, and takes it back at the next one. Good for a card that also does other work."),
@@ -819,7 +819,7 @@ impl Server {
                 Origin::Start(_) => Some(format!("Set with --{flag} when Glyd was started, so it can't be changed here.")),
                 Origin::Name => Some("It's part of the model's name. To change it, pick the same model at another quality in the list of models.".to_string()),
                 _ if thinks_not => Some("This model doesn't think.".to_string()),
-                _ if undrafted => Some("Guess ahead is off while chat memory is compressed.".to_string()),
+                _ if undrafted => Some("Drafting is off while chat memory is compressed.".to_string()),
                 // (one that is on may be turned off)
                 _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("It can't be turned on: {why}.")),
                 _ if models.place.is_none() => Some("Glyd was started without a settings file (--config none), so nothing can be saved.".to_string()),
@@ -1579,10 +1579,7 @@ mod tests {
         assert!(code == 200 && v["words"].as_str().unwrap().contains("It saves about 0.3 GB"), "{v}");
         assert_eq!(set("kv", "lossless").0, 200);
         assert!(kept.text().contains("[global]\nkv = \"lossless\"\n"), "for all models: {}", kept.text());
-        assert_eq!(
-            (shown("kv")["shown"].clone(), shown("no_draft")["held"].clone()),
-            (json!("On"), json!("Guess ahead is off while chat memory is compressed."))
-        );
+        assert_eq!((shown("kv")["shown"].clone(), shown("no_draft")["held"].clone()), (json!("On"), json!("Drafting is off while chat memory is compressed.")));
         // back to one request: it is on, isn't used, and can be turned off
         assert_eq!(set("users", "1").0, 200);
         let r = shown("kv");

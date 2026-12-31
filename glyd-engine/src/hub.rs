@@ -670,7 +670,8 @@ impl Hub {
         let (snap, blobs) = (self.snapshot(remote), self.repo_dir(&remote.repo).join("blobs"));
         let still = |e: &Entry| {
             let part = blobs.join(format!("{}.incomplete", e.blob));
-            let kept = std::fs::metadata(&part).is_ok_and(|m| m.len() == e.size).then(|| ranges_here(&part, e.size, self.range).1).unwrap_or(0);
+            let begun = std::fs::metadata(&part).is_ok_and(|m| m.len() == e.size);
+            let kept = if begun { ranges_here(&part, e.size, self.range).1 } else { 0 };
             // (one whose ranges are all here has yet to be checked: it is not there)
             (e.size - kept).max(e.size.min(1))
         };
