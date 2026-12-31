@@ -90,11 +90,11 @@ test("a line for all, what is fine folded under it", async () => {
   let looks = 0
   await using it = await screen(() => (looks++ === 0 ? { ...fine, running: true, title: "Glyd looks how this computer stands", login: null, fine: [] } : fine))
   await it.sees("Glyd looks how this computer stands", "looking")
-  const frame = await it.sees("Everything is fine", "Version", "Start at login", "Records", "What is fine")
+  const frame = await it.sees("Everything is fine", "Version", "Start at login", "Records", "What is fine", "2 things")
   expect(frame).not.toContain("To look at")
   expect(frame).not.toContain("Processor")
   expect(it.asked.slice(0, 2)).toEqual([{ do: "health", begin: true }, { do: "health" }])
-  it.down(4)
+  it.down(1)
   it.app.mockInput.pressEnter()
   await it.sees("Processor", "Graphics card", "hide")
 })
@@ -147,7 +147,7 @@ test("an update is followed to its end, and says that Glyd Code has to be opened
     return body.yes ? { running: true, words } : { running: false, ask: true, words: ["Glyd 9.9.9 takes the place of 0.48.0."], label: "Put it in place", shown: { version: "9.9.9" } }
   })
   await it.sees("Everything is fine", "Put it in place")
-  it.down(1)
+  it.down(2)
   it.app.mockInput.pressEnter()
   await it.sees("takes the place of 0.48.0")
   it.app.mockInput.pressEnter()
@@ -178,7 +178,7 @@ test("a download that was cut off is gone on with or removed, by the file that w
 test("the records are shown, and trouble in Glyd's words", async () => {
   await using it = await screen((body) => (body.do === "health" ? fine : { files: [{ name: "service-a.log", lines: ["glyd: first", "glyd: last"], left_out: 2 }] }))
   await it.sees("Records")
-  it.down(3)
+  it.down(4)
   it.app.mockInput.pressEnter()
   await it.sees("service-a.log", "glyd: last", "glyd: first")
   await using none = await screen(() => "This model runs in a server of its own.")

@@ -3,6 +3,9 @@
 Start with `glyd doctor`. It prints one line for each thing a run needs and ends with
 "Everything glyd run needs is here." (exit 0) or "N thing(s) to fix." (exit 1). Fix the lines it names, in order.
 
+In Glyd Code, *Health* says the same in plain words and mends what Glyd can mend: `/glyd`, *Health* in the terminal, *Settings*, *Glyd* on the page. A newer Glyd, start at
+login and the last lines of Glyd's logs are there too.
+
 For a bug report, run `glyd doctor --json` (the bundle on the screen) or `glyd doctor --bundle` (the same in a file, `glyd-bundle-TIME.json`, or
 `--bundle FILE`) and attach it. It holds the versions, every check with its fix, each GPU's memory and the terms a plan is made of (what the engine keeps
 free, its work, the computer's memory kept for the system), each backend detected or rejected and why, the plan `run` would load for Granite 4.2 3B here, the

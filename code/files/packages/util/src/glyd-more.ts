@@ -114,6 +114,16 @@ export async function download(
   return pull({ base: at.base, model: at.model, ...(at.key && { key: at.key }), ...(typeof ticket === "string" && { ticket }) }, signal, shown, get)
 }
 
+/**
+ * What a download that was stopped has left on this computer, of its `all` bytes. Only whole parts of a file are gone on from, which is less than has come: so Glyd looks what is
+ * still missing. None: nobody can say. `wait`: until what was on its way has ended.
+ */
+export async function kept(at: Where, all: number, ask: (at: Where, name: string) => Promise<{ readonly bytes: number } | { trouble: string }> = look, wait = 1_000): Promise<number | undefined> {
+  await new Promise((done) => setTimeout(done, wait))
+  const now = await ask(at, at.model)
+  return "trouble" in now || !all ? undefined : Math.max(0, all - now.bytes)
+}
+
 /** Bytes as a download's size is given. */
 export const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`)
 

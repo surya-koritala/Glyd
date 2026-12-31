@@ -29,6 +29,12 @@ test("the server's own page alone asks for Glyd's settings", async () => {
     expect(await GlydSettings.call(headers, "show", {}, ask)).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
   expect(await GlydSettings.call(page, "shutdown", {}, ask)).toEqual({ trouble: "Glyd's settings have no shutdown." })
   expect(asked).toHaveLength(1)
+  // (how this computer stands, one mend and the records go the same way)
+  for (const method of ["health", "mend", "logs"]) {
+    expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, method, {}, ask)).toHaveProperty("trouble")
+    expect(await GlydSettings.call(page, method, { do: "save" }, ask)).toEqual({ said: "well" })
+  }
+  expect(asked.slice(1)).toEqual([{ do: "health" }, { do: "mend" }, { do: "logs" }])
 })
 
 test("the page's download is one at a time, goes on by itself and says how far it is", async () => {
@@ -74,4 +80,27 @@ test("the page's download is one at a time, goes on by itself and says how far i
   expect(await GlydSettings.downloads(() => undefined, from)("pull", { model: one.id })).toEqual({ trouble: "Models cannot be downloaded from here: glyd pull MODEL downloads one, in a terminal." })
   // (no plugin of the page begins one)
   expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, "pull", { model: one.id })).toEqual({ trouble: "Glyd's settings are changed from Glyd Code's own page alone." })
+})
+
+test("a download that was stopped says how much of it is kept, and goes on with what is missing", async () => {
+  const one = { id: "qwen4:9b:wren", repo: "Qwen/Qwen4-9B", released: "2026-11-01", bytes: 174_000_000, into: "~/models", takes: "a minute", runs: "on the graphics card" }
+  const begun: { bytes: number; shown: (here: number, all: number) => void }[] = []
+  const looked: string[] = []
+  // (Glyd's list has the size as it was looked at last)
+  let missing = one.bytes
+  const answered = GlydSettings.downloads(() => ({ base: "http://127.0.0.1:8000", key: "k" }), {
+    more: async () => ({ looking: false, models: [{ ...one, bytes: missing }] }),
+    look: async (_at: unknown, name: string) => (looked.push(name), { ...one, bytes: (missing = 126_000_000) }),
+    download: (at: { bytes: number }, _signal: AbortSignal, shown: (here: number, all: number) => void) => new Promise<undefined>(() => void begun.push({ bytes: at.bytes, shown })),
+  }, 1)
+  const now = async () => ((await answered("more", {})) as any).said.download
+  await now()
+  await answered("pull", { model: one.id })
+  // (more has come than is kept: the last parts were not whole)
+  begun[0]!.shown(61_000_000, 174_000_000)
+  await answered("pull", { stop: true })
+  await Bun.sleep(20)
+  expect(await now()).toEqual({ model: one.id, here: 61_000_000, all: 174_000_000, state: "stopped", kept: 48_000_000 })
+  await answered("pull", { model: one.id })
+  expect([looked, begun.map((each) => each.bytes)]).toEqual([[one.id], [174_000_000, 126_000_000]])
 })

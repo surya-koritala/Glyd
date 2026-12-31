@@ -11,7 +11,7 @@ type Node = { readonly args: readonly any[] }
 const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && Array.isArray((value as any).args)
 
 let begin: (ctx: unknown) => void = () => {}
-const drawing = new Set(["init.js", "settings.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
+const drawing = new Set(["init.js", "settings.js", "health.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
 mock.module("@opencode/ui", () => Object.fromEntries([...drawing].map((name) => [name, (...args: unknown[]) => ({ args })])))
 mock.module("@opencode/plugin", () => ({ defineWindow: (start: typeof begin) => (begin = start) }))
 
@@ -39,9 +39,21 @@ const answers: Record<string, (asked: any) => unknown> = {
   models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }] }),
   remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove it" }),
   own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace it" }),
-  more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped" } }),
+  more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped", kept: 9e8 } }),
   look: () => ({ id: "org/x", title: "X", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/x" }),
   pull: () => ({}),
+  health: () => ({
+    running: false, title: "2 things to look at", why: null, fine: ["Processor"], mending: null, login: { on: false, words: "Not at login." }, update: { words: "Glyd 9 is out.", mend: "download", label: "Download it" },
+    wrong: [
+      { id: "service", title: "Background service", words: "It does not run.", todo: null, detail: "", mend: "start", label: "Start it" },
+      { id: "driver", title: "Driver", words: "It is old.", todo: "Update it.", detail: "12.2", mend: null, label: null },
+      { id: "unfinished", title: "Cut off", words: "They take room.", todo: null, detail: "", mend: "downloads", label: "Show them" },
+    ],
+    downloads: [{ file: "a", model: "org/a", words: "3 GB", free: true, resume: true }, { file: "b", model: "org/b", words: "2 GB", free: true, resume: false }],
+  }),
+  // (asked about, then at work, then done)
+  mend: (asked) => (asked.mend === undefined ? { running: false, done: true, words: ["Done."] } : asked.yes ? { running: true, words: ["At work"] } : { running: false, ask: true, words: ["This is done."], label: "Do it", shown: { a: 1 } }),
+  logs: () => ({ files: [{ name: "service.log", lines: ["glyd: one"], left_out: 2 }] }),
   try: (asked) => (asked.answer ? { words: "Written" } : { running: asked.begin === true, found: !asked.begin, words: ["1 of 4"], choices: [{ when: "1", label: "Use 1" }] }),
 }
 

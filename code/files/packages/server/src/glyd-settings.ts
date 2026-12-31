@@ -11,17 +11,17 @@ import { GlydScreen } from "@opencode/util/glyd-screen"
 /** The id under which the page asks. */
 export const id = "glyd-settings"
 
-const calls = ["show", "fits", "check", "save", "load", "unload", "models", "remove", "own", "defaults", "try", "file", "keep", "back"]
+const calls = ["show", "fits", "check", "save", "load", "unload", "models", "remove", "own", "defaults", "try", "file", "keep", "back", "health", "mend", "logs"]
 
 /** The download that the page asked for: one at a time, which goes on when the page is closed or read again. */
-type Download = { readonly model: string; readonly stop: AbortController; here: number; all: number; state: "running" | "done" | "stopped" | "failed"; trouble?: string }
+type Download = { readonly model: string; readonly stop: AbortController; here: number; all: number; state: "running" | "done" | "stopped" | "failed"; trouble?: string; kept?: number }
 
 /** The models that can be downloaded, and the one that is on its way: `more` lists them, `look` finds one of any name (`name`), `pull` begins one (`model`) or stops it (`stop`). */
-export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "download"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore) => {
+export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, "more" | "download"> & Partial<Pick<typeof GlydMore, "look">> = GlydMore, wait?: number) => {
   let one: Download | undefined
   // (the size that the page was given with each: what a person says yes to)
   const sizes = new Map<string, number>()
-  const view = () => one && { model: one.model, here: one.here, all: one.all, state: one.state, ...(one.trouble && { trouble: one.trouble }) }
+  const view = () => one && { model: one.model, here: one.here, all: one.all, state: one.state, ...(one.trouble && { trouble: one.trouble }), ...(one.kept !== undefined && { kept: one.kept }) }
   // (an answer is JSON: what there is not is left out, for the server refuses an undefined)
   const way = () => (one ? { download: view() } : {})
   const shown = (one: GlydMore.More) => (sizes.set(one.id, one.bytes), { ...one, title: GlydName.plain(one.id), size: GlydMore.size(one.bytes), about: GlydMore.about(one) })
@@ -38,8 +38,15 @@ export const downloads = (place = GlydScreen.place, from: Pick<typeof GlydMore, 
     }
     if (input.stop === true) {
       if (one?.state === "running") {
-        one.state = "stopped"
-        one.stop.abort()
+        const mine = one
+        mine.state = "stopped"
+        mine.stop.abort()
+        // (the size that is asked about when it goes on is what is missing then)
+        if (from.look) void GlydMore.kept({ ...at, model: mine.model }, mine.all, from.look, wait).then((bytes) => {
+          if (bytes === undefined) return
+          mine.kept = bytes
+          sizes.set(mine.model, mine.all - bytes)
+        })
       }
       return { said: way() }
     }

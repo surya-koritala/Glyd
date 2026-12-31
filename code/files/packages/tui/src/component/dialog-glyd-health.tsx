@@ -19,7 +19,7 @@ function Told(props: { title: string; words: string; onNo: () => void }) {
 }
 
 /**
- * How this computer stands: a line for all of it, what a person should look at, each with its one button, and folded what is fine; then a newer Glyd, start at login, and the
+ * How this computer stands: a line for all of it, what a person should look at, each with its one button, and folded under it what is fine; then a newer Glyd, start at login, and the
  * records. Glyd says all of the words. `back`: what is shown after it; `begin` false: what was found last is shown, and nothing looked for again.
  */
 export function DialogGlydHealth(props: { back: () => JSX.Element; current?: string; begin?: boolean; ask?: Ask }) {
@@ -55,15 +55,15 @@ export function DialogGlydHealth(props: { back: () => JSX.Element; current?: str
       description: one.words ?? undefined,
       detail: one.words ?? undefined,
     })),
+    ...(state.fine.length > 0
+      ? [
+          { title: state.fine.length === 1 ? "One thing" : `${state.fine.length} things`, value: "fine", category: "What is fine", footer: open() ? "hide" : "show", detail: undefined },
+          ...(open() ? state.fine.map((name) => ({ title: name, value: `fine ${name}`, category: "What is fine", footer: "fine", detail: undefined })) : []),
+        ]
+      : []),
     { title: "Version", value: "update", category: "Glyd", footer: state.update.label ?? "", description: state.update.words, detail: state.update.words },
     ...(state.login ? [{ title: "Start at login", value: "login", category: "Glyd", footer: state.login.on ? "On" : "Off", detail: state.login.words }] : []),
     { title: "Records", value: "records", category: "Glyd", searchText: "Records log logs", footer: "show", detail: "The last lines of what Glyd wrote down about itself. What you wrote and what was answered is not in them." },
-    ...(state.fine.length > 0
-      ? [
-          { title: "What is fine", value: "fine", category: "Fine", footer: open() ? "hide" : `${state.fine.length}`, detail: undefined },
-          ...(open() ? state.fine.map((name) => ({ title: name, value: `fine ${name}`, category: "Fine", footer: "fine", detail: undefined })) : []),
-        ]
-      : []),
     { title: "Back", value: "back", category: " ", footer: "", detail: undefined },
   ]
 
