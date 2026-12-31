@@ -602,8 +602,12 @@ pub struct Shape {
     /// A draft head (multi-token prediction) the engine drafts with.
     pub mtp: bool,
     /// The parameters of its tables read by rows besides the embedding (an n-gram block's: Qwen3.8-Flash-Next's n-gram tables, DeepSeek-V4.1's Engram ones,
-    /// `tables::ngram_names`), counted in `dense`: a token reads a few rows of each, so they are not among the parameters a token reads (`active`).
+    /// `tables::ngram_names`), counted in `dense` but for `tables_embed` of them: a token reads a few rows of each, so they are not among the parameters a token reads (`active`, `read_whole`).
     pub tables: f64,
+    /// Those of them that `with_table` counts in `embed`, by their names: the table by token of Gemma 4's smallest sizes. Not part of the derived form (`Debug`).
+    pub tables_embed: f64,
+    /// The layers that take a row of such a table by token, each its own (`kinds::PerLayerIn::own`). Not part of the derived form (`Debug`).
+    pub row_layers: usize,
     /// Those tables' bytes as the checkpoint stores them (`with_tables`): a plan's weights hold them as stored at every level, so the bits a weight `fit`
     /// says of a level leave them out (`bits_a_weight`). Not part of the derived form (`Debug`).
     pub tables_bytes: f64,
@@ -689,6 +693,11 @@ impl Shape {
     /// every model's figure has it).
     pub fn active(&self) -> f64 {
         (self.params() - self.routed + self.routed_active() - self.tables).max(0.0)
+    }
+
+    /// The embedding and the dense matrices as a step reads them, the tables that it reads a few rows of left out of whichever they are counted in.
+    fn read_whole(&self) -> (f64, f64) {
+        ((self.embed - self.tables_embed).max(0.0), (self.dense - (self.tables - self.tables_embed)).max(0.0))
     }
 
     /// The routed experts' parameters a token reads (top-k of them in each MoE layer: of a bank's in each layer that reads one, `banks`).
@@ -1024,6 +1033,7 @@ impl Shape {
         self.tables_bytes = rows.iter().map(|r| r.bytes as f64).sum();
         let p = crate::sizes::Table { rows }.params_by_part(self.layers, self.release_bits.max(1.0), self.expert_bits_released().max(1.0));
         self.tables = p.values().sum();
+        self.tables_embed = p.get(&crate::sizes::Part::Embedding).copied().unwrap_or(0.0);
         self
     }
 
@@ -1333,6 +1343,9 @@ const LAYER_S: f64 = 35e-6;
 /// fourteen runs are predicted 7.1% slow (Mellum at wren) to 11.3% fast (Swash at penguin, 6,798 tokens), the ten at lossy levels within 7.9%, and a
 /// plan with experts on the GPU says so in its range (`MOE_SPREAD`). `the_experts_term_and_its_range_hold_the_two_releases_that_ran` has the runs.
 const MOE_LAYER_S: f64 = 16e-6;
+/// A layer that takes a row of a table by token (`kinds::PerLayerIn`: Gemma 4's smallest sizes) runs three small products and a norm more, whose bytes are little and whose launches are not. One GPU class
+/// was read, Ada's, with both sizes at two levels (benchmarks/gpu/l4-gemma4-e4b-e2b-2026-12-30): at the lossy one both lack the same time a layer. `a_model_with_tables_is_predicted_as_it_was_read` has the runs.
+const TABLE_LAYER_S: f64 = 60e-6;
 /// The least band of a prediction with experts on the GPU, made over predicted (p10 and p90's places): what `MOE_LAYER_S`'s fourteen runs came to
 /// (0.898 to 1.077), outward. A class's own band is of dense models' runs, none of a mixture of experts; a plan's range is the wider of the two at
 /// each end, until this model's own runs here are observed.
@@ -3246,7 +3259,8 @@ fn reads_of(sh: &Shape, bits: f64, ebits: f64, positions: f64, users: f64) -> (f
     } else {
         1.0
     };
-    let weights = ((sh.head.max(if sh.head == 0.0 { sh.embed } else { 0.0 }) + sh.dense) * bits + sh.routed_active() * chosen * ebits) / 8.0;
+    let (embed, dense) = sh.read_whole();
+    let weights = ((sh.head.max(if sh.head == 0.0 { embed } else { 0.0 }) + dense) * bits + sh.routed_active() * chosen * ebits) / 8.0;
     (weights, users.max(1.0) * kv_at(sh, positions))
 }
 
@@ -3285,6 +3299,7 @@ fn read_of(level: &str, sh: &Shape, d: &Device, layout: Option<crate::weights::L
 fn step_on(sh: &Shape, d: &Device, level: &str, bits: f64, ebits: f64, positions: f64, users: usize) -> f64 {
     let (w, kv) = reads_of(sh, bits, ebits, positions, users as f64);
     d.consts.step_s(d.rate(), w, kv, sh.layers as f64, sh.hidden as f64, read_of(level, sh, d, None), users as f64, sh.moe_layers as f64)
+        + sh.row_layers as f64 * TABLE_LAYER_S
 }
 
 /// A prompt token's attention reads at a prompt of `n` tokens: the keys and values of the positions before it, on the mean (half the prompt).
@@ -3299,7 +3314,7 @@ pub fn prefill_of(sh: &Shape, d: &Device) -> Option<f64> {
 
 /// A prompt of `n` tokens' tokens a second on `d` (its class's figures): None where the GPU's tensor rate is not known.
 pub fn prefill_at(sh: &Shape, d: &Device, n: f64) -> Option<f64> {
-    (d.tflops > 0.0).then(|| 1.0 / d.consts.token_s(2.0 * (sh.dense + sh.routed_active()), sh.layers as f64, attn_bytes(sh, n), d.rate()))
+    (d.tflops > 0.0).then(|| 1.0 / d.consts.token_s(2.0 * (sh.read_whole().1 + sh.routed_active()), sh.layers as f64, attn_bytes(sh, n), d.rate()))
 }
 
 /// Decode tokens/s of a plan `run` loads at `positions` positions, from the model's parameters and the machine's rates (the planner's model, for a placement the
@@ -3325,7 +3340,8 @@ pub fn speed_routed(sh: &Shape, m: &Machine, main: usize, lp: &LoadPlan, positio
     let c = &d0.consts;
     // (a layer of experts' own time where every expert is on the GPUs: experts in the computer's memory have `SYNC_PER_MOE_LAYER`, below)
     let on_gpus = lp.experts.is_none() && lp.spread.as_ref().is_none_or(|sp| sp.host_bytes == 0);
-    let step = c.floor_s(sh.layers as f64, sh.hidden as f64, users as f64, if on_gpus { sh.moe_layers as f64 } else { 0.0 });
+    let step =
+        c.floor_s(sh.layers as f64, sh.hidden as f64, users as f64, if on_gpus { sh.moe_layers as f64 } else { 0.0 }) + sh.row_layers as f64 * TABLE_LAYER_S;
     let w_share = c.w_of(read_of(lp.level, sh, d0, Some(lp.layout)));
     // (a byte of weights at the class's share; the keys' and values' bytes counted as weights' at the same time)
     let read = wb + kvb * c.kv / w_share;
@@ -3373,7 +3389,7 @@ pub fn features(sh: &Shape, m: &Machine, main: usize, lp: &LoadPlan, positions: 
     let in_vram = lp.experts.is_none() && lp.spread.as_ref().is_none_or(|s| s.host_bytes == 0 && s.dense == 0);
     let (w, kv) = reads_of(sh, bits, ebits, positions, users as f64);
     serde_json::json!({
-        "weight_bytes": w, "kv_bytes": kv, "layers": sh.layers, "hidden": sh.hidden, "prompt_flops": 2.0 * (sh.dense + sh.routed_active()),
+        "weight_bytes": w, "kv_bytes": kv, "layers": sh.layers, "hidden": sh.hidden, "prompt_flops": 2.0 * (sh.read_whole().1 + sh.routed_active()),
         "attn_bytes": attn_bytes(sh, (positions - 64.0).max(0.0)), "gain": gain_of(sh, drafts(lp)), "lossless": lossless(lp.level, sh),
         "twelve": read_of(lp.level, sh, d0, Some(lp.layout)) == Read::Twelve, "in_vram": in_vram, "moe_layers": sh.moe_layers,
     })
@@ -4476,7 +4492,9 @@ pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
     let hbd = crate::hb_dense::DenseDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten();
     Ok(match crate::sizes::Table::find(model) {
         Some(t) => {
-            let sh = sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config));
+            let mut sh = sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config));
+            let by_token = crate::runtime::describe::described(config).ok().and_then(|d| d.desc.embed.per_layer).filter(|p| p.own);
+            sh.row_layers = by_token.map_or(0, |p| p.layers);
             match (&hb, &hbd) {
                 (Some(hb), _) => sh.with_hb_experts(hb),
                 (None, Some(d)) => sh.with_hb_dense(d),

@@ -133,3 +133,70 @@ fn the_attention_and_the_embedding_are_at_six_bits_where_there_is_room() {
     assert!(f.text.contains(" OUT --level wren --parts attention=kestrel,embedding=kestrel,rest=wren)"), "{}", f.text);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// A step is timed by what it reads: the tables of which it reads a few rows are in neither the embedding nor the dense matrices that it reads whole, whichever of the two their names count them in (Gemma
+/// 4's table by token among the embeddings, Qwen4's n-gram table among the layers' matrices), and everything else is.
+#[test]
+fn a_step_is_not_timed_by_the_tables_it_reads_rows_of() {
+    for (name, in_embed) in [("gemma-4-E4B-it", true), ("Qwen4-35B-A3B", false)] {
+        let (config, table) = recorded_release(name);
+        let c = mc(&config);
+        let names = crate::dynamic::tables::ngram_names(&c);
+        let plain = Shape::from_model(&c).unwrap().with_table(&table);
+        let sh = plain.clone().with_tables(&table, &names);
+        assert!(!names.is_empty() && sh.tables > 1e9 && (sh.embed, sh.dense) == (plain.embed, plain.dense), "{name}: {sh:?}");
+        assert_eq!(sh.tables_embed, if in_embed { sh.tables } else { 0.0 }, "{name}");
+        // (the matrices themselves, by their names; not the integers beside a table, its offsets, which are no weights)
+        let of = |part: &dyn Fn(crate::sizes::Part) -> bool| -> f64 {
+            let rows = table.rows.iter().filter(|r| !names.contains(&r.name) && part(crate::sizes::classify(&r.name, sh.layers)));
+            rows.filter_map(crate::sizes::Row::params).map(|n| n as f64).sum()
+        };
+        use crate::sizes::Part;
+        let want =
+            (of(&|p| p == Part::Embedding), of(&|p| matches!(p, Part::Attention | Part::Mlp | Part::SharedExperts | Part::Other) || p == Part::Mtp && sh.mtp));
+        assert_eq!(sh.read_whole(), want, "{name}");
+        // (and the step's bytes: less by the table, a prompt's products too)
+        let (with, without) = (reads_of(&plain, 4.5, 4.5, 1000.0, 1.0), reads_of(&sh, 4.5, 4.5, 1000.0, 1.0));
+        let less = if in_embed && sh.head > 0.0 { 0.0 } else { sh.tables * 4.5 / 8.0 };
+        assert!((with.0 - without.0 - less).abs() < 1.0 && with.1 == without.1, "{name}: {with:?} and {without:?}");
+    }
+    // (a model with no such table is timed as it was)
+    let (config, table) = recorded_release("LFM3-1.7B");
+    let sh = Shape::from_model(&mc(&config)).unwrap().with_table(&table);
+    assert_eq!(sh.read_whole(), (sh.embed, sh.dense));
+}
+
+/// What `fit` says of the models that read rows of large tables, beside what they ran at with one user: Gemma 4's smallest sizes on an L4 (benchmarks/gpu/l4-gemma4-e4b-e2b-2026-12-30; at wren as it was
+/// then, every part in four bits), Qwen4 on an RTX 4080 SUPER with experts in the computer's memory (benchmarks/gpu/rtx4080s-qwen4-35b-a3b-2026-12-08) and whole on an L4, from a GGUF packed at the level.
+#[test]
+fn a_model_with_tables_is_predicted_as_it_was_read() {
+    let mut said = Vec::new();
+    for (name, level, machine, read) in [
+        ("gemma-4-E4B-it", "penguin", "l4", 34.1),
+        ("gemma-4-E4B-it", "wren", "l4", 74.7),
+        ("gemma-4-E2B-it", "penguin", "l4", 62.6),
+        ("gemma-4-E2B-it", "wren", "l4", 125.9),
+        ("Qwen4-35B-A3B", "kestrel", "rtx4080s", 77.8),
+        ("Qwen4-35B-A3B", "wren", "rtx4080s", 111.4),
+        ("Qwen4-35B-A3B", "wren", "l4", 82.4),
+    ] {
+        let (config, table) = recorded_release(name);
+        let dir = model_dir("read-speeds", name, &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let words = [
+            "fit".to_string(),
+            format!("{}:{level}", dir.display()),
+            "--machine".into(),
+            machine.into(),
+            "--context".into(),
+            "8192".into(),
+            "--users".into(),
+            "1".into(),
+        ];
+        let f = fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{name}: {}", r.what));
+        let says = f.json["tokens_per_second"].as_f64().unwrap_or_else(|| panic!("{name}: {}", f.text));
+        said.push((name, level, machine, says, read));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+    assert!(said.iter().all(|(.., says, read)| (0.75..1.25).contains(&(says / read))), "{said:#?}");
+}
