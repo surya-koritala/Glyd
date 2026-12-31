@@ -285,8 +285,8 @@ fn a_reading_side_that_is_not_there_or_stops_is_done_without() {
         assert_eq!(counts(&sh), (0, 0, vec![(why, 1)]));
         (sh, tx)
     };
-    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let (sh, tx) = alone(free, "peer");
+    // (port 1: the system gives it to no server that asks for any port)
+    let (sh, tx) = alone(SocketAddr::from(([127, 0, 0, 1], 1)), "peer");
     assert_eq!(ask(&sh, &tx, &prompt(5, 100), 3, 1).0, reference(&prompt(5, 100), 3));
     assert_eq!(counts(&sh).2, vec![("peer", 2)]);
     alone(
