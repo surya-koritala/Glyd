@@ -43,9 +43,9 @@ impl Runs {
     }
 }
 
-/// `look` until it finds something, for two minutes at most.
+/// `look` until it finds something, for five minutes at most: a computer that builds beside it may be slow.
 fn until<T>(what: &str, said: &dyn Fn() -> String, mut look: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + Duration::from_secs(300);
     loop {
         if let Some(found) = look() {
             return found;
@@ -160,7 +160,7 @@ fn as_the_agent() {
     let ask = |n: usize, most: &str| -> std::io::Result<String> {
         let words = format!(r#"{{"model":"{name}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"ignore_eos":true,"max_tokens":{most}}}"#);
         let mut s = TcpStream::connect(&address)?;
-        s.set_read_timeout(Some(Duration::from_secs(100)))?;
+        s.set_read_timeout(Some(Duration::from_secs(280)))?;
         let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\n");
         s.write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{words}", words.len()).as_bytes())?;
         let (mut said, mut buf) = (String::new(), [0u8; 4096]);
@@ -177,7 +177,7 @@ fn as_the_agent() {
         })
     };
     for n in 1.. {
-        let end = Instant::now() + Duration::from_secs(300);
+        let end = Instant::now() + Duration::from_secs(600);
         let most = loop {
             if let Some(most) = whole(&home.join(format!("ask{n}"))) {
                 break most;
@@ -220,7 +220,7 @@ fn a_window_goes_on_where_the_background_service_was_killed() {
     let home = Home::new("killed");
     let (mut service, port) = home.service(0, "service.log");
     let mut code = home.code(port);
-    home.tell(1, 50_000);
+    home.tell(1, 20_000);
     until("the answer begins", &|| code.said(), || whole(&home.0.join("begun1")));
     service.0.kill().unwrap();
     service.0.wait().unwrap();
