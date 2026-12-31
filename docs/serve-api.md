@@ -171,10 +171,11 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   A server gives its files to one that asks for it at an address of its own, and a broker answers so: the address its connection has, or those of `--weights-address`, with commas between
   them. Where others reach it through a mapped port, a load balancer or a name that stands for another address, say that address there; it is refused otherwise (421), in words that say
   the flag and its value. (The Helm chart says the Service's names. Several servers may stand behind one address.) Over plain `http` the weights can still be read on the way: use a
-  private network, or TLS on the servers (`--tls-cert`).
+  private network, or TLS on the servers (`--tls-cert`). `glyd broker` has no TLS of its own: where it is to be reached so, it stands behind a front that ends it, with that
+  front's address in the broker's `--weights-address`.
 
-  Glyd before 0.49.0 sent the key itself. Update the broker and the servers first, and the computers that read last: a server and a broker of 0.49.0 serve an older reader and
-  name it once in their log, and the version after 0.49.0 refuses it; a new reader sends nothing to an older server or broker, says that it is older, and reads the model from its own
+  Glyd before 0.50.0 sent the key itself. Update the broker and the servers first, and the computers that read last: a server and a broker of 0.50.0 serve an older reader and
+  name it once in their log, and the version after 0.50.0 refuses it; a new reader sends nothing to an older server or broker, says that it is older, and reads the model from its own
   place. An older server that was given by its address is that place, and the load stops. The bytes go from the GPU through the two computers' memory
   and the network between them. Not with `--with` (two models).
 - `--keep-weights MINUTES` (`glyd serve`, 1 to 1440) keeps the model's packed weights on the GPU when the server ends, so that one started again with the same

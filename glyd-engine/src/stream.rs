@@ -1159,9 +1159,10 @@ mod tests {
         let at = |port: u16| format!("http://127.0.0.1:{port}");
         let (gave, origin) = read_from(&files, &[(at(server), key())]);
         assert!(gave == [0] && origin == 4 && !heard.lock().unwrap().to_ascii_lowercase().contains("authorization"), "{gave:?}, {origin}");
+        let older = format!("older than {}", crate::weights_key::FIRST);
         let (broker, heard) = old();
         let e = crate::broker::holders(&at(broker), Some(WEIGHTS_KEY), &"a".repeat(64)).unwrap_err();
-        assert!(e.contains("older than 0.49.0") && e.contains(&at(broker)) && !heard.lock().unwrap().to_ascii_lowercase().contains("authorization"), "{e}");
+        assert!(e.contains(&older) && e.contains(&at(broker)) && !heard.lock().unwrap().to_ascii_lowercase().contains("authorization"), "{e}");
 
         for ahead in [3600, -3600] {
             let off = share::tests::serving(&files, WEIGHTS_KEY, &[], ahead);
@@ -1174,7 +1175,7 @@ mod tests {
             assert!(gave == [0] && origin == 4, "{gave:?}, {origin}");
         }
         // (as the model's own place: the load stops, and says why)
-        for (port, why) in [(server, "older than 0.49.0"), (other.port, "takes no proof of the key"), (open, "does not ask for the key")] {
+        for (port, why) in [(server, older.as_str()), (other.port, "takes no proof of the key"), (open, "does not ask for the key")] {
             let e = Place::shared(format!("{}{}", at(port), share::PATH), &at(port), key()).list().unwrap_err().to_string();
             assert!(e.contains(why) && e.contains(&at(port)) && !e.contains(WEIGHTS_KEY), "{e}");
         }

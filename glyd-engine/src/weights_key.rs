@@ -20,7 +20,7 @@
 //! A program at the address of a server that has gone is sent a proof for that address, which no other server takes: a server and a broker answer for their own addresses alone
 //! (`own`). It may try keys against that proof as long as it likes, so a key that could be found so is taken nowhere (`LEAST`).
 //!
-//! A glyd older than 0.49.0 sends the key itself. One that asks is served by this version (`Gate::Old`), as it has sent it by then, and is told of in the log: the next version refuses
+//! A glyd older than `FIRST` sends the key itself. One that asks is served by this version (`Gate::Old`), as it has sent it by then, and is told of in the log: the next version refuses
 //! it. One that is asked is sent nothing (`Unproved::Old`).
 
 use crate::proofs::{nonce, same_mac, Proofs};
@@ -30,6 +30,8 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+/// The first version of Glyd that proves the key: an older one sends it.
+pub(crate) const FIRST: &str = "0.50.0";
 /// The scheme of the asking side's `Authorization`, and of the answering side's `WWW-Authenticate`.
 pub(crate) const SCHEME: &str = "Glyd-Weights";
 /// The headers of the answering side's proof, and of the SHA-256 of the answer's bytes that it is over.
@@ -250,7 +252,7 @@ pub(crate) fn old_asks(who: Option<IpAddr>, what: &str) -> bool {
     let now = said.len() < 1024 && said.insert(who.map(|w| w.to_canonical()));
     if now {
         let who = who.map_or("a program on this computer".to_string(), |w| w.to_canonical().to_string());
-        eprintln!("glyd: {who} {what} with the key of the shared weights itself, as a glyd older than 0.49.0 does. The next version of Glyd refuses this: update it before this one.");
+        eprintln!("glyd: {who} {what} with the key of the shared weights itself, as a glyd older than {FIRST} does. The next version of Glyd refuses this: update it before this one.");
     }
     now
 }
@@ -281,7 +283,7 @@ impl Unproved {
     pub(crate) fn words(&self, at: &str) -> String {
         let key = crate::server::share::KEY;
         match self {
-            Unproved::Old => format!("{at} asks for the key itself, as a glyd older than 0.49.0 does, and it was not sent: update glyd there"),
+            Unproved::Old => format!("{at} asks for the key itself, as a glyd older than {FIRST} does, and it was not sent: update glyd there"),
             Unproved::Down(code) => format!("{at} answered {code}"),
             Unproved::Open => format!("{at} does not ask for the key in {key}, and nothing is taken from it: give it the same key, or leave {key} out here"),
             Unproved::Another => format!("{at} takes no proof of the key in {key} here: it has another key, or is another program"),
@@ -559,7 +561,10 @@ pub(crate) mod tests {
         for w in &all {
             assert!(w.contains(at) && w.matches("://").count() == w.matches("http://gpu-1:8000").count(), "{w}");
         }
-        assert!(all[0].contains("older than 0.49.0") && all[1].ends_with("answered 503") && all[5].contains("--weights-address http://gpu-1:8000,"), "{all:?}");
+        assert!(
+            all[0].contains(&format!("older than {FIRST}")) && all[1].ends_with("answered 503") && all[5].contains("--weights-address http://gpu-1:8000,"),
+            "{all:?}"
+        );
     }
 
     /// A server's own addresses: those it was told, and the one its connection has, by number or by a name that stands for it.
