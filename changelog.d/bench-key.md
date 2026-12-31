@@ -1,1 +1,0 @@
-- `glyd bench MODEL` and `glyd quality MODEL` start their server with a key of its own, made for the run, so that no other program on the computer is answered by it. With `GLYD_API_KEY` set they no longer wait for a server that is already up.

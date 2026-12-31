@@ -1,2 +1,0 @@
-- `glyd connect` finds a server with an API key on a computer where `glyd service` never ran: `glyd serve` with a key makes the account's secret, by which it proves itself before the key is sent.
-- `glyd connect` finds the background service where it has an API key.

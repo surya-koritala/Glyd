@@ -1067,6 +1067,13 @@ jobs:
         env:
           FILE: ${{ steps.page.outputs.file }}
         run: bash code/page.sh sum "$FILE"
+      # (a page with another sum is kept to be looked at, under a name that no job takes)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && env.MAKE == 'true'
+        with:
+          name: page-with-another-sum
+          path: ${{ steps.page.outputs.file }}
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.MAKE == 'true'
         with:
