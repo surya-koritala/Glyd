@@ -47,8 +47,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // The name in plain words, as the list of models has it.
     function plain(model) {
-        const info = Models.Get("glyd", model.id);
-        return info != null && info.name ? info.name : model.id;
+        const one = Models.List().find((item) => item.providerId === "glyd" && item.modelId === model.id);
+        return one != null && one.name ? one.name : model.id;
     }
 
     // The name that commands take, without its level, which stands beside it.

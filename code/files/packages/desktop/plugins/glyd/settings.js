@@ -337,10 +337,7 @@ exports.add = (ctx, current, moved, plain) => {
         held = answer.said || { data: [], size: "" };
         changed.Fire();
     }
-    const named = (one) => {
-        const info = ctx.GetService("Models").Get("glyd", one.id);
-        return info != null && info.name ? info.name : one.id;
-    };
+    const named = (one) => plain(one);
     async function told(title, done) {
         if (done.trouble) {
             await Dialog.AlertAsync({ title, body: done.trouble });
@@ -551,8 +548,8 @@ exports.add = (ctx, current, moved, plain) => {
                 ]),
             );
         }
-        const mine = now.parts.find((part) => part.first) || { id: "first", title: undefined, rows: [] };
-        rows.push(list(mine, first(), [speed()]));
+        const few = now.parts.find((part) => part.first) || { id: "first", title: undefined, rows: [] };
+        rows.push(list(few, first(), [speed()]));
         rows.push(mine());
         rows.push(downloads());
         rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));

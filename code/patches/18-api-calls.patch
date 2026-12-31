@@ -349,6 +349,29 @@ index a121e4a2..a19e67ed 100644
  
      const before = calls
      for (const bad of ["sub", "~/x"]) {
+diff --git a/packages/core/test/tool-execute.test.ts b/packages/core/test/tool-execute.test.ts
+index 7c38e98c..1f635605 100644
+--- a/packages/core/test/tool-execute.test.ts
++++ b/packages/core/test/tool-execute.test.ts
+@@ -1118,6 +1118,9 @@ describe("Code Mode opencode:// fetch", () => {
+         undefined,
+         api((request) =>
+           Effect.promise(async () => {
++            // (Glyd Code reads the rules of this conversation before another is opened from it)
++            if (request.method === "GET" && new URL(request.url).pathname === `/api/session/${context.sessionID}`)
++              return Response.json({ data: { id: context.sessionID } })
+             received.push({
+               method: request.method,
+               url: request.url,
+@@ -1155,7 +1158,7 @@ describe("Code Mode opencode:// fetch", () => {
+         method: "POST",
+         url: "http://opencode.local/api/session",
+         directory: encodeURIComponent("/custom/dir"),
+-        body: JSON.stringify({ title: "demo" }),
++        body: JSON.stringify({ title: "demo", agent: context.agent }),
+       },
+       {
+         method: "GET",
 diff --git a/packages/server/test/codemode-api.test.ts b/packages/server/test/codemode-api.test.ts
 index 5974f26d..ba44e078 100644
 --- a/packages/server/test/codemode-api.test.ts

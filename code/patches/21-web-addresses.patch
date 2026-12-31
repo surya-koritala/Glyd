@@ -264,6 +264,19 @@ index a19e67ed..72b8f38d 100644
  describe("fetch opencode:// URLs", () => {
    test("rejects backslashes in the path, traversal outside /api/, and extra leading slashes before asking permission", async () => {
      const asked: string[] = []
+diff --git a/packages/core/test/lib/permission.ts b/packages/core/test/lib/permission.ts
+index 73ceb099..3617f8b9 100644
+--- a/packages/core/test/lib/permission.ts
++++ b/packages/core/test/lib/permission.ts
+@@ -3,6 +3,8 @@ import { Effect, Layer } from "effect"
+ 
+ export const permissionLayer = (overrides: Partial<Permission.Interface> = {}) =>
+   Layer.mock(Permission.Service, {
++    // (Glyd Code: asked before a script fetches an address)
++    assertNotDenied: () => Effect.void,
+     close: Effect.void,
+     forSession: () => Effect.succeed([]),
+     nested: () => Effect.void,
 diff --git a/packages/core/test/permission.test.ts b/packages/core/test/permission.test.ts
 index 7ffca505..533fc6c9 100644
 --- a/packages/core/test/permission.test.ts
@@ -319,6 +332,23 @@ index 7ffca505..533fc6c9 100644
    it.effect("resolves an asked permission once", () =>
      Effect.gen(function* () {
        yield* setup()
+diff --git a/packages/core/test/tool-execute.test.ts b/packages/core/test/tool-execute.test.ts
+index 1f635605..86bf1d32 100644
+--- a/packages/core/test/tool-execute.test.ts
++++ b/packages/core/test/tool-execute.test.ts
+@@ -1025,8 +1025,11 @@ describe("fetch permissions", () => {
+     hits.length = 0
+     const denied = permissionService({
+       assert: () => Effect.void,
++      // (Glyd Code asks this of the first address too: the one that is denied is the redirect's)
+       assertNotDenied: (input) =>
+-        Effect.fail(new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources })),
++        input.resources.some((resource) => resource.endsWith("/blocked"))
++          ? Effect.fail(new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }))
++          : Effect.void,
+     })
+     const result = await Effect.runPromise(
+       createCodeMode(new Map(), denied).execute(
 diff --git a/packages/tui/src/util/permission.ts b/packages/tui/src/util/permission.ts
 index cd0a6a38..805219b8 100644
 --- a/packages/tui/src/util/permission.ts
