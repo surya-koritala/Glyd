@@ -142,8 +142,8 @@ pub mod heldcheck;
 pub mod hub;
 #[cfg(feature = "dev")]
 pub mod intake;
-#[cfg(feature = "dev")]
 mod jsonc;
+#[cfg(feature = "dev")]
 pub mod kcheck;
 #[cfg(feature = "dev")]
 pub mod kcheck35;
