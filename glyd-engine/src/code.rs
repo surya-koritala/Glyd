@@ -3648,10 +3648,10 @@ mod tests {
         #[test]
         fn nothing_is_written_across_the_agents_screen() {
             let f = Folder::new("across");
-            let agent = f.program("opencode", &format!("echo the agent >&2; while [ ! -e '{}' ]; do sleep 0.02; done", f.0.join("go").display()));
+            let agent = f.program("opencode", &format!("echo the agent >&2; {}", crate::stand_in::until(&f.0.join("go"))));
             let (log, at) = (f.0.join("log"), f.0.clone());
             // (the model's server has the same file for its own words, before and after)
-            let words = format!("echo the server, first; while [ ! -e '{0}/after' ]; do sleep 0.02; done; echo the server, last", f.0.display());
+            let words = format!("echo the server, first; {}; echo the server, last", crate::stand_in::until(&f.0.join("after")));
             let mut server = Command::new("sh").args(["-c", &words]).stdout(new_log(&log).unwrap()).spawn().unwrap();
             // (what a look at the models does meanwhile: a line of this process, and one of a program of its own)
             let look = std::thread::spawn(move || {

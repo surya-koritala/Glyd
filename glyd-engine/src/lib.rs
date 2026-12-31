@@ -265,6 +265,8 @@ pub mod sizes;
 pub mod skinny;
 #[cfg(feature = "dev")]
 pub mod stacked;
+#[cfg(all(test, unix))]
+mod stand_in;
 pub mod start;
 pub mod status;
 pub mod store;

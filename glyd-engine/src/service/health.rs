@@ -729,13 +729,13 @@ mod tests {
             for d in ["hub", "logs"] {
                 std::fs::create_dir_all(dir.join(d)).unwrap();
             }
-            let at = dir.display();
+            let (at, wait) = (dir.display(), crate::stand_in::until(&dir.join("go")));
             let script = format!(
                 r#"echo "$@" >> '{at}/ran'; [ -n "$GLYD_CODE_KEY$GLYD_ENDS_WITH_STDIN" ] && echo "an environment of another's" >> '{at}/ran'
 case "$1 $2" in
   "doctor --json") cat '{at}/doctor' 2>/dev/null || {{ echo "glyd: no doctor here" >&2; exit 1; }}; exit 1;;
   "update --check") cat '{at}/look' 2>/dev/null || exit 1;;
-  "update --download") echo "Downloading Glyd: 10% (10 MB of 105 MB)"; echo "Downloading Glyd: 40% (42 MB of 105 MB, 3s left)"; while [ ! -e '{at}/go' ]; do sleep 0.02; done; echo "==> glyd $3 is downloaded and checked";;
+  "update --download") echo "Downloading Glyd: 10% (10 MB of 105 MB)"; echo "Downloading Glyd: 40% (42 MB of 105 MB, 3s left)"; {wait}; echo "==> glyd $3 is downloaded and checked";;
   "service login") echo "glyd: the system would not change it" >&2; exit 1;;
   *) echo "==> done: $*";;
 esac
@@ -976,11 +976,11 @@ esac
     fn a_mend_goes_on_without_the_service() {
         let dir = std::env::temp_dir().join(format!("glyd-health-{}-{}", std::process::id(), random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
-        let at = dir.display();
+        let (at, wait) = (dir.display(), crate::stand_in::until(&dir.join("go")));
         let command = |more: &str| {
             let mut c = Command::new("sh");
             // (as a program ends that cannot write any more)
-            c.args(["-c", &format!("set -e; echo one; while [ ! -e '{at}/go' ]; do sleep 0.02; done; echo two; echo three >&2; {more}")]);
+            c.args(["-c", &format!("set -e; echo one; {wait}; echo two; echo three >&2; {more}")]);
             c
         };
         let mend = Run::start(command(&format!("touch '{at}/whole'")), &dir, false).unwrap();
