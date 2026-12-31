@@ -74,6 +74,13 @@ impl Downloads {
         before.into_iter().filter(there).collect()
     }
 
+    /// One more that the look found: it is in the list, and in the one that is kept, as Glyd Code may be closed before the look has ended.
+    fn found(&self, o: which::Offer) {
+        let mut looked = self.looked();
+        looked.add(o);
+        keep(&self.kept, &self.asker.secret, &json!(looked.list()));
+    }
+
     fn look(&self) -> Result<(), String> {
         if let Some(by) = crate::net::offline() {
             return Err(format!("nothing is downloaded offline ({by})"));
@@ -90,7 +97,7 @@ impl Downloads {
             }
             let stop = match which::as_downloaded(&wanted, fits.clone(), e, room) {
                 Ok(Some((fits, bytes))) if bytes > 0 && which::goes_on(which::room_on_the_disk(&self.cache), bytes + fits.grows) => {
-                    return self.looked().add(which::Offer::of(fits, e, bytes, &self.cache));
+                    return self.found(which::Offer::of(fits, e, bytes, &self.cache));
                 }
                 Ok(_) => return,
                 Err(Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _)) => w,
@@ -267,7 +274,7 @@ mod tests {
         assert_eq!(one["repo"], e.repo);
         assert_eq!(
             (one["takes"].as_str(), one["runs"].as_str()),
-            (Some("6 minutes at 100 Mbit/s"), Some("on the graphics card, with a context of 32768 tokens"))
+            (Some("6 minutes at 100 Mbit/s"), Some("on the graphics card, with a context of 32,768 tokens"))
         );
         assert_eq!(d.wanted(br#"{"model":"fam:8b:linnet"}"#).as_deref(), Ok("fam:8b:linnet"));
         for other in [&br#"{"model":"fam:8b"}"#[..], b"{}", b"words"] {
@@ -305,6 +312,13 @@ mod tests {
         assert_eq!(ids(&next), of(&[("fam:30b", 5), ("fam:14b", 5), ("fam:8b", 7), ("new:70b", 9)]));
         next.before = Vec::new();
         assert_eq!(ids(&next), of(&[("new:70b", 9), ("fam:8b", 7)]));
+        // (closed while it still looks: what was there and what was found by then are kept)
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, 1, PathBuf::from("models"), at.clone());
+        *d.looked() = Looked { begun: true, on: true, before: l.list(), ..Looked::default() };
+        d.found(offer("new:70b", 70.0, 9));
+        assert_eq!(kept(&at, "mine"), d.looked().list());
+        assert_eq!(kept(&at, "mine").len(), 4);
+        std::fs::remove_file(&at).unwrap();
     }
 
     #[test]
