@@ -772,13 +772,15 @@ impl Server {
         let models = self.models();
         // (a conversation on another model than Glyd's has what is for all of Glyd's)
         let spec = self.spec_named(&models, name)?;
+        let whose = models.whose(name, &self.manifest);
         let info = spec.as_ref().and_then(|s| self.info_of(&s.arg));
         let level = info.as_ref().and_then(|i| i["level"]["effective"].as_str().map(str::to_string));
         let packed = spec.as_ref().and_then(|s| self.packed(s));
         let packs = spec.as_ref().is_some_and(|s| flag_of(s, "kv") == Some("lossless"));
         let row = |r: &'static Row| {
             let kind = r.kind()?;
-            let (value, from) = stands(&models, name, r, spec.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
+            let (value, from) = stands(&models, &whose, r, spec.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
+            let value = if made_with(spec.as_ref(), r.key) { flag_of(spec.as_ref()?, r.key).map(str::to_string) } else { value };
             // (what the engine took where nothing says it)
             let took = info.as_ref().filter(|_| from == Origin::Default).and_then(|i| match r.key {
                 "context" => i["limits"]["context_tokens"].as_u64().map(|n| n.to_string()),
@@ -802,6 +804,7 @@ impl Server {
                 Origin::Start(Source::Env(var)) => Some(format!("Set by the variable {var}: it cannot be changed here.")),
                 Origin::Start(_) => Some(format!("Set by --{flag} when Glyd was started: it cannot be changed here.")),
                 Origin::Name => Some("It is part of the model's name. The same model at another level is another line of the list of models.".to_string()),
+                _ if made_with(spec.as_ref(), r.key) => Some(format!("{name} was made with one of its own: make it again to change it.")),
                 _ if thinks_not => Some("This model does not think.".to_string()),
                 _ if undrafted => Some("The model does not draft while its chat memory is compressed.".to_string()),
                 // (one that is on may be turned off)
@@ -996,10 +999,12 @@ impl Server {
             .ok_or_else(|| No { code: 404, why: "this is no setting that a screen changes: glyd config set changes the others".into(), nearest: None })?;
         let models = self.models();
         let old = self.spec_named(&models, name)?;
-        let (_, from) = stands(&models, name, row, old.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
+        let whose = models.whose(name, &self.manifest);
+        let (_, from) = stands(&models, &whose, row, old.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
         let fixed = match &from {
             Origin::Start(_) => Some("it was set when Glyd was started, and holds until Glyd is started without it"),
             Origin::Name => Some("it is part of the model's name"),
+            _ if made_with(old.as_ref(), row.key) => Some("this model was made with one of its own"),
             _ if copies(old.as_ref()) && row.of_the_model() => Some("several copies of this model run: change it in the file"),
             _ => None,
         };
@@ -1018,7 +1023,7 @@ impl Server {
         // (a value is changed where it stands, if that is a model's section; a model's own goes into its section, another into [global])
         let section = match (&from, row.own) {
             (Origin::File(Some(s)), _) => Some(s.clone()),
-            (_, true) => Some(models.file.sections_for(name, &ident).last().map_or(name.to_string(), |s| s.name.clone())),
+            (_, true) => Some(models.file.sections_for(&whose, &ident).last().map_or(whose, |s| s.name.clone())),
             _ => None,
         };
         let file = crate::config::changed(&place, section.as_deref(), row.key, value.as_deref())?;
@@ -1085,13 +1090,14 @@ impl Server {
         let models = self.models();
         let place = models.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let spec = self.spec_named(&models, name)?;
+        let whose = models.whose(name, &self.manifest);
         // (what guards an address that the person opened in the file by hand stays with it: that address is no setting of the screen)
         let by_hand = self.by_hand();
         let set: Vec<(&Row, Option<String>)> = ROWS
             .iter()
             .filter(|r| by_hand.is_none() || guards(r.key).is_none())
             .filter(|r| (!r.own || spec.is_some()) && r.kind().is_some())
-            .filter_map(|r| match stands(&models, name, r, None).1 {
+            .filter_map(|r| match stands(&models, &whose, r, None).1 {
                 Origin::File(section) => Some((r, section)),
                 _ => None,
             })
@@ -1136,7 +1142,7 @@ impl Server {
         *self.models.write().unwrap_or_else(|e| e.into_inner()) = new.clone();
         self.pool.set_limits(new.keep_alive(), new.max_loaded());
         let again = key.filter(|k| self.pool.is_loaded(k));
-        self.pool.take_settings(&|key| new.own(key, &ident), again.as_deref().map(|k| (k, Moment::After)));
+        self.pool.take_settings(Arc::new(move |name| new.own(name, &ident)), again.as_deref().map(|k| (k, Moment::After)));
         self.pool.events.emit("settings", "back", name, json!({}));
         Ok(
             json!({"object": "glyd.settings.saved", "file": held.then(|| file.texts().1), "again": again.is_some(), "words": "All settings are at their defaults."}),
@@ -1183,7 +1189,7 @@ impl Server {
         new.check(&ident)?;
         let models = Arc::new(new);
         *self.models.write().unwrap_or_else(|e| e.into_inner()) = models.clone();
-        self.pool.take_settings(&|key| models.own(key, &ident), None);
+        self.pool.take_settings(Arc::new(move |name| models.own(name, &ident)), None);
         let name = v["model"].as_str().unwrap_or("");
         self.pool.events.emit("settings", "tune", name, json!({}));
         Ok(json!({"object": "glyd.settings.saved", "file": held.then_some(wrote), "again": true, "words": words}))
@@ -1205,7 +1211,8 @@ impl Server {
             }
         }
         self.pool.set_limits(models.keep_alive(), models.max_loaded());
-        self.pool.take_settings(&|key| models.own(key, &ident), c.again.as_deref().map(|k| (k, moment)));
+        let now = models.clone();
+        self.pool.take_settings(Arc::new(move |name| now.own(name, &ident)), c.again.as_deref().map(|k| (k, moment)));
         let file = models.place.as_ref().map_or(String::new(), |p| crate::os::tilde(p));
         self.pool.events.emit("settings", c.row.key, v["model"].as_str().unwrap_or(""), json!({}));
         Ok(
@@ -1228,6 +1235,12 @@ fn known(v: &Value, models: &Models, text: &str) -> Result<bool, No> {
 /// Whether several copies of the model run, which share one section of the file and are not loaded again as one.
 fn copies(spec: Option<&Spec>) -> bool {
     spec.is_some_and(|s| s.own.replicas > 1)
+}
+
+/// Whether the model is one of the person's own that was made with a value for the setting `key`: no section of the file changes it.
+fn made_with(spec: Option<&Spec>, key: &str) -> bool {
+    let own = spec.and_then(|s| s.variant.as_ref());
+    own.is_some_and(|v| key == "context" && v.context.is_some() || key == "users" && v.users.is_some())
 }
 
 /// What `spec`'s flag `name` holds.
@@ -1493,6 +1506,77 @@ mod tests {
         // and back to the default: the key is taken out again
         let (code, _) = ask(addr, json!({"do": "save", "model": "a/x", "key": "context", "value": null}));
         assert_eq!((code, kept.text().contains("32768"), context_of(&spec(&sv))), (200, false, None));
+    }
+
+    /// What is set for a model is what it is loaded with, by whatever name it was set and loaded: a ready-made download is loaded by its repo's name, and the file and a request have
+    /// the model's. It hangs on nothing else: not on whether the model was loaded as it was set, nor on when the request came.
+    #[test]
+    fn what_is_set_for_a_model_is_what_it_is_loaded_with() {
+        const SHORT: &str = "nemotron3.5:30b-a3b:wren";
+        const PACK: &str = "glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren";
+        let own = std::env::temp_dir().join(format!("glyd-settled-{}-{}", std::process::id(), random_hex(6)));
+        let mine = crate::variant::Variant { name: "mine".into(), from: "a/x".into(), system: Some("Be brief.".into()), ..Default::default() };
+        crate::variant::save_in(&own, &mine, &Manifest::load()).unwrap();
+        // (the name in a request, the key that the model is loaded by, and the section that the settings go to)
+        for (name, key, section) in
+            [(SHORT, PACK, SHORT), (PACK, PACK, PACK), ("a/x", "a/x", "a/x"), ("a/x:kestrel", "a/x:kestrel", "a/x:kestrel"), ("mine", "a/x", "a/x")]
+        {
+            for loaded in [true, false] {
+                let what = format!("{name}, {}", if loaded { "loaded" } else { "not loaded" });
+                let (kept, f) = (Kept::new(""), Fakes::new());
+                f.room.store(400_000, Ordering::SeqCst);
+                f.here.lock().unwrap().push(PACK.into());
+                let (addr, sv) = live_with(&f, None, None, true, Models { variants: Some(own.clone()), ..kept.models() });
+                let spec = |name: &str| sv.spec_now(&sv.models(), name).unwrap();
+                let before = spec(name);
+                assert_eq!(before.arg, key, "{what}");
+                if loaded {
+                    sv.pool.release(sv.pool.acquire(&before).unwrap());
+                }
+                let set = |key: &str, part: &str, value: Value| {
+                    let (code, said) = ask(addr, json!({"do": "save", "model": name, "key": key, "part": part, "value": value}));
+                    assert_eq!(code, 200, "{what}: {key}: {said}");
+                };
+                set("context", "model.own", json!("32768"));
+                set("users", "people.own", json!("3"));
+                set("no_draft", "answers.own", json!("true"));
+                set("keep_alive", "memory.own", json!("1h"));
+                set("pin", "memory.own", json!("true"));
+                assert!(kept.text().starts_with(&format!("[model.\"{section}\"]\ncontext = 32768\n")), "{what}: {}", kept.text());
+                // (a request that came before the change has it all the same, where the model was loaded)
+                sv.pool.release(sv.pool.acquire(&if loaded { before } else { spec(name) }).unwrap());
+                let has = |sv: &Server| sv.pool.lock().entries.iter().find(|e| e.spec.arg == key).map(|e| e.spec.own.clone()).unwrap();
+                let flag = |own: &Own, name: &str| own.flags.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+                let now = has(&sv);
+                assert_eq!((flag(&now, "context"), flag(&now, "users")), (Some(Some("32768".into())), Some(Some("3".into()))), "{what}");
+                assert_eq!((flag(&now, "no-draft"), now.keep_alive, now.pin), (Some(None), Some(Some(Duration::from_secs(3600))), true), "{what}");
+                // back to the default, and while it stays loaded
+                set("pin", "memory.own", Value::Null);
+                assert_eq!((has(&sv).pin, has(&sv).keep_alive), (false, Some(Some(Duration::from_secs(3600)))), "{what}");
+                set("context", "model.own", Value::Null);
+                sv.pool.release(sv.pool.acquire(&spec(name)).unwrap());
+                assert_eq!((flag(&has(&sv), "context"), flag(&has(&sv), "users")), (None, Some(Some("3".into()))), "{what}");
+            }
+        }
+        // a section under the download's own name is the model's too, and the one that is changed: there is no second one
+        let (kept, f) = (Kept::new(&format!("[model.\"{PACK}\"]\ncontext = 4096\nusers = 2\n")), Fakes::new());
+        f.room.store(400_000, Ordering::SeqCst);
+        f.here.lock().unwrap().push(PACK.into());
+        let (addr, sv) = live_with(&f, None, None, true, kept.models());
+        assert_eq!(context_of(&sv.spec_now(&sv.models(), SHORT).unwrap()), Some(4096));
+        assert_eq!(ask(addr, json!({"do": "save", "model": SHORT, "key": "context", "part": "model.own", "value": "8192"})).0, 200);
+        assert_eq!(ask(addr, json!({"do": "save", "model": SHORT, "key": "no_draft", "part": "answers.own", "value": "true"})).0, 200);
+        assert_eq!(kept.text(), format!("[model.\"{PACK}\"]\ncontext = 8192\nusers = 2\nno_draft = true\n"));
+        // one that was made with a chat length of its own keeps it, and says so
+        crate::variant::save_in(&own, &crate::variant::Variant { name: "long".into(), context: Some(16_384), ..mine }, &Manifest::load()).unwrap();
+        let kept = Kept::new("");
+        let (addr, _sv) = live_with(&Fakes::new(), None, None, true, Models { variants: Some(own.clone()), ..kept.models() });
+        let shown = ask(addr, json!({"do": "show", "model": "long"})).1;
+        let r = row(&shown, "model.own", "context");
+        assert_eq!((&r["value"], &r["held"]), (&json!("16384"), &json!("long was made with one of its own: make it again to change it.")));
+        let (code, why) = ask(addr, json!({"do": "save", "model": "long", "key": "context", "part": "model.own", "value": "2048"}));
+        assert!(code == 409 && why.to_string().contains("made with one of its own") && kept.text().is_empty(), "{why}");
+        let _ = std::fs::remove_dir_all(&own);
     }
 
     #[test]
