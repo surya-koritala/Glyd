@@ -121,9 +121,16 @@ fn run(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option
     });
     let server = Server { f: &f, key: key.filter(|_| has_key), tls: tls.map(|t| t.1) };
     let (path, body) = request(tool, &f.model);
-    tell(match server.post(path, &body) {
+    let mut tries = 1;
+    let said = loop {
+        match server.post(path, &body) {
+            Ok((200, text)) if tries < TRIES && slipped(&reply(&text)) => tries += 1,
+            said => break said,
+        }
+    };
+    tell(match said {
         Err(why) => Line::wrong("tool call", why, "look at what the server printed"),
-        Ok((200, text)) => judge(&reply(&text)),
+        Ok((200, text)) => after(tries, judge(&reply(&text))),
         Ok((401, _)) if !has_key => Line::wrong(
             "tool call",
             "the server asks for a key now, and asked for none before: none was sent to it",
@@ -302,6 +309,26 @@ fn reply(text: &str) -> Reply {
     r
 }
 
+/// How often a model is asked: one that calls tools well slips now and then, for its replies are drawn, and one slip says nothing of it.
+const TRIES: usize = 3;
+
+/// The reply is not the call that was asked for, and asking again may bring it. (Not one that ran to the most tokens: that took long, and the next would too.)
+fn slipped(r: &Reply) -> bool {
+    judge(r).good == Some(false) && r.error.is_none() && !r.cut
+}
+
+/// `line` with how often the model was asked, where that was more than once.
+fn after(tries: usize, line: Line) -> Line {
+    let says = match (tries, line.good) {
+        (1, _) => return line,
+        (2, Some(true)) => format!("{}, at the second try", line.says),
+        (_, Some(true)) => format!("{}, at the third try", line.says),
+        (TRIES, _) => format!("three times in a row, {}", line.says),
+        _ => return line,
+    };
+    Line { says, ..line }
+}
+
 /// Whether the reply is the one call that was asked for.
 fn judge(r: &Reply) -> Line {
     const OTHER: &str = "a model that calls tools better, or this one at a higher level";
@@ -341,7 +368,8 @@ mod tests {
                         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"heron\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
                         data: [DONE]\n\n";
 
-    /// A server of the test's own: its list says one model with `window`, and every POST gets `status` and `body`, in two chunks. What it was sent is kept.
+    /// A server of the test's own: its list says one model with `window`, and every POST gets `status` and `body`, in two chunks. Of several
+    /// bodies, with a zero between them, each POST gets the next, and the last goes on. What it was sent is kept.
     fn server(window: Option<usize>, status: u16, body: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -362,6 +390,8 @@ mod tests {
                     }
                 }
                 let answer = if got.starts_with("POST") {
+                    let before = keep.lock().unwrap().iter().filter(|g: &&String| g.starts_with("POST")).count();
+                    let body = body.split('\0').take(before + 1).last().unwrap();
                     let (a, b) = body.split_at(body.len() / 2);
                     format!(
                         "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
@@ -435,7 +465,7 @@ mod tests {
         let (port, _) = server(None, 200, "data: {\"choices\":[{\"delta\":{\"content\":\"Sure.\"},\"finish_reason\":\"stop\"}]}\n\n");
         let l = lines("pi", port, &home);
         assert_eq!((l[3].good, l[4].good), (None, Some(false)));
-        assert!(l[4].says.contains("in words"), "{}", l[4].says);
+        assert_eq!(l[4].says, "three times in a row, the model answered in words and called no tool");
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free = silent.local_addr().unwrap().port();
         std::thread::spawn(move || silent.incoming().for_each(drop));
@@ -555,6 +585,26 @@ mod tests {
         let call = json!({"type": "function_call", "namespace": "glyd", "name": "check", "arguments": "{\"word\":\"Heron\"}"});
         assert_eq!(judge(&reply(&done(call))).good, Some(true));
         assert_eq!(judge(&reply(&done(json!({"type": "function_call", "name": "check", "arguments": "{\"word\":\"heron\"}"})))).good, Some(false));
+    }
+
+    /// A model that calls tools slips now and then: it is asked again, and the line says so. A reply that ran to the most tokens is not asked for again.
+    #[test]
+    fn one_slip_is_not_the_verdict() {
+        let home = home();
+        let words = "data: {\"choices\":[{\"delta\":{\"content\":\"Sure.\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for (bodies, asked, says) in [
+            (format!("{words}\0{CALL}"), 2, "with the word it was asked for, at the second try"),
+            (format!("{words}\0{words}\0{CALL}"), 3, "with the word it was asked for, at the third try"),
+        ] {
+            let (port, sent) = server(Some(65_536), 200, &bodies);
+            let l = lines("pi", port, &home);
+            assert!(l[4].good == Some(true) && l[4].says.ends_with(says), "{l:?}");
+            assert_eq!(sent.lock().unwrap().iter().filter(|g| g.starts_with("POST")).count(), asked);
+        }
+        let (port, sent) = server(Some(65_536), 200, &words.replace("stop", "length"));
+        assert!(lines("pi", port, &home)[4].says.starts_with("the model wrote 4,096 tokens"));
+        assert_eq!(sent.lock().unwrap().iter().filter(|g| g.starts_with("POST")).count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
