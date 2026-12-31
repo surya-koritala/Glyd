@@ -90,9 +90,9 @@ pub(crate) use rows::{
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{longer_pass, ExpertRow};
 mod held_rows;
-pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
 pub(crate) use held_rows::Done as HeldDone;
+pub(crate) use held_rows::{of_one as notes_of_one, planned as notes_planned};
 mod logit_rows;
 pub mod lower;
 pub mod lower_comp;
@@ -2984,6 +2984,14 @@ pub(crate) fn copies_alone(d: &ModelDesc) -> usize {
     } else {
         VERIFY_ROWS - 1
     }
+}
+
+/// Whether a reply alone of `d` is guessed ahead in the steps alone: they take guessed rows through its recurrent states (`rides`), which no round of its own goes back in (`unverifiable_op`: a short
+/// convolution's, Mamba-2's). A server's only sequence then needs the room of several for the states after its guesses, notes or places, and its plan keeps it (`sizing::with_notes`). Not beside experts,
+/// where a reply alone is not guessed ahead in a step (`rows_with_guesses`).
+pub(crate) fn guessed_in_steps_alone(d: &ModelDesc) -> bool {
+    let experts = d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)));
+    !d.states.is_empty() && !held_alone(d) && !experts && rides(d) && unverifiable_op(d).is_some()
 }
 
 /// Whether guessed tokens ride in the steps of `d` only where its sequences hold rows beside their states: one of its operations takes no places for the states after them (`inputs_ride`).
@@ -7440,7 +7448,10 @@ impl Dyn {
             false => self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
         };
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
-            // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
+            // (in a step beside experts a reply alone is not: `rows_with_guesses`)
+            0 | 1 if self.has_experts() && rides(&self.big.d) => "beside experts a reply alone is not guessed ahead for".into(),
+            // (its states after each guess had no room beside the one whole context: `sizing::with_notes`)
+            0 | 1 if rides(&self.big.d) => "the GPU has no room left for the model's states after a guess (a shorter --context leaves it)".into(),
             0 | 1 => "this model cannot take a wrong guess back".into(),
             // (the places are an eighth of the pools at most, `places::count`, which a plan of a longer context or of more users makes larger)
             _ => "the conversations' memory is too small for guesses beside them (a longer --context or more --users makes it larger)".into(),

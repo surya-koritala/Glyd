@@ -2893,6 +2893,8 @@ pub struct LoadPlan {
     /// Of `kv`, what a server's sequences keep beside their recurrent states so that a step writes those once in several tokens (`sizing::with_notes`; src/dynamic/held_rows.rs). 0: the
     /// states are written at every step, or the model has none that it costs a step to move.
     pub notes: u64,
+    /// Of `kv`, the places for the recurrent states after each guessed token of a server's only sequence (`sizing::with_notes`; src/dynamic/places.rs). 0: none, or of the room several share.
+    pub places: u64,
     /// Activations and workspaces of the engine, and a draft model's memory.
     pub work: u64,
     pub draft: u64,
@@ -3064,6 +3066,9 @@ impl LoadPlan {
         if self.notes > 0 {
             plan["state_notes_bytes"] = self.notes.into();
         }
+        if self.places > 0 {
+            plan["guess_states_bytes"] = self.places.into();
+        }
         // (the draft head of a model that has one, or the draft model that follows a server's users: the other plans read as they did before the field)
         let field = self.drafter().replace(' ', "_");
         match &self.head {
@@ -3107,6 +3112,8 @@ impl LoadPlan {
             if self.kv12 { "keys and values in 12-bit pages" } else { "keys and values in bf16" },
             if self.notes > 0 {
                 format!(", {} MiB of it for notes that save writing the recurrent states at every step", self.notes >> 20)
+            } else if self.places > 0 {
+                format!(", {} MiB of it for the recurrent states after guessed tokens", self.places.div_ceil(1 << 20))
             } else {
                 String::new()
             },
@@ -6780,7 +6787,8 @@ pub mod sizing {
 
     /// The plan `p` of a server of the model `low` (`head`: the rings of its own draft head's keys and values) with the notes its sequences keep beside their recurrent states, where they have room
     /// (`SeqRoom::noted`, the engine's own rule). But for those of a head whose guesses ride in the steps, which `with_head` has counted, they come last: of what the GPU has left after all the plan counts, every user's whole context and the reserve among it, so that no context, user or
-    /// level is given up for them. Where the GPU is full they are of the conversations' room, a small part of it at most, and the plan's bytes are what they were. Not for two models that share the GPU
+    /// level is given up for them. Where the GPU is full they are of the conversations' room, a small part of it at most, and the plan's bytes are what they were. A server's only sequence that is guessed ahead
+    /// in the steps alone has room for the states after its guesses the same way. Not for two models that share the GPU
     /// (`--with`), of which the first is to leave the second its part; not beside 12-bit pages.
     pub(crate) fn with_notes(a: &Args, p: LoadPlan, low: &crate::dynamic::ModelDesc, head: &[crate::dynamic::Ring]) -> LoadPlan {
         let whole = p.spread.as_ref().is_none_or(|s| s.devices.len() <= 1 && s.cuts.is_empty() && !s.across);
@@ -6797,8 +6805,20 @@ pub mod sizing {
         let spare = p.free.saturating_sub(p.gpu_total());
         let more = crate::dynamic::notes_planned(low, p.users, guessed)
             .and_then(|notes| Some((notes, crate::dynamic::SeqRoom::beside(low, head, p.context, p.chunk).noted(p.users, p.kv, notes, spare)?)));
-        let Some((notes, more)) = more else { return p };
-        let mut noted = LoadPlan { kv: p.kv + more, notes, ..p };
+        // (a server's only sequence that is guessed ahead in the steps alone (`dynamic::guessed_in_steps_alone`): its cache is one whole context, so the states after its guesses have room of their own,
+        // the notes of them or places)
+        let one = p.users == 1 && more.is_none() && guessed && p.head.held().is_none() && crate::dynamic::guessed_in_steps_alone(low);
+        let (notes, places, more) = match more {
+            Some((notes, more)) => (notes, 0, more),
+            None if one => {
+                let room = crate::dynamic::SeqRoom::beside(low, head, p.context, p.chunk);
+                let held = crate::dynamic::notes_of_one(low).and_then(|notes| Some((notes, 0, room.noted(1, p.kv, notes, spare)?)));
+                let Some(x) = held.or_else(|| room.placed(p.kv, spare).map(|(all, more)| (0, all, more))) else { return p };
+                x
+            }
+            None => return p,
+        };
+        let mut noted = LoadPlan { kv: p.kv + more, notes, places, ..p };
         // (the bytes of its one GPU, where the plan says them a GPU)
         noted.spread.iter_mut().flat_map(|s| s.stage_bytes.first_mut()).for_each(|b| *b += more);
         noted
@@ -6985,6 +7005,7 @@ pub mod sizing {
                 kv: self.kv(users, ctx),
                 kv12: self.twelve(),
                 notes: 0,
+                places: 0,
                 work: chunk.1,
                 draft: self.draft,
                 head: Head::None,
@@ -9033,6 +9054,7 @@ pub mod sizing {
             kv: seq,
             kv12: false,
             notes: 0,
+            places: 0,
             // (each stage its engine's work: a GPU named twice works for two; what goes with a layer once, the vision tower's room with the first, `on_one_gpu`)
             work: devices.len() as u64 * work + lone.iter().sum::<u64>(),
             draft: 0,
@@ -10141,6 +10163,7 @@ pub mod sizing {
             kv,
             kv12: false,
             notes: 0,
+            places: 0,
             work: work * cache.devices.len() as u64 + tower,
             draft: 0,
             head: Head::None,
@@ -11418,6 +11441,7 @@ pub mod sizing {
             kv,
             kv12: pages,
             notes: 0,
+            places: 0,
             work,
             draft: 0,
             head: Head::None,
@@ -11961,6 +11985,7 @@ mod tests {
             kv: 0,
             kv12: false,
             notes: 0,
+            places: 0,
             work: 0,
             draft: 0,
             head: Head::None,

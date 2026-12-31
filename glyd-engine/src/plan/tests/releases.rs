@@ -1399,3 +1399,50 @@ fn a_text_diffusion_model_is_planned_at_penguin_alone() {
     // (and no speed is said of it: the planner's figures are of a token a pass)
     assert_eq!(unmodelled_of(&c), Some(BLOCKS_UNMODELLED));
 }
+
+/// A server's only sequence of a model whose replies are guessed ahead in the steps alone (LFM3's short convolutions, `dynamic::guessed_in_steps_alone`) has places for the states after its guesses beside
+/// its one whole context, which stays as it was: without them the pools hold that context and no more, and nothing is guessed. None with `--no-draft`, for `run`, for several users, who have them of the
+/// room they share, and where the GPU has nothing left.
+#[test]
+fn a_servers_only_user_has_places_for_the_states_after_its_guesses() {
+    let (config, _) = recorded_release("LFM3-1.7B");
+    let (c, name, layout) = (mc(&config), "LFM3-1.7B", crate::weights::Layout::Tiered);
+    let state = 13 * 2048 * 6 * 4u64;
+    let mut with = 0;
+    for ctx in [2048usize, 32_768] {
+        let asked = ctx.to_string();
+        let words = |users: &'static str| ["serve", name, "--users", users, "--context", &asked].map(str::to_string);
+        let a = crate::args::Args::from(words("1"));
+        let lv = sizing::level_of(&a, name, name, layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+        let low = &lv.layers.as_ref().expect("its layers").low;
+        assert!(crate::dynamic::guessed_in_steps_alone(low) && crate::dynamic::notes_of_one(low).is_none());
+        let plan = |a: &crate::args::Args, free: u64| sizing::lossy_plan_of(a, name, layout, &c, free, "g", None, &[], Some(ctx), &lv).ok();
+        let least = (1..4000u64).map(|x| x << 22).find(|&free| plan(&a, free).is_some()).expect("a GPU that holds the model");
+        for free in (0..40u64).map(|x| least + (x << 19)) {
+            let p = plan(&a, free).expect("a larger GPU holds it too");
+            let w = sizing::with_notes(&a, p.clone(), low, &[]);
+            let sr = crate::dynamic::SeqRoom::of(low, w.context, w.chunk);
+            // (nothing else moves; where the plan says the bytes of its GPU, the places are among them)
+            let mut as_it_was = LoadPlan { kv: p.kv, places: 0, ..w.clone() };
+            as_it_was.spread.iter_mut().flat_map(|s| s.stage_bytes.first_mut()).for_each(|b| *b -= w.kv - p.kv);
+            assert_eq!(as_it_was, p, "{}", w.text());
+            assert!(w.gpu_total() <= free.max(p.gpu_total()) && w.places % state == 0 && w.places <= 15 * state, "{}", w.text());
+            assert_eq!(w.text().contains("for the recurrent states after guessed tokens"), w.places > 0, "{}", w.text());
+            // (by the engine's own rule, `Dyn::page`: the pools hold one whole context beside the places; without the bytes that the plan has for them they do not)
+            assert!(w.places == 0 || sr.holds_notes(1, w.kv, w.places) && !sr.holds_notes(1, p.kv, w.places), "{}", w.text());
+            assert!(w.places > 0 || free.saturating_sub(p.gpu_total()) < state, "{}", w.text());
+            with += (w.places > 0) as usize;
+            // (the same plan on a GPU that it fills to the last byte: none, and nothing else is given up for them)
+            let full = LoadPlan { free: p.gpu_total(), ..p.clone() };
+            assert_eq!(sizing::with_notes(&a, full.clone(), low, &[]), full);
+        }
+        for words in
+            [&words("4")[..], &[&words("1")[..], &["--no-draft".to_string()]].concat(), &["run".into(), name.into(), "--context".into(), asked.clone()]]
+        {
+            let a = crate::args::Args::from(words.iter().cloned());
+            let p = plan(&a, 24 << 30).expect("a plan");
+            assert_eq!(sizing::with_notes(&a, p.clone(), low, &[]).places, 0, "{words:?}");
+        }
+    }
+    assert!(with > 20, "{with} with places");
+}

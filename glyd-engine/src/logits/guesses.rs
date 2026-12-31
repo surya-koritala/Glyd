@@ -1678,6 +1678,9 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
     let own = e.lookup_stats();
     if who == By::Lookup {
         fails += drawn_as_with_no_drafts(case, &mut e, users, &prompts, &greedy, [own_bits, exact])?;
+        if users == 1 && dir.is_none() && crate::dynamic::guessed_in_steps_alone(e.desc()) {
+            fails += super::guess_room::one_user_as_planned(case, level)?;
+        }
         // (a model with no recurrent states needs no such room: its guesses ride in the step also where one reply runs)
         if e.drafts_alone() && e.guess_room() > 0 {
             fails += !super::guess_room::one_room_for_guesses(case, &mut e, users, &greedy)? as usize;
