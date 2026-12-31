@@ -232,8 +232,6 @@ fn kept_apart(files: &[PathBuf], secret: &Path, folder: &Path) -> Vec<String> {
     let state = secret.parent().unwrap_or(Path::new("/"));
     let last = format!("{}/{}", state.parent().map(name).unwrap_or_default(), name(state));
     let mut of: Vec<String> = ["read", "edit", "shell"].map(|tool| format!("{tool}:*{}*", name(secret))).to_vec();
-    // (the key of other computers, which is beside it)
-    of.extend(["read", "edit", "shell"].map(|tool| format!("{tool}:*{}*", name(&service::shared_key_path()))));
     of.extend([format!("edit:{}", text(secret)), format!("edit:{}/*", text(state)), format!("edit:*{last}/*"), format!("shell:*{last}*")]);
     // (a link to the file, and the file)
     for f in files.iter().flat_map(|f| std::iter::once(f.clone()).chain(std::fs::canonicalize(f).ok().filter(|c| c != f))) {

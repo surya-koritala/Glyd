@@ -309,7 +309,7 @@ The releases up to v0.43.0 do not have it.
   say, in groups: answers, memory and graphics cards, several people at once, pictures and sound, network and safety, records and updates, and other programs. A search finds each of
   them. Each says what it does and when to change it, which value holds, where that comes from, what the default is, and the flag that sets the same.
   Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the model has to load again, you are
-  asked first, and it is loaded once the reply that is being written has ended, unless you say now. What opens Glyd to others, or keeps what people write, says so and asks. What you
+  asked first, and it is loaded once the reply that is being written has ended, unless you say now. What lets others do more, or keeps what people write, says so and asks. What you
   change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
   default* takes one out again, and *All back to the default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
   cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
@@ -317,9 +317,6 @@ The releases up to v0.43.0 do not have it.
   removed, which says first how much room that frees and asks. *Find a model by its name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
-- **Other computers.** *Let other computers use it*, under *Network and safety*, makes a key, shows it once, and says at which address the computers of your network then reach Glyd's
-  background service. The key is kept for your account alone, not in the settings file, and the programs of this computer need none. It opens and closes at once, while the
-  service runs: turned off, the address and the key are gone and whoever was connected with it is out. Glyd Code's own window stays on this computer either way.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program

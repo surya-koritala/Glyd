@@ -8,7 +8,7 @@ use crate::cmdtable::{self, Flag, Kind, Scope};
 use crate::config::{ident, Source};
 use serde_json::{json, Value};
 
-/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "share" | "try", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
+/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
 /// save, `"when"` (`Moment`).
 pub(crate) const PATH: &str = "/v1/glyd/settings";
 
@@ -323,8 +323,8 @@ const ROWS: &[Row] = &[
 
 /// The keys that no screen shows, each with why: they stay in the file, and with the commands.
 const NOT_SHOWN: &[(&str, &str)] = &[
-    ("insecure_no_auth", "for an address that is opened in the file by hand: the way in that the screen opens always asks for its key"),
-    ("host", "opened on the screen by \"Let other computers use it\" alone, which makes a key (src/service/share.rs)"),
+    ("insecure_no_auth", "for an address that is opened to other computers in the file"),
+    ("host", "opens Glyd to other computers: what guards that address is set up with it, by whoever does so"),
     ("collectives", "how the cards of one model talk: it is measured per computer, and wrong ones do not start"),
     ("drain_delay", "for a load balancer in front of a data centre's server"),
     ("drain_timeout", "for a data centre's server that is stopped by its system"),
@@ -698,9 +698,8 @@ impl Server {
             Some("remove") => self.remove(&v),
             Some("unload") => self.rest(&v),
             Some("own") => self.own_model(&v),
-            Some("share") => self.share(&v),
             Some("try") => self.try_settings(&v),
-            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, share or try".into(), nearest: None }),
+            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults or try".into(), nearest: None }),
         };
         match answer {
             Ok(v) => respond(s, 200, "application/json", &v.to_string()),
@@ -805,7 +804,7 @@ impl Server {
             "object": "glyd.settings", "model": name, "level": level, "loaded": spec.as_ref().is_some_and(|s| self.pool.is_loaded(&s.arg)), "file": file,
             "parts": spec.iter().map(|_| part(Part::Model, format!("This model: {name}"), ""))
                 .chain(Part::GROUPS.iter().map(|(p, title, text)| part(*p, title.to_string(), text))).collect::<Vec<_>>(),
-            "all": "All settings", "share": self.shared(),
+            "all": "All settings",
             // (`trying`: on a Mac it was not tried yet; several copies of a model share one section of the file)
             "try": spec.as_ref().filter(|s| models.place.is_some() && !copies(Some(s)) && !cfg!(target_os = "macos")).map(|_| json!({
                 "title": "Find the best for this computer", "label": "Try them",
@@ -814,6 +813,11 @@ impl Server {
             "back": models.place.as_ref().map(|_| "All back to the default"),
             "last": file.map(|f| format!("They are kept in {f}. A few more, for a data centre's server, are set there or with a command: glyd config page lists them.")),
         }))
+    }
+
+    /// The address that the person's own file has Glyd listen on, where that is one of the network.
+    fn by_hand(&self) -> Option<String> {
+        self.models().file.value_of("host", "", &ident).filter(|h| !crate::server::is_loopback_addr(h))
     }
 
     /// The plan of `spec` with the memory it has once the model that is loaded has gone.
@@ -997,7 +1001,7 @@ impl Server {
             }
         }
         let opens = match value.as_deref() {
-            Some("false" | "0" | "") | None => guards(row.key).filter(|_| self.shared()["on"] == true),
+            Some("false" | "0" | "") | None => guards(row.key).filter(|_| self.by_hand().is_some()),
             Some(_) => Some(row.asks).filter(|a| !a.is_empty()),
         };
         Ok(Change { file, models: new, row, again, next, more, opens })
@@ -1037,14 +1041,14 @@ impl Server {
     }
 
     /// Every setting that a screen shows and the file sets, back to its default: those of the model `v` names and those for all. Without `"yes": true` it says what would go.
-    pub(super) fn all_back(&self, v: &Value) -> Result<Value, No> {
+    fn all_back(&self, v: &Value) -> Result<Value, No> {
         let _one = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let name = v["model"].as_str().unwrap_or("");
         let models = self.models();
         let place = models.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let spec = self.spec_named(&models, name)?;
         // (what guards an address that the person opened in the file by hand stays with it: that address is no setting of the screen)
-        let (shared, by_hand) = (self.shared()["door"] == true, self.by_hand());
+        let by_hand = self.by_hand();
         let set: Vec<(&Row, Option<String>)> = ROWS
             .iter()
             .filter(|r| by_hand.is_none() || guards(r.key).is_none())
@@ -1054,16 +1058,13 @@ impl Server {
                 _ => None,
             })
             .collect();
-        if set.is_empty() && !shared {
+        if set.is_empty() {
             return Ok(json!({"object": "glyd.settings.back", "none": true, "words": "Everything is at its default already."}));
         }
         if v["yes"] != true {
             let titles: Vec<&str> = set.iter().map(|(r, _)| r.title).collect();
             let whose = if spec.is_some() { format!("{name} and those for all models") } else { "all models".into() };
             let mut words = String::new();
-            if shared {
-                words += "First Glyd is closed to other computers: the key is gone, and whoever is connected with it is out. ";
-            }
             if !titles.is_empty() {
                 words += &format!("These settings of {whose} go back to their defaults: {}. A model that is loaded loads again.", titles.join(", "));
             }
@@ -1091,10 +1092,6 @@ impl Server {
         let key = spec.as_ref().filter(|o| then.as_ref().is_some_and(|n| n.arg != o.arg || n.own.flags != o.own.flags)).map(|o| o.arg.clone());
         if key.as_ref().is_some_and(|k| self.pool.status(k) == "loading") {
             return Err(No::new(409, "The model is being loaded: do this once it is there."));
-        }
-        // (closed before anything that guards it goes; where it cannot be closed, nothing is changed)
-        if shared {
-            self.unshare().map_err(|why| No::new(500, &why))?;
         }
         file.write(crate::config::By::Asked)?;
         let new = Arc::new(new);
@@ -1180,7 +1177,7 @@ impl Server {
 
 /// Whether the screen's window holds the settings file of `models`, whose text is `text`: it says which state of the file it knows, and a change by another program is not taken along
 /// with the person's (Err). (`of`: the file that it holds; a service that was started with another file has no part in that)
-pub(super) fn known(v: &Value, models: &Models, text: &str) -> Result<bool, No> {
+fn known(v: &Value, models: &Models, text: &str) -> Result<bool, No> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let held = v["of"].as_str().is_some_and(|of| models.place.as_deref().is_some_and(|p| real(p) == real(Path::new(of))));
     if held && v["known"] != crate::own_settings::sum_of(text) {

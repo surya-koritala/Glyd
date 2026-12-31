@@ -9,7 +9,7 @@ import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { where } from "../util/glyd"
-import { answer, changed, defaults, share, fits, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
+import { answer, changed, defaults, fits, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { DialogGlydModels } from "./dialog-glyd-models"
 import { DialogGlydWays } from "./dialog-glyd-ways"
@@ -67,10 +67,8 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
   })
   const options = (now: Settings) => {
     const all = now.all ?? "All settings"
-    const shared = (category: string) =>
-      now.share ? [{ title: now.share.title, value: "share", category, searchText: "network lan share key other computers host", footer: now.share.on ? "On" : "Off", detail: now.share.text }] : []
     const group = props.group === undefined ? undefined : now.parts.find((part) => part.id === props.group)
-    if (group && looked() === "") return [...(group.id === "network" ? shared(group.title) : []), ...group.rows.map((row) => one(row, group.title)), { title: "Back to all settings", value: "root", category: " ", searchText: "", footer: "", detail: group.text ?? "" }]
+    if (group && looked() === "") return [...group.rows.map((row) => one(row, group.title)), { title: "Back to all settings", value: "root", category: " ", searchText: "", footer: "", detail: group.text ?? "" }]
     const first = now.parts.filter((part) => part.first)
     const others = now.parts.filter((part) => !part.first && part.rows.length > 0)
     return [
@@ -84,7 +82,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
             const set = part.rows.filter((row) => row.source !== "default").length
             return { title: part.title, value: `group ${part.id}`, category: all, searchText: "", footer: set ? `${set} changed` : "", detail: part.text ?? "" }
           })
-        : [...shared(all), ...others.flatMap((part) => part.rows.map((row) => one(row, part.title)))]),
+        : others.flatMap((part) => part.rows.map((row) => one(row, part.title)))),
       ...(now.back ? [{ title: now.back, value: "defaults", category: all, searchText: "reset default", footer: "", detail: "Says first what would change, and asks." }] : []),
     ]
   }
@@ -109,24 +107,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
       />
     ))
   }
-  // Letting other computers use Glyd: what it does is said, then the key is shown, this once.
-  async function opened(now: Settings) {
-    const root = () => dialog.replace(() => <DialogGlydSettings group="network" current="share" />)
-    const say = (words: string, ways: Way[], onWay: () => void) =>
-      dialog.replace(() => <DialogGlydWays title={now.share!.title} words={words} ways={ways} onWay={onWay} onNo={root} />)
-    const change = async (on: boolean) => {
-      const done = await share(model.name, on)
-      if ("trouble" in done) return say(done.trouble, [], root)
-      say(done.key ? `${done.key}\n\n${done.words}` : done.words, [], root)
-    }
-    if (!now.share!.label) return say(now.share!.text, [], root)
-    if (now.share!.door) return say(now.share!.text, [{ when: "off", label: now.share!.label }], () => void change(false))
-    const asked = await share(model.name)
-    if ("trouble" in asked) return say(asked.trouble, [], root)
-    say(asked.words, [{ when: "on", label: asked.label ?? now.share!.label! }], () => void change(true))
-  }
   const open = (now: Settings, value: string) => {
-    if (value === "share") return void opened(now)
     if (value.startsWith("group ")) return dialog.replace(() => <DialogGlydSettings group={value.slice("group ".length)} />)
     if (value === "root") return dialog.replace(() => <DialogGlydSettings current={`group ${props.group}`} />)
     if (value === "model") return dialog.replace(() => <DialogModel />)

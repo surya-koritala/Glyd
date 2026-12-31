@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { answer, changed, fits, look, over, save, show, tried, trying, type Row, defaults, share } from "../src/util/glyd-settings"
+import { answer, changed, fits, look, over, save, show, tried, trying, type Row, defaults } from "../src/util/glyd-settings"
 
 const row = (more: Partial<Row> = {}): Row => ({
   key: "context",
@@ -65,13 +65,10 @@ test("other settings are tried once the person says so, and end with their word"
   expect(await trying("m", false, async () => ({ said: {} }))).toHaveProperty("trouble")
 })
 
-test("everything goes back at the person's yes alone, and the key for other computers is in one answer", async () => {
+test("everything goes back at the person's yes alone", async () => {
   const asked: unknown[] = []
-  const ask = async (body: unknown) => (asked.push(body), { said: { words: "well", key: "glyd-k" } })
+  const ask = async (body: unknown) => (asked.push(body), { said: { words: "well" } })
   expect(await defaults("m", false, ask)).toMatchObject({ words: "well" })
   await defaults("m", true, ask)
-  await share("m", undefined, ask)
-  expect(await share("m", true, ask)).toMatchObject({ key: "glyd-k" })
-  await share("m", false, ask)
-  expect(asked).toEqual([{ do: "defaults", model: "m" }, { do: "defaults", model: "m", yes: true }, { do: "share", model: "m" }, { do: "share", model: "m", on: true }, { do: "share", model: "m", on: false }])
+  expect(asked).toEqual([{ do: "defaults", model: "m" }, { do: "defaults", model: "m", yes: true }])
 })

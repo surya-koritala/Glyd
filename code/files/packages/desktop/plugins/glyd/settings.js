@@ -55,10 +55,9 @@ exports.add = (ctx, current, moved, plain) => {
             const best = now.try ? [{ id: "glyd-try", title: now.try.title, description: now.try.text, keywords: "glyd best fastest speed tune" }] : [];
             entries(best.concat([
                 { id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text"), keywords: "glyd choose model" },
-                now.share ? { id: "glyd-share", title: now.share.title, description: now.share.text, keywords: "glyd network lan key host other computers" } : null,
                 { id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text"), keywords: "glyd tokens per second tok/s" },
                 { id: "glyd-held", title: I18n.T("held.search"), description: I18n.T("held.search.text"), keywords: "glyd remove delete disk size load unload keep find hugging face own variant adapter lora" },
-                { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }].filter(Boolean), now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
+                { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
         }
         changed.Fire();
         if (now == null || model === "") {
@@ -195,39 +194,6 @@ exports.add = (ctx, current, moved, plain) => {
         }
         await read();
     }
-
-    // Letting other computers use Glyd: what it does is said, then the key is shown, this once.
-    async function share() {
-        const title = now.share.title;
-        const on = now.share.door;
-        const asked = on ? { said: { words: now.share.text, label: now.share.label } } : await ask("share", {});
-        if (asked.trouble) {
-            await Dialog.AlertAsync({ title, body: asked.trouble });
-            return;
-        }
-        if (!(await Dialog.ConfirmAsync({ title, body: asked.said.words, confirmLabel: asked.said.label, cancelLabel: I18n.T("settings.no") }))) {
-            return;
-        }
-        const done = await ask("share", { on: !on });
-        if (done.trouble) {
-            await Dialog.AlertAsync({ title, body: done.trouble });
-        } else if (done.said.key) {
-            // (in a field, from which it can be copied)
-            await Dialog.PromptAsync({ title, body: done.said.words, initial: done.said.key, confirmLabel: I18n.T("settings.done") });
-        } else {
-            await Dialog.AlertAsync({ title, body: done.said.words });
-        }
-        await read();
-    }
-    const shared = () =>
-        now.share == null
-            ? []
-            : [
-                  ui.settingsRow(
-                      { key: "share", id: "glyd-share", title: now.share.title, description: now.share.text },
-                      now.share.label ? ui.button({ key: "share-turn", text: now.share.label, variant: "neutral", size: "small", onPress: () => task.spawn(share) }) : null,
-                  ),
-              ];
 
     // The model of the next message: one that is here, or the way to more.
     async function choose() {
@@ -594,7 +560,7 @@ exports.add = (ctx, current, moved, plain) => {
             if (part.first || part.rows.length === 0) {
                 continue;
             }
-            const shown = target != null && target !== closed && (part.rows.some((row) => anchor(part, row) === target) || (part.id === "network" && target === "glyd-share"));
+            const shown = target != null && target !== closed && part.rows.some((row) => anchor(part, row) === target);
             const open = opened.has(part.id) || shown;
             const set = part.rows.filter((row) => row.source !== "default").length;
             rows.push(
@@ -616,7 +582,7 @@ exports.add = (ctx, current, moved, plain) => {
                             changed.Fire();
                         },
                     },
-                    open ? [part.text ? ui.text(part.text, Object.assign({ key: "text" }, TEXT)) : null, list(Object.assign({}, part, { title: undefined }), part.id === "network" ? shared() : [])].filter(Boolean) : [],
+                    open ? [part.text ? ui.text(part.text, Object.assign({ key: "text" }, TEXT)) : null, list(Object.assign({}, part, { title: undefined }))].filter(Boolean) : [],
                 ),
             );
         }

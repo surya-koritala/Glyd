@@ -31,8 +31,6 @@ export type Settings = {
   /** the way back to every default, where there is a file to change */
   readonly back?: string | null
   readonly last?: string | null
-  /** whether other computers may use Glyd, where that can be set */
-  readonly share?: { readonly title: string; readonly text: string; readonly on: boolean; readonly door: boolean; readonly label: string | null } | null
   readonly try?: { readonly title: string; readonly text: string } | null
 }
 /** How far Glyd is with trying other settings: its words, and what there is to choose once it is done. */
@@ -67,10 +65,6 @@ export const save = async (model: string, row: Row, value: string | null, when: 
 /** What would go back to its default (`words`), or, where the person has said yes, that it has. `none`: nothing is set. */
 export const defaults = async (model: string, yes: boolean, ask: Ask = GlydScreen.settings) =>
   read<{ words: string; label?: string; none?: boolean; again?: boolean }>(await ask({ do: "defaults", model, ...(yes && { yes }) }), (said) => typeof said?.words === "string")
-
-/** What letting other computers use Glyd would do (`on` undefined), or has it done: the key is in this one answer and nowhere else. */
-export const share = async (model: string, on?: boolean, ask: Ask = GlydScreen.settings) =>
-  read<{ words: string; label?: string; key?: string | null }>(await ask({ do: "share", model, ...(on !== undefined && { on }) }), (said) => typeof said?.words === "string")
 
 /** A model of this computer: what it takes on the disk, and whether it is in memory (`status`) and stays there (`pinned`). `own`: one of the person's, over `from`. */
 export type Holding = { readonly id: string; readonly size: string; readonly status: string; readonly pinned: boolean; readonly own?: boolean; readonly from?: string }

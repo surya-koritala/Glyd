@@ -56,7 +56,6 @@
   "first.speed": "Show token speed",
   "first.speed.text": "How fast an answer is written: beside it while it comes, and under it once it is done. It is on unless you turn it off.",
   "first.speed.open": "Show the switch",
-  "settings.done": "Done",
   "held.title": "Your models, {{size}} on this computer",
   "held.none": "Your models",
   "held.search": "Your models",
