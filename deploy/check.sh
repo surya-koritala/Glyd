@@ -43,6 +43,10 @@ grep -q '^kind: HorizontalPodAutoscaler$' "$tmp/hpa.yaml" && grep -q 'kind: Lead
 grep -q 'llm-d.ai/engine-type: glyd' "$tmp/llmd.yaml" && grep -q '^kind: NetworkPolicy$' "$tmp/llmd.yaml" && grep -q -- '--metrics-no-auth' "$tmp/llmd.yaml" \
   && grep -q 'tcp://\*:5558' "$tmp/llmd.yaml" && ! grep -q 'kv-events' "$tmp/gpu.yaml" \
   || fail "llmd.yaml: the router's label, the events and their replay, the policy that guards them; none of it where llmd is off"
+# (a server that shares its weights answers for its own addresses alone: the Service's names, in the scheme it is reached by)
+grep -q 'value: "http://t-gpu-glyd.glyd.svc:8000,http://t-gpu-glyd.glyd:8000,http://t-gpu-glyd.glyd.svc.cluster.local:8000,http://t-gpu-glyd:8000"' "$tmp/gpu.yaml" \
+  && grep -q 'value: "https://t-tls-glyd.glyd.svc:' "$tmp/tls.yaml" && for f in "$tmp"/*.yaml; do grep -q 'name: GLYD_WEIGHTS_ADDRESS' "$f" || exit 1; done \
+  || fail "GLYD_WEIGHTS_ADDRESS: the Service's names in every pod"
 # (a workload whose replicas an autoscaler sets says none of its own, so an upgrade does not reset them)
 ! sed -n '/^kind: Deployment$/,/^---/p' "$tmp/keda.yaml" | grep -q '^  replicas:' || fail "keda.yaml: the Deployment says its replicas"
 # no secret's value in what the chart writes: the key, the Hub token and the TLS files are named by their Secrets

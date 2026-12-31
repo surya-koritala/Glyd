@@ -6,6 +6,7 @@
 
 use crate::chunks;
 use crate::os::FileExt;
+use crate::weights_key::{Asked, Asker, Fault, Seen, Unproved};
 use glyd_gpu::json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -257,6 +258,9 @@ fn gate_of(v: &Value) -> Option<String> {
 pub struct Hub {
     endpoint: String,
     token: Option<String>,
+    /// The key of shared weights, where this is a server of them (`with_weights_key`), and whether the model has a list of its pieces, which holds the large ones (`held_to_a_list`).
+    weights: Option<Asker>,
+    listed: AtomicBool,
     /// Connections as the system routes them (IPv6 first, where the name has an address of it).
     agent: crate::net::Client,
     /// The same, to IPv4 addresses only.
@@ -273,6 +277,9 @@ pub struct Hub {
     /// The bytes that the present download, or the last one, did not have to fetch: what was here already (`here`).
     here: AtomicU64,
 }
+
+/// The most bytes of one answer of a server that shares weights: a model's small file, or the header of a weight file.
+const WHOLE: u64 = (256 << 20) + 1;
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
 pub const STOPPED: &str = "the download was stopped";
@@ -694,6 +701,8 @@ impl Hub {
         Hub {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             token,
+            weights: None,
+            listed: AtomicBool::new(false),
             agent: agent(ureq::config::IpFamily::Any),
             agent4: agent(ureq::config::IpFamily::Ipv4Only),
             v4: AtomicBool::new(false),
@@ -704,6 +713,17 @@ impl Hub {
             copied: AtomicU64::new(0),
             here: AtomicU64::new(0),
         }
+    }
+
+    /// The same, as a server that shares a model's weights, where they have a key: each request proves `key` and does not send it, and so does each answer (src/weights_key.rs).
+    pub(crate) fn with_weights_key(mut self, key: Option<&str>) -> Hub {
+        self.weights = key.map(Asker::new);
+        self
+    }
+
+    /// Whoever reads weights from here holds each piece of them to the model's list from here on.
+    pub(crate) fn held_to_a_list(&self) {
+        self.listed.store(true, Ordering::Relaxed);
     }
 
     /// The same Hub, whose downloads stop once `flag` is set: between ranges and within one (a range cut short is fetched again whole next time), with
@@ -747,28 +767,29 @@ impl Hub {
     /// alone once `v4` says so. Otherwise as the system routes it, and where that fails (no connection, no answer before the timeout, a connection reset: a
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Where the computer has no port left for it, it waits (`patient`). Offline, nothing is asked.
+    /// A server of shared weights is asked with a proof of their key (`with_weights_key`), and nothing is taken from one that does not prove it too.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
         if let Some(by) = crate::net::offline().or_else(|| crate::plan::given_release(None).map(|_| "a release given by its files")) {
             return Err(other(format!("offline ({by}): {} is not asked", plain(url))));
         }
         let via = crate::net::route(url).map_err(other)?;
-        let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
-        let once = |client: &crate::net::Client| {
+        let bearer = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
+        let once = |client: &crate::net::Client, auth: Option<&str>| {
             let mut req = client.agent(via.as_ref()).get(url);
             for (k, v) in headers {
                 req = req.header(*k, v);
             }
-            if let Some(a) = &auth {
+            if let Some(a) = auth {
                 req = req.header("Authorization", a);
             }
             req.call()
         };
         let said = |e: ureq::Error| net(crate::net::why(&e, url, via.as_ref()));
-        let ask = || {
+        let ask = |auth: Option<&str>| {
             if self.v4.load(Ordering::Relaxed) {
-                return once(&self.agent4);
+                return once(&self.agent4, auth);
             }
-            once(&self.agent).or_else(|first| match once(&self.agent4) {
+            once(&self.agent, auth).or_else(|first| match once(&self.agent4, auth) {
                 Ok(resp) => {
                     if !self.v4.swap(true, Ordering::Relaxed) {
                         eprintln!("\nthe connection over IPv6 failed ({first}); going on over IPv4 (GLYD_IPV4=1 skips the wait)");
@@ -778,7 +799,28 @@ impl Hub {
                 Err(_) => Err(first),
             })
         };
-        patient(&|| self.stopped(), &std::thread::sleep, ask).map_err(said)
+        let ask = |auth: Option<&str>| patient(&|| self.stopped(), &std::thread::sleep, || ask(auth));
+        let Some(key) = &self.weights else { return ask(bearer.as_deref()).map_err(said) };
+        let after = url.split_once("://").map_or(url, |(_, r)| r);
+        let target = after.find('/').map_or("/", |i| &after[i..]);
+        let range = headers.iter().find(|(k, _)| *k == "Range").map_or("", |(_, v)| v.as_str());
+        let unproved = |e: Unproved| match (e.words(url.strip_suffix(target).unwrap_or(url)), e) {
+            (words, Unproved::Down(_)) => net(words),
+            (words, _) => other(words),
+        };
+        let (r, held) = match key.ask(url, &Asked { method: "GET", target, range, body: b"" }, ask, Seen::of) {
+            Ok((r, sent)) => sent.proved(&Seen::of(&r)).map(|held| (r, held)).map_err(&unproved)?,
+            Err(Fault::Sent(e)) => return Err(said(e)),
+            Err(Fault::Key(e)) => return Err(unproved(e)),
+        };
+        // (its bytes are held to the proof before anything is made of them; those that are not are the large pieces that the model's list holds)
+        let Some(held) = held else { return if self.listed.load(Ordering::Relaxed) { Ok(r) } else { Err(unproved(Unproved::Unheld)) } };
+        let (head, mut body) = r.into_parts();
+        let all = body.with_config().limit(WHOLE).read_to_vec().map_err(net)?;
+        match chunks::hash(&all) == held {
+            true => Ok(ureq::http::Response::from_parts(head, ureq::Body::builder().data(all))),
+            false => Err(unproved(Unproved::Changed)),
+        }
     }
 
     /// A GET, the redirects followed by hand: the token only to the host it was meant for.
@@ -791,6 +833,9 @@ impl Hub {
             }
             let resp = self.send(&url, &headers)?;
             if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if self.weights.is_some() {
+                    return Err(other(format!("{}: a server of shared weights sends nobody elsewhere", plain(&url))));
+                }
                 let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| other("a redirect without a place to go"))?;
                 url = join(&url, loc);
                 continue;
@@ -2018,7 +2063,7 @@ pub(crate) mod tests {
             reply(&mut s, if b.is_some() { "200 OK" } else { "404 Not Found" }, "", &b.unwrap_or_default());
         } else if let Some(name) =
             // (and a server of Glyd's that shares its model's files, under a key)
-            ["/store/", "/bucket/models/one/", "/v1/glyd/weights/"].iter().find_map(|p| path.strip_prefix(p))
+            ["/store/", "/bucket/models/one/"].iter().find_map(|p| path.strip_prefix(p))
         {
             let Some(mut b) = find(name.split('?').next().unwrap()) else { return reply(&mut s, "404 Not Found", "", b"") };
             if auth == path.starts_with("/store/") {

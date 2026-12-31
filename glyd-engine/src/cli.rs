@@ -3747,6 +3747,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
     if a.flags.iter().any(|(k, _)| k == "lora") {
         return Err(Refusal::unsupported(CPU_NO_ADAPTERS, "Serve the adapters on an NVIDIA GPU: glyd serve MODEL --lora NAME=PATH"));
     }
+    // (nor does it, or a Mac's GPU, give the model's files to other computers: refused here too, as a server that shares nothing says so to nobody but the computers that ask it)
+    if a.has("share-weights") {
+        return Err(Refusal::unsupported(CPU_SHARES_NOTHING, CPU_READS_SHARED));
+    }
     // (a GPU of AMD's that is here and would run it, but for one step)
     if a.flag("device").is_none() {
         if let Some((what, fix)) = crate::amd::state().step() {
@@ -3999,6 +4003,11 @@ fn exact_not_held(backend: &str) -> Refusal {
 
 /// `--lora` on the CPU backend, refused (`load_cpu`).
 const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
+
+/// `--share-weights` on the CPU backend or a Mac's GPU, refused (`load_cpu`), and what to do instead.
+const CPU_SHARES_NOTHING: &str =
+    "--share-weights: only a server on an NVIDIA GPU gives its model's files to other computers yet, and this one would run on the processor or a Mac's GPU";
+const CPU_READS_SHARED: &str = "Leave it out here, and share from a server on an NVIDIA GPU: one on the processor can read its weights from that, as glyd serve http://HOST:PORT/v1/glyd/weights --load-mode stream";
 
 /// The line of a pack whose routers' choice biases an earlier glyd rounded, before it loads (`store::rounded_words`): it runs as it is.
 fn say_rounded(name: &str, dir: &Path, ui: &RefCell<Ui>) {
@@ -6818,6 +6827,21 @@ mod tests {
         // (without --lora the same arguments reach the model, which is not there)
         let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
+    }
+
+    /// `--share-weights` where a server shares nothing is refused before anything is read, with where it can be done and what this one can do; a server that is to read from one that
+    /// shares is not.
+    #[test]
+    fn a_server_on_the_cpu_that_is_to_share_its_weights_is_refused() {
+        let ui = RefCell::new(Ui::silent());
+        let load = |more: &[&str]| {
+            load_cpu(&args(&[&["serve", "/nonexistent/model", "--device", "cpu"], more].concat()), Layout::Tiered, "m", &ui).err().expect("refused")
+        };
+        let r = load(&["--share-weights"]);
+        assert!(r.what == CPU_SHARES_NOTHING && r.code == 3 && r.fix.contains("on an NVIDIA GPU") && r.fix.contains("--load-mode stream"), "{r}");
+        for with in [&[][..], &["--load-mode", "stream"], &["--weights-address", "http://gpu-1:8000"]] {
+            assert!(load(with).what != CPU_SHARES_NOTHING, "{with:?}");
+        }
     }
 
     /// On a Mac whose GPU lacks a kind of the model's layers the line names that kind, once, and what happens instead; it said that no GPU was found. Anywhere

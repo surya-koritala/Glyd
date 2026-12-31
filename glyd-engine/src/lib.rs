@@ -233,6 +233,7 @@ pub mod plan;
 pub mod plancheck;
 #[cfg(feature = "dev")]
 pub mod promptbench;
+pub(crate) mod proofs;
 /// The quality bar of the lossy levels: the suite, the cards, publish or refuse (R14, docs/quality.md).
 pub mod quality;
 pub mod quantized;
@@ -292,5 +293,6 @@ pub mod vision;
 #[cfg(feature = "dev")]
 pub mod vision_check;
 pub mod weights;
+pub(crate) mod weights_key;
 pub mod wire;
 pub mod xtml;

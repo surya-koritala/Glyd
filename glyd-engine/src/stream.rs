@@ -108,17 +108,24 @@ impl Place {
         }
         let (base, query) = model.split_once('?').map_or((model, String::new()), |(b, q)| (b, format!("?{q}")));
         let base = base.strip_suffix("/config.json").unwrap_or(base).trim_end_matches('/').to_string();
-        // (a server of Glyd's that shares its model's files: asked with the key they are shared under)
+        // (a server of Glyd's that shares its model's files: asked with a proof of the key they are shared under)
         if let Some(server) = base.strip_suffix(share::PATH).filter(|s| crate::broker::is_address(s)) {
-            return Ok(Some(Place::shared(base.clone(), server, share::key())));
+            return Ok(Some(Place::shared(base.clone(), server, share::key()?)));
         }
         Ok(Some(Place::Web { hub: Hub::from_env(), base, query }))
     }
 
-    /// The files a server at `address` shares, at `base`.
+    /// The files a server at `address` shares, at `base`, asked for with a proof of `key`.
     fn shared(base: String, address: &str, key: Option<String>) -> Place {
-        let hub = Hub::new(address, key, PathBuf::new(), chunks::PIECE, 1);
+        let hub = Hub::new(address, None, PathBuf::new(), chunks::PIECE, 1).with_weights_key(key.as_deref());
         Place::Web { hub, base, query: String::new() }
+    }
+
+    /// The model has a list of its pieces, and each that is read from here on is held to it.
+    fn held_to_a_list(&self) {
+        if let Place::Web { hub, .. } = self {
+            hub.held_to_a_list();
+        }
     }
 
     /// The model's files, those the engine reads: the small ones and the weight files.
@@ -274,24 +281,28 @@ struct Peer {
 const FAILS: usize = 3;
 
 impl Peer {
-    /// The server at `address`, its files asked for with the key weights are shared under, which goes to it alone (`Hub::token_goes`).
+    /// The server at `address`, its files asked for with a proof of the key weights are shared under (src/weights_key.rs).
     fn at(address: &str, key: Option<String>) -> Peer {
         let base = format!("{}{}", address.trim_end_matches('/'), share::PATH);
-        Peer { address: address.to_string(), place: Place::shared(base, address, key), failed: AtomicUsize::new(0), gave: AtomicU64::new(0) }
+        // (a server is asked only for a model with a list of its pieces, and each of them is held to it: `Streamed::whole`)
+        let place = Place::shared(base, address, key);
+        place.held_to_a_list();
+        Peer { address: address.to_string(), place, failed: AtomicUsize::new(0), gave: AtomicU64::new(0) }
     }
 
-    /// Bytes `a .. a + out.len()` of the file `path`, by one request: where it fails, the next place is asked and not this one again.
-    fn read(&self, path: &str, a: u64, out: &mut [u8]) -> Result<(), String> {
-        let Place::Web { hub, .. } = &self.place else { return Err("not a server".into()) };
-        let got = hub.range_at(&self.place.url(path), a, a + out.len() as u64).map_err(|e| e.to_string())?;
+    /// Bytes `a .. a + out.len()` of the file `path`, by one request: where it fails, the next place is asked and not this one again. Err: whether it is one to ask nothing more, as
+    /// one that does not prove the key is, and why.
+    fn read(&self, path: &str, a: u64, out: &mut [u8]) -> Result<(), (bool, String)> {
+        let Place::Web { hub, .. } = &self.place else { return Err((true, "not a server".into())) };
+        let got = hub.range_at(&self.place.url(path), a, a + out.len() as u64).map_err(|e| (matches!(e, HubError::Other(_)), e.to_string()))?;
         if got.len() != out.len() {
-            return Err(format!("{} of {} bytes came", got.len(), out.len()));
+            return Err((false, format!("{} of {} bytes came", got.len(), out.len())));
         }
         out.copy_from_slice(&got);
         Ok(())
     }
 
-    /// It failed, for `why`; `wrong`: it gave other bytes than the pack's, and is asked no more at all.
+    /// It failed, for `why`; `wrong`: it gave other bytes than the pack's, or did not prove the key, and is asked no more at all.
     fn fails(&self, wrong: bool, why: &str) {
         let before = self.failed.fetch_add(if wrong { FAILS } else { 1 }, Ordering::Relaxed);
         if before < FAILS && (wrong || before + 1 == FAILS) {
@@ -405,7 +416,7 @@ impl Streamed {
                     return Ok(());
                 }
                 Ok(()) => peer.fails(true, "the bytes it gave are not the pack's"),
-                Err(e) => peer.fails(false, &e),
+                Err((wrong, why)) => peer.fails(wrong, &why),
             }
         }
         for _ in 0..2 {
@@ -542,7 +553,7 @@ fn broker_of(a: &crate::args::Args) -> Option<&str> {
 fn peers_of(broker: &str, key: Option<&str>, list: &[u8], one: &Listed) -> Vec<Peer> {
     let pack: String = chunks::hash(list).iter().map(|b| format!("{b:02x}")).collect();
     let (all, key) = match crate::broker::holders(broker, key, &pack) {
-        // (a broker that asks for no key may have been told of any server: none it names is sent the key)
+        // (a broker that asks for no key may have been told of any server: none it names is sent a proof of it)
         Ok((all, keyed)) => (all, key.filter(|_| keyed)),
         Err(e) => {
             eprintln!("glyd: the broker at {broker} names no servers ({e}); the weights are read from the model's own place");
@@ -559,7 +570,7 @@ fn peers_of(broker: &str, key: Option<&str>, list: &[u8], one: &Listed) -> Vec<P
             Ok(Some(n)) if n == one.size => Some(p),
             Ok(_) => None,
             Err(e) => {
-                eprintln!("glyd: {address} holds the pack and does not answer ({e})");
+                eprintln!("glyd: {address} is said to hold this pack, and is not read from: {e}");
                 None
             }
         }
@@ -568,6 +579,10 @@ fn peers_of(broker: &str, key: Option<&str>, list: &[u8], one: &Listed) -> Vec<P
         let asked: Vec<_> = all.iter().map(|a| s.spawn(|| there(a))).collect();
         asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
     });
+    if found.is_empty() {
+        eprintln!("glyd: no server holds this pack that can be read from: its weights are read from the model's own place");
+        return found;
+    }
     eprintln!(
         "glyd: {} server{} hold{} this pack: its weights are read from {} first",
         found.len(),
@@ -597,6 +612,9 @@ fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>
         n => place.whole(&f.path, n),
     };
     let texts = side_by_side(&small, whole).map_err(|e| unread(name, e))?;
+    if small.iter().any(|f| f.path == chunks::FILE) {
+        place.held_to_a_list();
+    }
     let heads = side_by_side(&weights, |f| header(&place, f)).map_err(|e| unread(name, e))?;
     // (a pack's list of its pieces: every weight file is in it, by its size and its header's hash, or the model is refused before anything is made of it)
     let list = match small.iter().position(|f| f.path == chunks::FILE) {
@@ -755,7 +773,8 @@ pub fn packed(a: &crate::args::Args, model: &str, level: Layout, ui: &RefCell<Ui
     }
     let Some(plan) = crate::store::hub_plan_packed(&packed, level, ui)? else { return Ok(None) };
     let broker = broker_of(a);
-    let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), share::key().as_deref(), list, one);
+    let key = if broker.is_some() { share::key()? } else { None };
+    let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), key.as_deref(), list, one);
     open_repo(&crate::store::cache_root(), plan, &packed, broker.is_some().then_some(&find), ui).map(Some)
 }
 
@@ -808,11 +827,14 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
     let model = a.pos.get(1)?.clone();
     let ui = RefCell::new(Ui::new());
     let broker = broker_of(a);
-    let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), share::key().as_deref(), list, one);
-    let made = match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
-        true => resolve(&model, broker.is_some().then_some(&find), &ui),
+    let made = (|| match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
+        true => {
+            let key = if broker.is_some() { share::key()? } else { None };
+            let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), key.as_deref(), list, one);
+            resolve(&model, broker.is_some().then_some(&find), &ui)
+        }
         false => address_refusal(&model).map_or(Ok(None), Err),
-    };
+    })();
     match made {
         Ok(Some((dir, given, tag))) => {
             crate::plan::note_folder(&dir, &given);
@@ -992,6 +1014,275 @@ mod tests {
         assert!(mock.log.lock().unwrap().iter().all(|(path, _, signed)| path.starts_with("/bucket/") && *signed));
     }
 
+    const WEIGHTS_KEY: &str = "the key of the weights of these tests";
+
+    /// What a load of `files` read of the servers `peers`, each an address and the key it is asked with, and what of the pack's own place: the ranges asked past the headers. Every
+    /// piece is the files'.
+    fn read_from(files: &[(String, Vec<u8>)], peers: &[(String, Option<String>)]) -> (Vec<u64>, usize) {
+        let (origin, _, root) = hub::tests::mock_with(files.to_vec());
+        let place = Place::of(&format!("http://localhost:{}/store", origin.port)).unwrap().unwrap();
+        let (small, w) = place.list().unwrap();
+        let find = |_: &[u8], _: &Listed| peers.iter().map(|(at, k)| Peer::at(at, k.clone())).collect();
+        let s = opened(&open_in(&root, place, "it", "one", small, w, Some(&find)).unwrap()).unwrap();
+        origin.log.lock().unwrap().clear();
+        for (f, w) in s.files.iter().enumerate() {
+            for c in 1..w.starts.len() - 1 {
+                let mut out = vec![0; (w.starts[c + 1] - w.starts[c]) as usize];
+                s.whole(f, c, &mut out).unwrap();
+                assert!(out == files[f + 2].1[w.starts[c] as usize..w.starts[c + 1] as usize], "file {f}, piece {c}");
+            }
+        }
+        let asked = origin.log.lock().unwrap().len();
+        (s.peers.iter().map(|p| p.gave.load(Ordering::Relaxed)).collect(), asked)
+    }
+
+    /// A program that is no server of the pack's: `does` answers each connection, whose head it is given. Its port, and all that was sent to it.
+    fn stranger(does: impl Fn(std::net::TcpStream, String) + Send + Sync + 'static) -> (u16, Arc<Mutex<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, heard) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(String::new())));
+        let (log, does) = (heard.clone(), Arc::new(does));
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (log, does) = (log.clone(), does.clone());
+                std::thread::spawn(move || {
+                    let head = share::tests::head_of(&s);
+                    log.lock().unwrap().push_str(&head);
+                    does(s, head)
+                });
+            }
+        });
+        (port, heard)
+    }
+
+    /// A model with a list of its pieces, as a pack has it.
+    fn pack_files() -> Vec<(String, Vec<u8>)> {
+        let mut files = model();
+        let list = listed(&files).text().into_bytes();
+        files.push((chunks::FILE.into(), list));
+        files
+    }
+
+    /// The address of a server that has gone is another program's by now. It never has the key, whatever it answers; what it says is not taken; a question that it passes on to a
+    /// server that has the key is refused there, as it was put to another address; and the load goes on from the pack's own place.
+    #[test]
+    fn a_stranger_at_a_servers_address_has_nothing_of_the_key() {
+        use std::io::Write;
+        let files = pack_files();
+        let real = share::tests::serving(&files, WEIGHTS_KEY, &[], 0);
+        let bytes = files[2].1.clone();
+        // (it gives the right bytes and proves nothing: asked without a key, and then with a proof after a number of its own)
+        let gives = move |mut s: std::net::TcpStream, head: &str| {
+            let range = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_string)).unwrap();
+            let (a, b) = range.split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+            let part = bytes.get(a..=b).unwrap_or(&[]);
+            let _ = write!(
+                s,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nX-Glyd-Proof: {}\r\nConnection: close\r\n\r\n",
+                bytes.len(),
+                part.len(),
+                "ab".repeat(32)
+            );
+            let _ = s.write_all(part);
+        };
+        let gives2 = gives.clone();
+        let port = real.port;
+        let all = [
+            ("answers at once", stranger(move |s, head| gives(s, &head))),
+            (
+                "asks for a proof, and answers",
+                stranger(move |mut s, head| match head.contains("Authorization: ") || head.contains("authorization: ") {
+                    true => gives2(s, &head),
+                    false => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Glyd-Weights number=\"1-2-3\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }),
+            ),
+            (
+                "asks for the key itself",
+                stranger(|mut s, _| {
+                    let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }),
+            ),
+            (
+                "passes it on",
+                stranger(move |mut s, head| {
+                    let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    to.write_all(head.as_bytes()).unwrap();
+                    let _ = std::io::copy(&mut to, &mut s);
+                }),
+            ),
+            (
+                "passes it on as put to the server itself",
+                stranger(move |mut s, head| {
+                    let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    let here = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("host: ").map(str::to_string)).unwrap();
+                    to.write_all(head.replace(&here, &format!("127.0.0.1:{port}")).as_bytes()).unwrap();
+                    let _ = std::io::copy(&mut to, &mut s);
+                }),
+            ),
+        ];
+        for (what, (at, heard)) in &all {
+            let (gave, origin) = read_from(&files, &[(format!("http://127.0.0.1:{at}"), Some(WEIGHTS_KEY.into()))]);
+            let heard = heard.lock().unwrap();
+            assert!(gave == [0] && origin == 4, "{what}: {gave:?}, {origin}");
+            // (left at the first piece)
+            assert!(!heard.is_empty() && heard.matches("GET ").count() <= 3 && !heard.contains(WEIGHTS_KEY), "{what}: {heard}");
+        }
+        assert!(real.gave() == 0 && real.heard().contains("Glyd-Weights "), "it was asked, and gave nothing");
+        // (given by its address, the one that passes questions on stops the load, in words that say what to type)
+        let at = format!("http://127.0.0.1:{}", all[3].1 .0);
+        let e = Place::shared(format!("{at}{}", share::PATH), &at, Some(WEIGHTS_KEY.into())).list().unwrap_err().to_string();
+        assert!(e.contains(&format!("--weights-address {at},")) && real.gave() == 0, "{e}");
+        // (the same server, asked at its own address, gives all)
+        let (gave, origin) = read_from(&files, &[(format!("http://127.0.0.1:{port}"), Some(WEIGHTS_KEY.into()))]);
+        assert!(gave[0] > 0 && origin == 0 && real.gave() == gave[0], "{gave:?}, {origin}");
+    }
+
+    /// A server as it was before the key was proved is sent nothing of it, and the load goes on; so is a broker, which then names nobody. One whose clock is an hour off is read from
+    /// as any other, one that is told the address it is reached at too, and one with another key is not.
+    #[test]
+    fn servers_of_other_versions_clocks_and_keys() {
+        use std::io::Write;
+        let files = pack_files();
+        let old = || {
+            stranger(|mut s, head| {
+                let ok = head.contains(&format!("Bearer {WEIGHTS_KEY}"));
+                assert!(!ok, "the key was sent");
+                let why = r#"{"error":"the key is needed as `Authorization: Bearer <key>`"}"#;
+                let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}", why.len());
+            })
+        };
+        let key = || Some(WEIGHTS_KEY.to_string());
+        let (server, heard) = old();
+        let at = |port: u16| format!("http://127.0.0.1:{port}");
+        let (gave, origin) = read_from(&files, &[(at(server), key())]);
+        assert!(gave == [0] && origin == 4 && !heard.lock().unwrap().to_ascii_lowercase().contains("authorization"), "{gave:?}, {origin}");
+        let older = format!("older than {}", crate::weights_key::FIRST);
+        let (broker, heard) = old();
+        let e = crate::broker::holders(&at(broker), Some(WEIGHTS_KEY), &"a".repeat(64)).unwrap_err();
+        assert!(e.contains(&older) && e.contains(&at(broker)) && !heard.lock().unwrap().to_ascii_lowercase().contains("authorization"), "{e}");
+
+        for ahead in [3600, -3600] {
+            let off = share::tests::serving(&files, WEIGHTS_KEY, &[], ahead);
+            let (gave, origin) = read_from(&files, &[(at(off.port), key())]);
+            assert!(gave[0] > 0 && origin == 0, "{ahead}: {gave:?}, {origin}");
+        }
+        let (other, open) = (share::tests::serving(&files, "a key that is not theirs", &[], 0), old_open(&files));
+        for port in [other.port, open] {
+            let (gave, origin) = read_from(&files, &[(at(port), key())]);
+            assert!(gave == [0] && origin == 4, "{gave:?}, {origin}");
+        }
+        // (as the model's own place: the load stops, and says why)
+        for (port, why) in [(server, older.as_str()), (other.port, "takes no proof of the key"), (open, "does not ask for the key")] {
+            let e = Place::shared(format!("{}{}", at(port), share::PATH), &at(port), key()).list().unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains(&at(port)) && !e.contains(WEIGHTS_KEY), "{e}");
+        }
+        // three servers behind one address, each connection the next one's, as a Service of Kubernetes may have them; and a proxy that puts another name in the request's Host
+        let front = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = at(l.local_addr().unwrap().port());
+            (l, at)
+        };
+        let (l, one) = front();
+        let pods = [0; 3].map(|_| share::tests::serving(&files, WEIGHTS_KEY, &[&one], 0));
+        share::tests::between(l, pods.iter().map(|p| p.port).collect(), |q| q, |_, a| a);
+        let (gave, origin) = read_from(&files, &[(one, key())]);
+        assert!(gave[0] > 0 && origin == 0 && pods.iter().all(|p| p.gave() > 0), "{gave:?}, {origin}");
+        let (l, named) = front();
+        let inner = share::tests::serving(&files, WEIGHTS_KEY, &[&named], 0);
+        let host = named.strip_prefix("http://").unwrap().to_string();
+        share::tests::between(l, vec![inner.port], move |q| q.replacen(&format!("ost: {host}"), "ost: inner.test", 1), |_, a| a);
+        let (gave, origin) = read_from(&files, &[(named, key())]);
+        assert!(gave[0] > 0 && origin == 0 && inner.heard().to_ascii_lowercase().contains("host: inner.test"), "{gave:?}, {origin}");
+        let mapped = share::tests::serving(&files, WEIGHTS_KEY, &["http://weights.test:9000"], 0);
+        let head = |host: &str| format!("GET {}/config.json HTTP/1.1\r\nHost: {host}\r\n", share::PATH);
+        let ask = |host: &str| {
+            let number = share::tests::said(mapped.port, &format!("{}\r\n", head(host)));
+            let number = number.split("number=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+            let auth = crate::weights_key::tests::proof_for(WEIGHTS_KEY, host, &number, "GET", &format!("{}/config.json", share::PATH), b"");
+            share::tests::said(mapped.port, &format!("{}Authorization: {auth}\r\n\r\n", head(host)))
+        };
+        assert!(ask("weights.test:9000").starts_with("HTTP/1.1 200"));
+        let no = ask("weights.test:9001");
+        assert!(no.starts_with("HTTP/1.1 421") && no.contains("--weights-address http://weights.test:9000,http://weights.test:9001"), "{no}");
+    }
+
+    /// The model at `at`, a sharing server that is the model's own place, loaded whole: every tensor read.
+    fn loaded_from(at: &str) -> Result<(), String> {
+        let place = Place::shared(format!("{at}{}", share::PATH), at, Some(WEIGHTS_KEY.into()));
+        let root = std::env::temp_dir().join(format!("glyd-loaded-{}-{}", std::process::id(), at.rsplit(':').next().unwrap()));
+        let (small, weights) = place.list().map_err(|e| e.to_string())?;
+        let dir = open_in(&root, place, "it", "one", small, weights, None).map_err(|e| e.what)?;
+        let ck = safetensors::Checkpoint::open(&dir).map_err(|e| e.to_string())?;
+        let read = ["a", "b", "c"].iter().try_for_each(|t| ck.read(t).map(|_| ()).map_err(|e| e.to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+        read
+    }
+
+    /// A model whose own place is a server that shares it: nothing else says what its files are, so what comes is held to the server's proof, byte for byte, before anything is made of
+    /// it. That holds for its small files and the list of its pieces; for its pieces where it has no list; and where it has one, the list holds the large ones.
+    #[test]
+    fn what_was_changed_on_the_way_is_not_taken() {
+        let weights = "model-00002-of-00002.safetensors";
+        let load = |files: &[(String, Vec<u8>)], name: &'static str, change: fn(Vec<u8>) -> Vec<u8>| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let front = format!("http://{}", l.local_addr().unwrap());
+            let real = share::tests::serving(files, WEIGHTS_KEY, &[&front], 0);
+            // (what says how large a file is comes as it is: a byte of it)
+            share::tests::between(l, vec![real.port], |q| q, move |q, a| if q.contains(name) && !q.contains("bytes=0-0") { change(a) } else { a });
+            (loaded_from(&front), front)
+        };
+        let last = |mut a: Vec<u8>| {
+            *a.last_mut().unwrap() ^= 1;
+            a
+        };
+        let bare = |a: Vec<u8>| {
+            let head = a.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let text = String::from_utf8_lossy(&a[..head]).replace("X-Glyd-Sha256", "X-Other");
+            [text.as_bytes(), &a[head..]].concat()
+        };
+        let (listed, plain) = (pack_files(), model());
+        for (files, name) in [(&listed, "no such file"), (&plain, "no such file")] {
+            assert_eq!(load(files, name, last).0, Ok(()));
+        }
+        for (files, name) in [(&listed, "config.json"), (&listed, chunks::FILE), (&plain, "config.json"), (&plain, weights)] {
+            let (got, front) = load(files, name, last);
+            assert!(got.as_ref().is_err_and(|e| e.contains("changed on the way") && e.contains(&front)), "{name}: {got:?}");
+            // (and the SHA-256 that it is held to cannot be left out)
+            let (got, _) = load(files, name, bare);
+            assert!(got.as_ref().is_err_and(|e| e.contains("does not prove the key")), "{name}: {got:?}");
+        }
+        let (got, _) = load(&listed, weights, last);
+        assert!(got.as_ref().is_err_and(|e| e.contains("changed on the way") || e.contains("do not match the SHA-256")), "{got:?}");
+
+        // a large piece of a model with a list comes without its SHA-256: it is taken by one that has the list alone
+        let real = share::tests::serving(&listed, WEIGHTS_KEY, &[], 0);
+        let at = format!("http://127.0.0.1:{}", real.port);
+        let place = Place::shared(format!("{at}{}", share::PATH), &at, Some(WEIGHTS_KEY.into()));
+        let mut out = vec![0u8; 2 << 20];
+        let size = listed[3].1.len() as u64;
+        let e = place.range(weights, size, 4096, &mut out).unwrap_err().to_string();
+        assert!(e.contains("no list of its pieces") && out.iter().all(|&b| b == 0), "{e}");
+        place.held_to_a_list();
+        place.range(weights, size, 4096, &mut out).unwrap();
+        assert!(out == listed[3].1[4096..4096 + out.len()]);
+    }
+
+    /// A web server that gives the files to anyone.
+    fn old_open(files: &[(String, Vec<u8>)]) -> u16 {
+        use std::io::Write;
+        let all = files.to_vec();
+        stranger(move |mut s, head| {
+            let name = head.split(' ').nth(1).and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string();
+            let body = all.iter().find(|(n, _)| *n == name).map(|(_, b)| b.clone()).unwrap_or_default();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        })
+        .0
+    }
+
     /// Two servers that hold a pack, and a broker that names them: each gives pieces, under the key alone, and the pack's own place no piece of a tensor; one that
     /// gives other bytes, and one that is gone, are left, and the model is read whole; a model without a list of its pieces asks no server.
     #[test]
@@ -1005,31 +1296,21 @@ mod tests {
         wrong[3].1[end] ^= 1;
         let weights = Listed { path: files[2].0.clone(), size: files[2].1.len() as u64 };
         let at = |port: u16| format!("http://127.0.0.1:{port}");
-        let key = || Some("K".to_string());
-        let (one, _, _one) = hub::tests::mock_with(files.clone());
-        let (two, _, _two) = hub::tests::mock_with(files.clone());
-        let (bad, _, _bad) = hub::tests::mock_with(wrong);
-        // what a load read of the servers `peers`, and what of the pack's own place: the ranges asked past the headers
-        let read = |peers: &[(u16, Option<String>)]| {
-            let (origin, _, root) = hub::tests::mock_with(files.clone());
-            let place = Place::of(&format!("http://localhost:{}/store", origin.port)).unwrap().unwrap();
-            let (small, w) = place.list().unwrap();
-            let find = |_: &[u8], _: &Listed| peers.iter().map(|(p, k)| Peer::at(&at(*p), k.clone())).collect();
-            let s = opened(&open_in(&root, place, "it", "one", small, w, Some(&find)).unwrap()).unwrap();
-            origin.log.lock().unwrap().clear();
-            for (f, w) in s.files.iter().enumerate() {
-                for c in 1..w.starts.len() - 1 {
-                    let mut out = vec![0; (w.starts[c + 1] - w.starts[c]) as usize];
-                    s.whole(f, c, &mut out).unwrap();
-                    assert!(out == files[f + 2].1[w.starts[c] as usize..w.starts[c + 1] as usize], "file {f}, piece {c}");
-                }
-            }
-            let asked = origin.log.lock().unwrap().len();
-            (s.peers.iter().map(|p| p.gave.load(Ordering::Relaxed)).collect::<Vec<u64>>(), asked)
-        };
+        let key = || Some(WEIGHTS_KEY.to_string());
+        let one = share::tests::serving(&files, WEIGHTS_KEY, &[], 0);
+        let two = share::tests::serving(&files, WEIGHTS_KEY, &[], 0);
+        let bad = share::tests::serving(&wrong, WEIGHTS_KEY, &[], 0);
+        let read = |peers: &[(u16, Option<String>)]| read_from(&files, &peers.iter().map(|(p, k)| (at(*p), k.clone())).collect::<Vec<_>>());
         let (gave, origin) = read(&[(one.port, key()), (two.port, key())]);
         assert!(gave.iter().all(|&n| n > 0) && origin == 0, "{gave:?}, {origin} from its own place");
-        assert!(one.log.lock().unwrap().iter().all(|(path, range, auth)| path.starts_with(share::PATH) && range.is_some() && *auth));
+        let heard = one.heard();
+        let lines = |what: &str| heard.lines().filter(|l| l.to_ascii_lowercase().starts_with(what)).count();
+        assert!(lines("get ") > 1 && lines("get ") == lines(&format!("get {}/", share::PATH)) && lines("range: ") == lines("get "), "{heard}");
+        // (asked for its number once, then with a proof each time; the key is in none)
+        assert!(
+            lines("authorization: glyd-weights ") == lines("get ") - 1 && lines("authorization: ") == lines("get ") - 1 && !heard.contains(WEIGHTS_KEY),
+            "{heard}"
+        );
         // (one whose bytes are not the pack's, then one nobody answers at)
         let (gave, origin) = read(&[(bad.port, key())]);
         assert!(gave[0] > 0 && origin >= 1, "{gave:?}, {origin}");
@@ -1039,18 +1320,18 @@ mod tests {
         assert!(gave[0] == 0 && gave[1] > 0 && origin >= 1, "{gave:?}, {origin}");
 
         // the broker names those that hold this pack; one that has not the file, or does not answer, is not among them
-        let broker = crate::broker::tests::started(Some("K"));
+        let broker = crate::broker::tests::started(Some(WEIGHTS_KEY));
         let pack: String = chunks::hash(&list).iter().map(|b| format!("{b:02x}")).collect();
         for port in [one.port, gone] {
-            crate::broker::tests::tell(&broker, Some("K"), &pack, &at(port));
+            crate::broker::tests::tell(&broker, Some(WEIGHTS_KEY), &pack, &at(port));
         }
-        let named = peers_of(&broker, Some("K"), &list, &weights);
+        let named = peers_of(&broker, Some(WEIGHTS_KEY), &list, &weights);
         assert_eq!(named.iter().map(|p| p.address.clone()).collect::<Vec<_>>(), [at(one.port)]);
-        assert!(peers_of(&broker, Some("K"), b"another's", &weights).is_empty() && peers_of(&at(gone), Some("K"), &list, &weights).is_empty());
+        assert!(peers_of(&broker, Some(WEIGHTS_KEY), b"another's", &weights).is_empty() && peers_of(&at(gone), Some(WEIGHTS_KEY), &list, &weights).is_empty());
         let (origin, _, root) = hub::tests::mock_with(bare);
         let place = Place::of(&format!("http://localhost:{}/store", origin.port)).unwrap().unwrap();
         let (small, w) = place.list().unwrap();
-        let dir = open_in(&root, place, "bare", "one", small, w, Some(&|list, one| peers_of(&broker, Some("K"), list, one))).unwrap();
+        let dir = open_in(&root, place, "bare", "one", small, w, Some(&|list, one| peers_of(&broker, Some(WEIGHTS_KEY), list, one))).unwrap();
         assert!(opened(&dir).unwrap().peers.is_empty());
     }
 }

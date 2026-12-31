@@ -347,7 +347,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
-    Flag::new("weights-address", "URL", "this server's address as other computers reach it, told to the broker of --weights-broker: http://HOST:PORT (from --host and --port where they say it)").on(&["serve"]),
+    Flag::new("weights-address", "URL", "this server's address as other computers reach it, or several with commas between them, http://HOST:PORT: with --share-weights, and glyd broker, it answers one that asks for it there or at the address its connection has, and no other; a server tells the first to the broker of --weights-broker (from --host and --port where they say it)").on(&["serve", "broker"]),
     Flag::new("weights-broker", "URL", "the glyd broker at URL (http://HOST:11435): with --share-weights it is told that this server has the model, and with --load-mode stream it is asked who has it, and the weights are read from those servers first").on(&["run", "serve", "batch"]),
     Flag::new("weights-dir", "DIR", "the folder new weights of the served model are loaded from while the server runs, each set in a folder of its own (POST /v1/glyd/update_weights, /v1/glyd/pause and /resume, the account's own); none: off").model("none").on(&["serve"]),
     Flag::new("wide-experts", "", "experimental, with a group of machines (--group-leader; fit: with --collectives nccl): each GPU holds some of a layer's experts whole, in place of a slice of every expert; the penguin level").model("off").on(&["serve", "fit"]),
@@ -651,7 +651,8 @@ pub const CMDS: &[Cmd] = &[
         detail: "A small server that keeps the addresses of the servers that share their model's files (glyd serve --share-weights --weights-broker URL), and nothing \
                  of the files. A machine that starts the same model with --load-mode stream --weights-broker URL asks it who has the model, and reads the weights \
                  out of those servers' GPU memory, each piece held to the SHA-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given \
-                 one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs. It needs no GPU, and keeps what it knows in its memory: after a \
+                 one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs; each proves it, and none sends it. Where others reach the broker \
+                 through a mapped port or a load balancer, --weights-address says so. It needs no GPU, and keeps what it knows in its memory: after a \
                  restart the servers tell it again within a minute.",
         flags: &[],
         own: &[],

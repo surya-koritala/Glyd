@@ -150,7 +150,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 - `--share-weights` (`glyd serve`) gives the model's files to other computers that load the same model, so that ten new servers read them from one that runs and not
   from the Hub or a bucket ten times. `GET /v1/glyd/weights/FILE` answers ranges of the model's own files and of nothing else on the computer: what the GPU
   holds as the file has it (a pack's matrices) is read back from the GPU's memory, the rest (headers, small tensors, whatever this server holds elsewhere or
-  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. A new server
+  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. Only a server
+  on an NVIDIA GPU shares: one on the processor or a Mac's GPU refuses the flag at its start (one on the processor can read from a server that shares). A new server
   reads them two ways, both with `--load-mode stream`:
   - by a broker: `glyd broker` keeps which servers have which model and no weights. The servers say it with `--share-weights --weights-broker
     http://HOST:11435`, and say it again every 30 seconds (one that is silent for 90 is forgotten); where a server listens on every address, `--weights-address
@@ -161,10 +162,21 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   - by the address of one server, with no broker: `glyd serve http://HOST:PORT/v1/glyd/weights --load-mode stream`. That server is then the model's own place, its
     word is taken for the files, and with it gone the load stops.
 
-  All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment: the route takes that key and not the server's API key, a server or a broker on an
-  address that other computers reach is refused without it, and it is sent to the broker and to the servers it names, and to no other host (a broker that
-  asks for no key may have been told of any server, so those it names are sent none). Over plain `http` the key and the
-  weights can be read on the way: use a private network, or TLS on the servers (`--tls-cert`). The bytes go from the GPU through the two computers' memory
+  All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment, of 16 characters or more, made once by `openssl rand -hex 32`: a shorter one could be found by trying, and is
+  refused at the start. The route takes that key and not the server's API key, and a server or a broker on an address that other computers reach is refused without it. The key itself
+  is sent to nobody. Who asks proves it for that one request and that one address, and the server or the broker proves it back in its answer, with the SHA-256 of the answer's bytes: what
+  comes is held to that before anything is made of it, and nothing is taken from one that does not prove the key. (The pieces of more than 1 MiB of a model that has a list of them are
+  held to the list, which came so itself.) That is the same with and without TLS.
+
+  A server gives its files to one that asks for it at an address of its own, and a broker answers so: the address its connection has, or those of `--weights-address`, with commas between
+  them. Where others reach it through a mapped port, a load balancer or a name that stands for another address, say that address there; it is refused otherwise (421), in words that say
+  the flag and its value. (The Helm chart says the Service's names. Several servers may stand behind one address.) Over plain `http` the weights can still be read on the way: use a
+  private network, or TLS on the servers (`--tls-cert`). `glyd broker` has no TLS of its own: where it is to be reached so, it stands behind a front that ends it, with that
+  front's address in the broker's `--weights-address`.
+
+  Glyd before 0.50.0 sent the key itself. Update the broker and the servers first, and the computers that read last: a server and a broker of 0.50.0 serve an older reader and
+  name it once in their log, and the version after 0.50.0 refuses it; a new reader sends nothing to an older server or broker, says that it is older, and reads the model from its own
+  place. An older server that was given by its address is that place, and the load stops. The bytes go from the GPU through the two computers' memory
   and the network between them. Not with `--with` (two models).
 - `--keep-weights MINUTES` (`glyd serve`, 1 to 1440) keeps the model's packed weights on the GPU when the server ends, so that one started again with the same
   model and level uses them where they are and reads only the rest. A small process of this program holds them, one a GPU and an account, started by the first

@@ -388,9 +388,10 @@ impl Head {
         self.ctype.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
     }
 
-    /// Whether it carries `key` as a bearer token, where there is one to carry.
-    pub(crate) fn has_key(&self, key: Option<&str>) -> bool {
-        key.is_none_or(|k| key_matches(&key_digest(k), self.auth.as_deref()))
+    /// What came of its key, where one is asked for (src/weights_key.rs): the request is its head with this body.
+    pub(crate) fn gate(&self, key: &crate::weights_key::Key, body: &[u8]) -> crate::weights_key::Gate {
+        let asked = crate::weights_key::Asked { method: &self.method, target: &self.path, range: self.range.as_deref().unwrap_or(""), body };
+        key.gate(self.auth.as_deref(), &asked, crate::weights_key::now())
     }
 }
 
@@ -1053,7 +1054,7 @@ pub(crate) fn preflight(s: &mut dyn Conn, local_only: bool, port: u16, origin: &
 }
 
 /// Whether an Authorization header's value carries the key, as vLLM's middleware checks it: the scheme `Bearer` (any case), then the token after the first space, compared as SHA-256 digests in constant time.
-fn key_matches(digest: &[u8; 32], auth: Option<&str>) -> bool {
+pub(crate) fn key_matches(digest: &[u8; 32], auth: Option<&str>) -> bool {
     let Some((scheme, token)) = auth.and_then(|a| a.split_once(' ')) else { return false };
     if !scheme.eq_ignore_ascii_case("bearer") {
         return false;
@@ -1071,7 +1072,7 @@ pub(crate) fn key_scope(auth: Option<&str>) -> [u8; 32] {
     }
 }
 
-fn key_digest(key: &str) -> [u8; 32] {
+pub(crate) fn key_digest(key: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(key.as_bytes()).into()
 }
@@ -5018,14 +5019,14 @@ fn guarded(path: &str) -> bool {
         || not_here(path).is_some()
 }
 
-/// The key a request for `path` is held to, where the server has one and it guards the path (`guarded`): the weights' own on their route (`share::key_for`),
-/// none on `/metrics` where the operator opened it (`--metrics-no-auth`).
+/// The key a request for `path` is held to, where the server has one and it guards the path (`guarded`): none on the weights' route where they have a key of their own, which is
+/// proved (`share::gate`), and none on `/metrics` where the operator opened it (`--metrics-no-auth`).
 fn held_key<'a>(path: &str, ctx: &'a Ctx) -> Option<&'a [u8; 32]> {
     let open = path == "/metrics" && ctx.rt.metrics_open.load(Ordering::Relaxed);
     if open || !guarded(path) {
         return None;
     }
-    share::key_for(path, ctx.key.as_ref().as_ref())
+    ctx.key.as_ref().as_ref().filter(|_| !share::keyed(path))
 }
 
 /// Cohere's embedding route, as vLLM serves it (`embeddings::cohere`).
@@ -5290,7 +5291,11 @@ pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, Strin
         let cors = cors_headers(ctx.local_only, ctx.port, &h.origin, tls);
         return Some((401, format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path)));
     }
-    None
+    if h.method == "OPTIONS" {
+        return None;
+    }
+    let (code, how, why) = share::gate(&h.method, &h.path, h.range.as_deref(), auth.as_deref()).err()?;
+    Some((code, format!("{}{how}", cors_headers(ctx.local_only, ctx.port, &h.origin, tls)), error_body(&why, code)))
 }
 
 /// A request that was read, answered: the checks come in the order of the Python server's layers (the Host and the Origin where the server is on this computer's own address, everything is
@@ -5323,7 +5328,13 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         if req.method != "GET" {
             return respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes());
         }
-        return spawn_handler(s, media_client(&req), move |s| share::answer(s, &req));
+        return match share::gate(&req.method, &req.path, req.range.as_deref(), req.auth.as_deref()) {
+            Ok(pass) => spawn_handler(s, media_client(&req), move |s| share::answer(s, &req, port, pass)),
+            Err((code, how, why)) => {
+                ctx.rt.figures.refused(code);
+                respond_with(&mut *s, code, "application/json", &format!("{cors}{how}"), error_body(&why, code).as_bytes())
+            }
+        };
     }
     // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
     req.key_verified = held.is_some() && guarded(&path) && req.method != "OPTIONS";
@@ -10302,6 +10313,34 @@ pub(crate) mod tests {
         }
         for path in ["/health", "/ready", "/version"] {
             assert_ne!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
+        }
+    }
+
+    /// The files of a model that is shared are under the weights' own key alone, which is proved: the server's key opens nothing there, and theirs nothing else. One that does not
+    /// prove it is refused before its body is waited for, with the number to prove it by; one that asked at another address is told the flag. (This server shares no files: 404.)
+    #[test]
+    fn the_shared_weights_are_given_for_a_proof_of_their_own_key() {
+        const KEY: &str = "the key of the weights of the server's tests";
+        share::tests::guard(KEY);
+        let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
+        let (path, here) = ("/v1/glyd/weights/config.json", addr.to_string());
+        let (code, head, _) = ask(addr, "GET", path, &[("Host", &here)]);
+        assert!(code == 401 && !head.contains("bearer") && !head.contains("x-glyd-proof"), "{head}");
+        let number = head.split("www-authenticate: glyd-weights number=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        assert_eq!(ask(addr, "GET", path, &[("Host", &here), ("Authorization", "Bearer k3y")]).0, 401);
+        assert_eq!(ask(addr, "POST", path, &[("Host", &here), ("Content-Length", "1000")]).0, 401);
+        let proof = |at: &str| crate::weights_key::tests::proof_for(KEY, at, &number, "GET", path, b"");
+        let (code, head, body) = ask(addr, "GET", path, &[("Host", &here), ("Authorization", &proof(&here))]);
+        assert!(code == 404 && head.contains("x-glyd-proof: ") && body.contains("--share-weights"), "{code} {head} {body}");
+        let (code, head, body) = ask(addr, "GET", path, &[("Host", &here), ("Authorization", &proof("127.0.0.1:1"))]);
+        assert!(code == 421 && head.contains("x-glyd-proof: ") && body.contains("--weights-address http://127.0.0.1:1"), "{code} {head} {body}");
+        assert_eq!(ask(addr, "GET", path, &[("Host", &here), ("Authorization", &proof("127.0.0.1:1").replace("127.0.0.1:1 ", &format!("{here} ")))]).0, 401);
+        // (an older glyd's, which sent the key itself)
+        let bearer = format!("Bearer {KEY}");
+        let (code, head, _) = ask(addr, "GET", path, &[("Host", &here), ("Authorization", &bearer)]);
+        assert!(code == 404 && !head.contains("x-glyd-proof"), "{code} {head}");
+        for auth in [&bearer, &proof(&here)] {
+            assert_eq!(ask(addr, "GET", "/v1/models", &[("Host", &here), ("Authorization", auth)]).0, 401);
         }
     }
 
