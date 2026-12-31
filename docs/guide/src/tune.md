@@ -22,7 +22,8 @@ shows what it found, and writes only what you choose. You can stop it at any tim
 - With `--for many`, how many people are answered at once.
 
 The quality stays the one you have. A setup with other weights is shown apart where there is one, and is never the first answer. Nor is a setup
-that shortens the chat below the length you set, or takes away places for people: those are listed under "Faster, but", with what they cost.
+that shortens the chat you have, or takes away places for people: those are listed under "Faster, but", each with what it costs, such as
+"13% faster, half the chat length". Where nothing is faster that keeps what you have, it says so, and the answer it suggests is to keep your settings.
 Speeds within 5% of each other count as the same, and then the longer chat wins.
 
 ## What you use it for

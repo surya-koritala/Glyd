@@ -1,5 +1,6 @@
 A reply that was thinking alone, to the end of its room: the next step writes with the least thinking that the model can be asked for, and is told to. Such a reply
 does not use up the two continuations of an answer. Where three of them come all the same, the words say what a person can do.
+An answer says with how much room it is content where the context has less than it asks for (`fit_max_tokens`, Glyd's own field); a summary does not.
 
 diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/context.ts
 index 352b8369..46e797e8 100644
@@ -41,6 +42,20 @@ index 352b8369..46e797e8 100644
    }),
  )
  
+diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index fa8ad4af..6db3c3c9 100644
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -595,6 +595,9 @@ export const layer = Layer.effect(
+       const base = ai.request({
+         model: requestModel,
+         http: {
++          // (Glyd: an answer takes the room that is left where that is less than it asks for, and this much at the least. A summary that is too long is to be
++          // refused all the same: it is then shortened and sent again, and one that ends for want of room is thrown away)
++          ...(kind === "primary" && model.ref.providerID === "glyd" && { body: { fit_max_tokens: 1_024 } }),
+           headers: {
+             "x-opencode-session-id": session.id,
+             ...(session.parentID ? { "x-opencode-parent-session-id": session.parentID } : {}),
 diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
 index 2d84f280..2100c6bf 100644
 --- a/packages/core/src/session/runner/llm.ts

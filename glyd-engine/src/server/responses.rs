@@ -250,6 +250,8 @@ pub(super) fn chat_of(v: &Value) -> std::result::Result<Value, String> {
     }
     for (from, to) in [
         ("max_output_tokens", "max_tokens"),
+        // (the engine's own, as the chat's)
+        ("fit_max_tokens", "fit_max_tokens"),
         ("temperature", "temperature"),
         ("top_p", "top_p"),
         ("top_k", "top_k"),
