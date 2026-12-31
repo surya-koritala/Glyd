@@ -4737,10 +4737,13 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
-    // (a GGUF as the file has it whose products of a few rows read it at the pace of the packs, `skinny::gguf_here`: at their share of the memory's rate, not the lossless layout's)
-    if level.is_none() && crate::gguf_held::of(std::path::Path::new(model)).is_some_and(|h| h.few_rows()) {
+    // (a GGUF as the file has it whose products of a few rows read it at the pace of the packs, `skinny::gguf_here`: at their share of the memory's rate, not the lossless layout's,
+    // and the file's own bits a weight, not that layout's)
+    let own = crate::gguf_held::of(std::path::Path::new(model)).filter(|h| level.is_none() && !sh.is_moe() && h.few_rows());
+    if let Some((bf16, held)) = own.and_then(|_| sizing::dense_held(model, &config)).map(|s| s.all).filter(|a| a.0 > 0) {
+        let bits = held as f64 * 16.0 / bf16 as f64;
         for d in machine.devices.iter_mut().filter(|d| crate::skinny::gguf_here(d.cc, d.sms)) {
-            d.consts.wl = d.consts.w;
+            d.consts.wl = d.consts.w * bits / sizing::bits(crate::weights::Layout::Tiered);
         }
     }
     let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };

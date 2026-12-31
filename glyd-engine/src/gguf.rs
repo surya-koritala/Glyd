@@ -3089,6 +3089,8 @@ pub(crate) mod tests {
         // (on the GPU whose products of a few rows read these blocks: no other form is the faster one, and the figure is the packs' pace)
         let (l4, _) = fit_with("", true, &["l4"]);
         assert!(!l4.text.contains("Faster, and close") && l4.json["gguf"]["faster"].is_null(), "{}", l4.text);
+        let speed = |level: &str| fit_with(level, true, &["l4"]).0.json["tokens_per_second"].as_f64().unwrap();
+        assert!(speed("") > speed(":kestrel"), "{}", l4.text);
         let serve = own.json["launch"]["serve"].as_str().unwrap();
         assert!(!serve.contains(":penguin") && serve.contains(" --context "), "{serve}");
         for (level, may) in [(":penguin", true), ("", false)] {
