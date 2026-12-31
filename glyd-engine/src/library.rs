@@ -542,7 +542,7 @@ fn load_and_serve(mut args: crate::args::Args, device: Option<i32>, cancel: Arc<
         }
         for quantized in [false, true] {
             let made = match quantized {
-                false => crate::gguf::resolve(&args.pos[1], &|_| {}, false),
+                false => crate::gguf::resolve_for(&args, &args.pos[1], &|_| {}, false),
                 true => crate::quantized::resolve_for(&args, &args.pos[1], &|_| {}, false),
             };
             match made {

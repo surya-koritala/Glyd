@@ -1723,6 +1723,13 @@ pub(crate) fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> O
         || matches!(d.first, Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } if [p.before, p.after].contains(&k))
 }
 
+/// The matrices of `d` the loader packs, of a checkpoint of the tensors `table`: not those held as saved, nor the tables read by rows on the host.
+pub(crate) fn packed_mats<'a>(d: &'a ModelDesc, table: &crate::sizes::Table) -> Vec<&'a Item> {
+    let rows: std::collections::HashMap<&str, usize> = table.rows.iter().filter_map(|r| Some((r.name.as_str(), *r.shape.first()? as usize))).collect();
+    let packed = |k: usize| !held_as_saved(d, k, &|n| rows.get(n).copied()) && !tables::on_host(d, k);
+    (0..d.mats.len()).filter(|&k| packed(k)).map(|k| &d.mats[k]).collect()
+}
+
 /// The small tensors whose operations take them released in FP8 with fp32 block scales (`Part::scales`): a latent attention's kv_b_proj and its indexer's
 /// products (`MlaOp::f8_small`).
 fn f8_small(d: &ModelDesc) -> Vec<usize> {
@@ -4939,7 +4946,7 @@ impl Dyn {
         {
             return Ok(true);
         }
-        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
+        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags_by(&p.pack, p.pack.rows as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
         let most = if own { rows::EXACT_ROWS } else { m };
@@ -5065,7 +5072,7 @@ impl Dyn {
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
-                Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
+                Ask::Lags => self.skinny.lags_by(&p.pack, p.pack.rows as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
                 Ask::Decoded => !apart && self.decoded_way(p, m)?,
             })

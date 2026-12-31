@@ -162,18 +162,27 @@ form mapped (such a file is refused as an architecture of no family).
 
 A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0, IQ4_XS ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file
 mixes Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and every IQ type (IQ4_NL,
-IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), Q2_0 and Q1_0 are decoded, to the values llama.cpp computes from the same blocks, and held as bf16,
-rounded to the nearest. What that means:
+IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M), Q2_0 and Q1_0 are read, to the values llama.cpp computes from the same blocks;
+most of Glyd's products round each to the nearest bf16. What that means:
 
+- On an NVIDIA GPU a file that you name with no level (`glyd run FILE.gguf`) runs as it is: its large matrices are held as the file has them, so it takes about the
+  file's size of the GPU's memory, is ready as soon as it is read, and nothing is packed or written. That is so for Q4_0, Q8_0, Q2_K to Q6_K, Q2_0, the IQ4, IQ3
+  and IQ2 types, mixed as a file mixes them. The start and `glyd fit FILE.gguf` list what is held, what is unpacked to 16 bits and why, and the memory of each.
+- Unpacked to 16 bits are Q4_1, Q5_0, Q5_1, IQ1_S, IQ1_M and Q1_0, small matrices, and a matrix that shares a product with one of those. The whole file is where its
+  matrices are shared out over several GPUs, on an AMD GPU, a Mac or the processor, and so are the experts that are kept in the computer's memory.
+- With a level (`FILE.gguf:kestrel`, `:penguin` too) the file is unpacked and packed at that level, as a release is.
 - The weights are the file's quantized ones: the model is as lossy as the file is. Glyd's penguin level then keeps those values exactly; it
   does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
   they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
   repo of GGUF files as `gguf` with its files' quantizations.
-- Memory and speed go by the level it runs at, not by the file's size: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
-  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further; a mixture of
-  experts has them packed at the first start, once, which can take minutes. An n-gram table in the computer's memory is the file's size, its rows
+- A lossy level rounds the file's values a second time, so the replies are further from the file's own; it packs the model at the first start, once, which can take minutes. With one
+  Q4_K_M file that was measured, the likeliest next word was that of the file unpacked to 16 bits at 99 of 100 places or more with the file as it is, at 93 at kestrel, 80 at linnet and 77 at wren.
+  So `FILE.gguf:kestrel` is the faster form to take, except on an NVIDIA L4 or RTX A6000 for a file of Q4_K and Q6_K blocks (a Q4_K_M), which is the faster one as it is.
+- With no `--context`, a file that runs as it is gets the longest context of up to 32,768 tokens that fits every user. Where that is less than 16,384 tokens, Glyd takes a level that has them whole on the
+  GPU, if that level is known to stay close to the file. The start and `glyd fit` then say which `--context` runs the file as it is. Else the file runs as it is, and `glyd fit` says which level has more room.
+  An n-gram table in the computer's memory is the file's size, its rows
   decoded as they are used.
-- No copy of the weights is written: they are decoded from the file as they are loaded, on every start, and the file has to stay where it is. A
+- No copy of the weights is written: they are read from the file as they are loaded, on every start, and the file has to stay where it is. A
   folder of the cache (`$GLYD_CACHE/gguf/`) has the model's config and tokenizer, a few megabytes. `glyd pull REPO:Q4_K_M` (or `glyd pull REPO`,
   the file a run takes) downloads the file. `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your
   own, which stays) takes that folder out with the model's packed copies. Only a cluster still has the 16-bit weights written first, 2 bytes a weight:

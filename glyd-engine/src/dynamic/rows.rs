@@ -2649,7 +2649,7 @@ impl Dyn {
                     Steps::Own | Steps::Tiles if hopper => self.many.as_ref().is_some_and(|k| k.takes_step(&p.pack, most)),
                     Steps::Shared | Steps::Anew if hopper => self.skinny.tiled(&p.pack, p.whole_rows(), most) && self.first_takes(p, 1),
                     Steps::First if hopper => self.first_takes(p, 1),
-                    _ => self.skinny_takes(p, 1) && !self.skinny.lags(p.whole_rows(), p.pack.cols as usize, most),
+                    _ => self.skinny_takes(p, 1) && !self.skinny.lags_by(&p.pack, p.whole_rows(), most),
                 };
                 *(if gains { &mut ours } else { &mut theirs }) += area;
             }
