@@ -42,7 +42,7 @@ const OLDEST: u32 = 2;
 pub(crate) const LIFELINE: &str = "GLYD_ENDS_WITH_STDIN";
 
 /// The variable with the key of this session's own address, which OpenCode sends (`service::Way`).
-const WAY_KEY: &str = "GLYD_CODE_KEY";
+pub(crate) const WAY_KEY: &str = "GLYD_CODE_KEY";
 
 /// The variable with the address where Glyd Code gets the key of its screen, once (`service::SCREEN`); set where it has a screen. Glyd Code takes it out of its own
 /// environment as it starts.
@@ -69,6 +69,8 @@ pub struct Given<'a> {
     pub images: bool,
     pub thinks: Option<Thinks>,
     pub key: Option<&'a str>,
+    /// The room for a reply that the person chose (`room_of`).
+    pub room: Option<usize>,
 }
 
 /// What a person can choose of a model's thinking, by its chat template and its server's settings (`thinks_of`).
@@ -113,6 +115,16 @@ pub(crate) fn reply_room(window: usize) -> usize {
     }
 }
 
+/// The most tokens of one reply that a person may choose for a window: a quarter of it, for the same reason.
+pub(crate) fn most_room(window: usize) -> usize {
+    window / 4
+}
+
+/// The most tokens of one reply: what the person chose (`--reply-room`), as far as the window has it, else `reply_room`. (`replyRoom` in the provider's own glyd.ts is the same.)
+pub(crate) fn room_of(window: usize, chosen: Option<usize>) -> usize {
+    chosen.map_or_else(|| reply_room(window), |n| n.min(most_room(window)).max(1))
+}
+
 /// The most tokens of one reply in the settings of the other tools. Some ask for all of it whatever the conversation has taken, and are refused where both do not fit.
 pub(crate) fn reply_share(window: usize) -> usize {
     match window {
@@ -134,7 +146,7 @@ pub fn settings(g: &Given) -> Value {
     let mut model = json!({
         "name": g.name,
         "capabilities": {"tools": true, "input": input, "output": ["text"]},
-        "limit": {"context": g.window, "output": reply_room(g.window)},
+        "limit": {"context": g.window, "output": room_of(g.window, g.room)},
     });
     if let Some(t) = g.thinks {
         model["variants"] = t.choices();
@@ -2130,6 +2142,20 @@ fn stopped(whose: Whose, stop: Stop) -> i32 {
     }
 }
 
+/// The room for a reply that Glyd Code is told, where the person chose one. A background service says in its list of models what is set for each (`Models::reply_room`).
+const ROOM: &str = "GLYD_CODE_REPLY_ROOM";
+
+/// The room for a reply that the person chose, by `--reply-room` (true) or in the settings file, for `model` or for all.
+fn room_chosen(a: &Args, model: Option<&str>) -> Result<Option<(usize, bool)>, Stop> {
+    let read = |n: &str| n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--reply-room {n}: not a number of tokens"));
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(n) = a.flag("reply-room").map(str::to_string).or_else(|| env("GLYD_REPLY_ROOM")) {
+        return Ok(Some((read(&n)?, true)));
+    }
+    let file = crate::config::File::load(&Args::from(["code".to_string()]), &env)?;
+    Ok(file.value_of("reply-room", model.unwrap_or(""), &crate::config::ident).map(|n| read(&n)).transpose()?.map(|n| (n, false)))
+}
+
 /// The context that the person names.
 fn context_of(a: &Args) -> Result<Option<usize>, Stop> {
     Ok(a.flag("context").or(a.flag("ctx")).map(|n| n.parse::<usize>().map_err(|_| format!("--context {n}: not a number of tokens"))).transpose()?)
@@ -2284,9 +2310,10 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let context = context_of(a)?;
     let key = ["GLYD_API_KEY", "VLLM_API_KEY"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
     let theirs = std::env::var("OPENCODE_CONFIG_CONTENT").ok().filter(|_| !agent.ours);
+    let room = room_chosen(a, model.as_ref().map(Model::word).as_deref())?;
     let env_for = |a: &Args, up: &Up, others: &[String], port: u16, own: &str| -> Result<Vec<(&'static str, String)>, String> {
         let base = format!("http://127.0.0.1:{port}");
-        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, thinks: up.thinks, key: Some(WAY_KEY) };
+        let given = Given { name: &up.name, base: &base, window: up.window, images: up.images, thinks: up.thinks, key: Some(WAY_KEY), room: room.map(|r| r.0) };
         let settings = with_others(settings_here(&given), others);
         let mut env = environment(text_over(theirs.as_deref(), settings)?, own, agent.ours.then(|| again(a, &[])));
         if agent.ours {
@@ -2294,6 +2321,8 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
             let files = settings_files(crate::config::default_path(), std::env::var_os("GLYD_CONFIG"));
             let apart = kept_apart(&files, &service::secret_path(), &folder);
             env.push((APART, json!(apart).to_string()));
+            // (`!`: by the flag, which goes over what is set while it runs)
+            env.extend(room.map(|(n, flag)| (ROOM, format!("{n}{}", if flag { "!" } else { "" }))));
         }
         Ok(env)
     };
@@ -2440,7 +2469,7 @@ mod tests {
     const NAME: &str = "org/model:wren";
 
     fn given(window: usize, key: Option<&'static str>) -> Value {
-        settings_here(&Given { name: NAME, base: "http://127.0.0.1:8001", window, images: false, thinks: None, key })
+        settings_here(&Given { name: NAME, base: "http://127.0.0.1:8001", window, images: false, thinks: None, key, room: None })
     }
 
     #[test]
@@ -2457,10 +2486,13 @@ mod tests {
         assert_eq!(p["models"][NAME]["capabilities"], json!({"tools": true, "input": ["text"], "output": ["text"]}));
         // a server with no key: none is named, and nothing is sent
         assert!(given(65_536, None)["providers"]["glyd"]["settings"].get("apiKey").is_none());
-        let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None });
+        let images = settings(&Given { name: NAME, base: "", window: 1, images: true, thinks: None, key: None, room: None });
         assert_eq!(images["providers"]["glyd"]["models"][NAME]["capabilities"]["input"], json!(["text", "image"]));
         // the room kept for a reply is a share of a small window, and never all of it
         assert_eq!([8_192, 16_384, 32_768, 49_152, 65_536, 131_072, 262_144].map(reply_room), [1_024, 2_048, 8_192, 12_288, 16_384, 32_000, 32_000]);
+        // (a chosen one, as far as the window has it)
+        assert_eq!([4_096, 60_000].map(|n| room_of(65_536, Some(n))), [4_096, 16_384]);
+        assert_eq!((room_of(65_536, None), room_of(8_192, Some(8_192)), room_of(262_144, Some(60_000))), (16_384, 2_048, 60_000));
         assert_eq!([8_192, 16_384, 32_768, 65_536, 262_144].map(reply_share), [1_024, 2_048, 8_192, 8_192, 16_384]);
         // the models a cloud gives away are not offered
         let env = environment("{}".into(), "of-the-way", None);
@@ -2535,7 +2567,7 @@ mod tests {
     #[test]
     fn what_can_be_chosen_of_a_models_thinking_is_what_its_template_can_do() {
         let info = |switch: Value, text: &str| thinks_of(&json!({"chat_template": {"enable_thinking": switch, "text": text}}));
-        let v = |t: Option<Thinks>| settings_here(&Given { name: NAME, base: "", window: 65_536, images: false, thinks: t, key: None });
+        let v = |t: Option<Thinks>| settings_here(&Given { name: NAME, base: "", window: 65_536, images: false, thinks: t, key: None, room: None });
         for (t, choices) in [
             (info(json!("off"), "enable_thinking"), vec!["none", "thinking"]),
             (info(json!("on"), "enable_thinking"), vec!["none", "thinking"]),

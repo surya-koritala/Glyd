@@ -8,7 +8,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 |---|---|
 | `pin` | OpenCode's version, its commit and the sha256 of its source; Bun's version and its sums |
 | `patches/` | our changes to their files, in order, each with one purpose, said in its first lines |
-| `files/` | files of our own that go beside theirs: the theme, the panels, what asks Glyd for its models |
+| `files/` | files of our own that go beside theirs: the theme, the panels, what asks Glyd for its models, and the tool that reads a web page, from OpenCode 2.6.7 |
 | `colours.ts`, `colours.tsv` | the grammars that colour code, built in (OpenCode fetches them while it runs), each with its source and licence |
 | `build.sh`, `source.sh` | fetches, checks, patches, builds and packs the program |
 | `page.sh`, `page.sum` | builds the page that `glyd code --web` opens, apart from the program: once for each state of what it is made of (`page.sh key`), and kept; the sum it must have |

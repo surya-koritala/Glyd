@@ -1,3 +1,4 @@
+import { GlydMore } from "@opencode/util/glyd-more"
 import { createSignal, onCleanup, Show } from "solid-js"
 import { useTheme } from "../context/theme"
 import { DialogConfirm } from "../ui/dialog-confirm"
@@ -8,14 +9,10 @@ import { Spinner } from "./spinner"
 /** A model that is not on this computer: what its download is, which begins when the person says so. `onYes` is called then, and nothing is downloaded before. */
 export function DialogGlydMore(props: { model: More; onYes: () => void }) {
   const dialog = useDialog()
-  const license = () => (props.model.license ? `, license ${props.model.license}` : "")
   return (
     <DialogConfirm
       title={`Download ${props.model.id}?`}
-      message={
-        `${props.model.repo}, released ${props.model.released}${license()}. It runs ${props.model.runs}.\n` +
-        `${size(props.model.bytes)} to download into ${props.model.into}, which takes about ${props.model.takes}.`
-      }
+      message={GlydMore.about(props.model)}
       label={{ confirm: "download", cancel: "not now" }}
       // (the dialog closes itself after an answer: what follows it is opened after that)
       onConfirm={() => queueMicrotask(props.onYes)}

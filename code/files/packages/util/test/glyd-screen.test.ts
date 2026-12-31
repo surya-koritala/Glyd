@@ -28,7 +28,9 @@ test("the key of the screen is taken once, and goes to Glyd's settings alone", a
   expect(asked).toEqual([{ path: "/v1/glyd/screen", pass: "Bearer way", key: null, body: "{}" }])
   // what this program starts later finds no address to ask, and nothing here gives the key away
   expect(env).toEqual({ GLYD_CODE_KEY: "way" })
-  expect(Object.keys(await import("../src/glyd-screen")).sort()).toEqual(["GlydScreen", "open", "settings"])
+  expect(Object.keys(await import("../src/glyd-screen")).sort()).toEqual(["GlydScreen", "open", "place", "settings"])
+  // (where Glyd is, with the key that every request of this program's has)
+  expect((await import("../src/glyd-screen")).place()).toEqual({ base: new URL(at).origin, key: "way" })
 
   expect(await settings({ do: "show", model: "m" })).toEqual({ said: { parts: [] } })
   expect(asked[1]).toEqual({ path: "/v1/glyd/settings", pass: "Bearer way", key: KEY, body: '{"do":"show","model":"m"}' })

@@ -283,6 +283,7 @@ The releases up to v0.43.0 do not have it.
 - **One that is not here yet.** The same list ends with *To download*: the recent models of Glyd's catalog that this computer runs and that are not here, each with
   the size of its download. Choosing one says its licence, where it runs, where it is kept and about how long it takes, and asks. The screen then shows how far
   the download is, and the model is loaded when it is here. A download that you stop is kept as far as it came, and goes on from there the next time.
+  On the page the same list is under *Get more models for this computer*, at the foot of the list of models, and in *Settings*, *Glyd*.
 - **No room for it.** Where another model of yours holds the memory, `glyd code` says which one, how much it holds and what lets go of it, and offers to work on that
   one instead.
 - **When the engine stops.** The panel beside the conversation says so. Your next message loads the model again; where a `glyd serve` of yours has ended, start it
@@ -303,14 +304,19 @@ The releases up to v0.43.0 do not have it.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it.
-- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, show how Glyd runs the model: its chat length (the context), its
-  level, how many requests it answers at once, drafting, how long it stays loaded, whether it is always loaded, thinking and temperature; below them what holds for
-  all models, and under *More* what matters where several people use one model. Each says what it does, which value holds, where that comes from and what the
-  default is. Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the
-  model has to load again, you are asked first, and it is loaded once the reply that is being written has ended, unless you say now. What you change is kept in
-  Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
-  default* takes it out again. A value that a flag or a variable gave when Glyd was started is shown as such, and cannot be changed there. `glyd config set KEY
-  VALUE`, with `--model NAME` for one model, does the same in a terminal, and has all the other settings too.
+- **Glyd's own settings.** `/glyd` in the terminal (or `/settings`, *Glyd*), and *Settings*, *Glyd* on the page, begin with what everybody uses: *Find the best for this computer*,
+  the model, its quality (the level), its chat length (the context), thinking and the token speed. Below them, under *All settings*, is everything else that the config file can
+  say, in groups: answers, memory and graphics cards, several people at once, pictures and sound, network and safety, records and updates, and other programs. A search finds each of
+  them. Each says what it does and when to change it, which value holds, where that comes from, what the default is, and the flag that sets the same.
+  Before a change is saved, Glyd looks whether it fits this computer: one that does not is refused, with the reason and the nearest that does. Where the model has to load again, you are
+  asked first, and it is loaded once the reply that is being written has ended, unless you say now. What lets others do more, or keeps what people write, says so and asks. What you
+  change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Back to the
+  default* takes one out again, and *All back to the default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
+  cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
+- **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, taken out of memory, kept there, or
+  removed, which says first how much room that frees and asks. *Find a model by its name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
+  here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
+  freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program
@@ -319,12 +325,21 @@ The releases up to v0.43.0 do not have it.
   asks the same without opening Glyd Code. A session with nobody at a terminal, as in a script, does not ask: it goes on with the file as it is and says so in one
   line. This tells you of a change and does not make one impossible: the agent's commands, and the plugins you add, run as your own account. `glyd serve` and
   `glyd service` read the file as it is.
-- **Tokens per second.** The line under an answer can say how fast it was written. It does so once you turn it on: `/settings`, *Session*, *TPS* in the terminal, and
-  *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
+- **Tokens per second.** While the model writes, its speed runs beside the answer, thinking included; the line under a finished answer keeps it, and the side panel shows the last
+  one. It counts from the first token to the last, without the wait before it and without the time a tool runs. Where it cannot be told, as with several answers at once, there is none.
+  `/settings`, *Session*, *Speed of an answer* turns it off in the terminal, and *Settings*, *Preferences*, *Timeline*, *Tokens per second* on the page.
 - **Which servers are used.** An agent runs the commands its model asks for, so each of its requests goes to a server that has proved, for that request, that it
   was started by your own account. Where the server has ended, Glyd Code says so and nothing is sent.
+- **Web pages.** The model reads one as clean text, which takes far less of its window than the page's code. Reading a page follows the rules you set
+  for it. Where a page sends the reader on to another site, that site is asked about like a page of its own; where one from the internet leads to your own computer or network, you
+  are always asked. A name that leads to your own network, such as a company's wiki, is asked about once for its site, and the question says where it leads; a rule that names the
+  site decides without asking. A script that fetches an address goes by the same.
+- **Scripts of the agent** may use Glyd Code itself, for example to open another conversation or to plan work for later. You are asked each time a script wants to start,
+  change or answer something, or to read what may have a key or another conversation in it, whatever your rules allow. A conversation that a script opens may do no more than
+  the one it came from. Glyd's settings, an answer to such a question, new tool servers, plugins and sign-ins are out of its reach. Having a hosted model that you set up
+  write something follows your own rules alone, and costs what that model costs.
 - **Its settings** are in `~/.config/glyd/code`, its conversations in `~/.local/share/glyd/code`. An OpenCode that you have installed is not touched, and touches
-  nothing of it. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
+  nothing of it. Where a new version changes the file that the conversations are in, it is copied beside itself first, once, and the terminal says where. A project's own `opencode.json` and `.opencode` folder are read, as OpenCode reads them.
 - **Its own words** follow `--`: `glyd code MODEL -- --auto`, `glyd code MODEL -- run "TASK"` for one task with no screen, `glyd code -- mcp list`. Words that would
   replace the model, the server or the folder are refused before anything is loaded.
 - **In the browser.** `glyd code MODEL --web` opens the same agent on a page in your browser, with the same folder, model and conversations. The page is on this

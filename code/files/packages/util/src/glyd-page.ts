@@ -19,4 +19,4 @@ export function is(said: string | undefined) {
   return theirs.length === bytes.length && same(theirs, bytes)
 }
 
-export * as GlydPage from "./glyd-page"
+export * as GlydPage from "./glyd-page.js"

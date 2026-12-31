@@ -48,6 +48,9 @@ export async function open(env: Record<string, string | undefined> = process.env
   }
 }
 
+/** Where Glyd is, for what is asked of it as of any server (`GlydMore`); nothing where no screen is open. */
+export const place = () => (screen ? { base: new URL(screen.url).origin, key: screen.pass } : undefined)
+
 export type Answer = { readonly said: unknown } | { readonly trouble: string; readonly nearest?: string }
 
 /** Asks Glyd about its settings, or has it change one (`do`: show, fits, check, save, load; file, keep, back: a change of its file by another program). What stands in the way, in Glyd's own words. */
@@ -71,4 +74,4 @@ export async function settings(asked: Readonly<Record<string, unknown>>): Promis
   }
 }
 
-export * as GlydScreen from "./glyd-screen"
+export * as GlydScreen from "./glyd-screen.js"

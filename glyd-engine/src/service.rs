@@ -3182,6 +3182,8 @@ struct Server {
     models: std::sync::RwLock<Arc<Models>>,
     /// Held while a setting is changed.
     saving: Mutex<()>,
+    /// `glyd tune` at work for a screen (`trying`).
+    trying: Mutex<Option<trying::Trying>>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3204,7 +3206,9 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod holdings;
 mod settings;
+mod trying;
 pub(crate) use settings::PATH as SETTINGS;
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -3512,9 +3516,12 @@ impl Server {
         let ids = listed(&local, &self.pool.loaded_as(), &key_of);
         // (each downloaded model with the license its card states, #243: null where no card of it is here, or for a model that is not one of the store's)
         let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
+        // (the room for an answer that the person set for Glyd Code, which goes by it while it runs; null: none)
+        let models = self.models();
+        let room = |id: &str| models.file.value_of("reply-room", id, &crate::config::ident).and_then(|n| n.parse::<u64>().ok());
         let mut data: Vec<serde_json::Value> = ids
             .iter()
-            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id)}))
+            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id), "reply_room": room(id)}))
             .collect();
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
@@ -3842,49 +3849,45 @@ impl Server {
     /// directories of its repos and their packed copies, by the names the store knows them by, never a path the request gives). A model that is loaded and idle is
     /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
     fn delete(&self, s: &mut Stream, req: &Request, ollama: bool) {
-        let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
-        let name = asked_name(&req.body);
+        match self.removed(&asked_name(&req.body)) {
+            // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
+            Ok(_) if ollama => respond(s, 200, "application/json", "{}"),
+            Ok(v) => respond(s, 200, "application/json", &v.to_string()),
+            Err((code, why)) if ollama => ollama_error(s, code, &why),
+            Err((code, why)) => error(s, code, &why),
+        }
+    }
+
+    /// `delete` of the model `name`: what went. Err: the status and why not.
+    fn removed(&self, name: &str) -> Result<serde_json::Value, (u16, String)> {
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
         if let Some(dir) = &self.models().variants {
-            if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
+            if let Some(x) = crate::variant::load_in(dir, name, &self.manifest) {
                 self.pool.unload(Some(&x.name));
-                crate::variant::remove_in(dir, &name, &self.manifest);
+                crate::variant::remove_in(dir, name, &self.manifest);
                 self.pool.events.emit("deleted", &x.name, &x.from, serde_json::json!({ "freed_bytes": 0 }));
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}).to_string() };
-                return respond(s, 200, "application/json", &body);
+                return Ok(serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}));
             }
         }
-        let (repo, level) = match hub_model(&name, &self.manifest) {
-            Ok(x) => x,
-            Err((code, why)) => return fail(s, code, &why),
-        };
-        let repos = match models::repos_of(&repo, level.as_deref()) {
-            Ok(r) => r,
-            Err(why) => return fail(s, 400, &why),
-        };
+        let (repo, level) = hub_model(name, &self.manifest)?;
+        let repos = models::repos_of(&repo, level.as_deref()).map_err(|why| (400, why))?;
         if !self.claim(&repos) {
-            return fail(s, 409, &format!("{name} is being pulled or deleted now"));
+            return Err((409, format!("{name} is being pulled or deleted now")));
         }
         if let Err(why) = self.pool.hold_out(&repos) {
             self.unclaim(&repos);
-            return fail(s, 409, &why);
+            return Err((409, why));
         }
         let arg = level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"));
         let result = models::remove_in(&arg, &self.manifest, &self.admin.store.cache, &self.admin.store.packed);
         self.pool.let_in(&repos);
         self.unclaim(&repos);
-        match result {
-            Ok(gone) => {
-                let freed: u64 = gone.iter().map(|g| g.bytes).sum();
-                self.pool.events.emit("deleted", &name, &repo, serde_json::json!({ "freed_bytes": freed }));
-                let removed: Vec<serde_json::Value> =
-                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
-                // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}).to_string() };
-                respond(s, 200, "application/json", &body);
-            }
-            Err(why) => fail(s, 404, &why),
-        }
+        let gone = result.map_err(|why| (404, why))?;
+        let freed: u64 = gone.iter().map(|g| g.bytes).sum();
+        self.pool.events.emit("deleted", name, &repo, serde_json::json!({ "freed_bytes": freed }));
+        let removed: Vec<serde_json::Value> =
+            gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
+        Ok(serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}))
     }
 
     /// `POST /abort_request` passed to every loaded model, and the requests they asked to end added up. An abort of every request (`all`) passed the service's
@@ -4440,6 +4443,10 @@ pub(crate) trait More: Send + Sync {
     fn list(self: Arc<Self>) -> serde_json::Value;
     /// The model that the `POST` of `body` asks for. Err: it is none of the list.
     fn wanted(&self, body: &[u8]) -> Result<String, String>;
+    /// The answer to a `POST` that only has a model of any name looked at (`{"look": NAME}`), which is on the list from then on where it runs here. None: `body` asks for no look.
+    fn looked_at(&self, _body: &[u8]) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
 }
 
 /// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s).
@@ -4626,6 +4633,12 @@ impl Towards {
         if let Some(more) = self.more.as_ref().filter(|_| req.path == MORE) {
             if req.method != "POST" {
                 return respond(&mut client, 200, "application/json", &more.clone().list().to_string());
+            }
+            if let Some(said) = more.looked_at(&req.body) {
+                return match said {
+                    Ok(v) => respond(&mut client, 200, "application/json", &v.to_string()),
+                    Err(why) => error(&mut client, 422, &why),
+                };
             }
             // (the program has not the account's secret, which a request that manages the service is signed with: it is signed here, for a model of the list alone)
             let body = match more.wanted(&req.body) {
@@ -5077,6 +5090,7 @@ fn serve_with(
         key,
         models: std::sync::RwLock::new(Arc::new(models)),
         saving: Mutex::default(),
+        trying: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),

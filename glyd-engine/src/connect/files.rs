@@ -91,7 +91,7 @@ pub fn text_of(tool: &str, old: &str, f: &Found, key: bool) -> Result<(String, S
             Ok((t, "codex --profile glyd".into()))
         }
         "opencode" => {
-            let given = crate::code::Given { name: model, base: &base, window, images: false, thinks: None, key: key.then_some(KEY) };
+            let given = crate::code::Given { name: model, base: &base, window, images: false, thinks: None, key: key.then_some(KEY), room: None };
             let ours = crate::code::settings(&given);
             let mut t = put(old, &[Key("providers"), Key("glyd")], &ours["providers"]["glyd"])?;
             if free(&read(old)?) {

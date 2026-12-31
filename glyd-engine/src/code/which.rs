@@ -585,6 +585,22 @@ pub(super) fn ranked<'m>(w: &Wanted, manifest: &'m Manifest, room: Option<u64>) 
     Ok((best, room))
 }
 
+/// How the model `name` that a person asked for runs here, at the level it names or the best one. The inner Err: why it does not.
+pub(super) fn one_named(w: &Wanted, name: &str, room: Option<u64>) -> Result<Result<Fits, String>, Stop> {
+    let (name, whose) = (name.to_string(), w.whose);
+    let again = w.flags.clone();
+    let found = unless_stopped(move || -> Result<Result<Fits, String>, Stop> {
+        let w = Wanted { whose, context: None, flags: again };
+        if let Some(f) = planned_for(whose, &name, None, &mut |name, n| plan_for(&w, name, n, false, room))? {
+            return Ok(Ok(f));
+        }
+        let v = plan_for(&w, &name, None, false, room)?;
+        let why = v.as_ref().and_then(|v| v["degrade"]["refusal"].as_str()).map(str::to_string);
+        Ok(Err(why.unwrap_or_else(|| "Glyd does not know this kind of model, or it needs more memory than there is".into())))
+    })?;
+    found
+}
+
 /// What is said while the first plan is made.
 const LOOKING: &str = "looking at what this computer has";
 

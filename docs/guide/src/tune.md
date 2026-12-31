@@ -9,11 +9,15 @@ glyd tune MODEL
 
 It takes a few minutes and says how long before it starts. Ctrl-C stops it and changes nothing.
 
+In Glyd Code it is a line of the settings: `/glyd`, *Find the best for this computer*, in the terminal, and *Settings*, *Glyd* on the page. It tries what a coding agent does,
+shows what it found, and writes only what you choose. You can stop it at any time.
+
 ## What it tries
 
 - Guessing words ahead (drafting) and not guessing.
 - The chat lengths that change where the model's parts are kept: a shorter chat can leave room for more of the model on the graphics card.
 - Four places for people where your settings have fewer, as some models guess nothing on a server of one place.
+- The memory of the chats compressed (`--kv lossless`), where the plan says that the chat is longer for it. The answers are the same, and nothing is guessed ahead with it.
 - With `--for many`, how many people are answered at once.
 
 The quality stays the one you have. A setup with other weights is shown apart where there is one, and is never the first answer. Nor is a setup

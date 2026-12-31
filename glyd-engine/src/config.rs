@@ -230,6 +230,12 @@ impl File {
         File::parse(&text, &std::path::absolute(&path).unwrap_or(path))
     }
 
+    /// What the file has for the flag `name`: the model's own section, over `[global]`.
+    pub fn value_of(&self, name: &str, model: &str, ident: Ident) -> Option<String> {
+        let in_ = |set: &[(&'static str, Val)]| set.iter().rev().find(|(n, _)| *n == name).and_then(|(_, v)| v.clone());
+        self.sections_for(model, ident).into_iter().rev().find_map(|s| in_(&s.set)).or_else(|| in_(&self.global))
+    }
+
     /// The sections that are `model`'s, the one that names its level last: a section is a model's where both names stand for the same model (`ident`) and the
     /// section names no level, or the model's.
     pub fn sections_for(&self, model: &str, ident: Ident) -> Vec<&Section> {
@@ -620,20 +626,36 @@ pub struct Changed {
 
 /// `key` of `[global]`, or of `model`'s own section, in the config file at `path` set to `value`, or taken out (None).
 pub fn changed(path: &Path, model: Option<&str>, key: &str, value: Option<&str>) -> Result<Changed, String> {
-    let key = key.replace('-', "_");
     // (a link to the file stays a link)
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let old = match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         r => r.map_err(|e| format!("the config file {}: {e}", path.display()))?,
     };
-    let new = match value {
-        None => with_key(&old, model, &key, None, &path)?,
-        Some(v) => {
-            let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&old, model, &key, Some(v), &path)).collect();
-            tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
-        }
-    };
+    changed_from(&path, old, model, &[(key, value)])
+}
+
+/// The file at `path` with each of `all` changed in its text `old` (`changed`): one change of the file, whatever it has by now.
+pub fn changed_from(path: &Path, old: String, model: Option<&str>, all: &[(&str, Option<&str>)]) -> Result<Changed, String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut new = old.clone();
+    for (key, value) in all {
+        let key = key.replace('-', "_");
+        new = match value {
+            None => with_key(&new, model, &key, None, &path)?,
+            Some(v) => {
+                let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&new, model, &key, Some(v), &path)).collect();
+                tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
+            }
+        };
+    }
+    let file = File::parse(&new, &path)?;
+    Ok(Changed { path, old, new, file })
+}
+
+/// The file at `path` with the text `new` in the place of `old`.
+pub(crate) fn replaced(path: &Path, old: String, new: String) -> Result<Changed, String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let file = File::parse(&new, &path)?;
     Ok(Changed { path, old, new, file })
 }

@@ -76,6 +76,70 @@ fn room_of(infos: impl Iterator<Item = Value>) -> Option<u64> {
     room
 }
 
+/// A model's name out of what a person types or pastes: a name, a Hub id, or the address of its page there.
+fn named(typed: &str) -> String {
+    let t = typed.trim().trim_end_matches('/');
+    let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(t);
+    let Some(rest) = ["huggingface.co/", "www.huggingface.co/", "hf.co/"].iter().find_map(|h| t.strip_prefix(h)) else {
+        return t.split_whitespace().last().unwrap_or("").to_string();
+    };
+    // (the page of one of its files is the model's too)
+    let id = rest.split(['?', '#']).next().unwrap_or(rest);
+    id.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
+}
+
+impl Downloads {
+    /// The model that a person named, looked at before anything of it is downloaded: how it runs here, what is to be downloaded, and why not where it does not.
+    fn one(&self, typed: &str) -> Result<which::Offer, String> {
+        let name = named(typed);
+        if let Some(by) = crate::net::offline() {
+            return Err(format!("nothing is downloaded offline ({by})"));
+        }
+        let manifest = crate::models::Manifest::load();
+        let (repo, _) = crate::service::hub_model(&name, &manifest).map_err(|(_, why)| why)?;
+        let known = manifest.families.iter().flat_map(|f| &f.models).find(|e| e.repo == repo).cloned();
+        let entry = known.unwrap_or_else(|| crate::models::Entry {
+            size: String::new(),
+            repo,
+            default: false,
+            released: None,
+            packs: None,
+            license: None,
+            gated: false,
+            bytes: None,
+            parameters: None,
+        });
+        let words = |stop| match stop {
+            Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _) => w,
+            Stop::CtrlC => "it was stopped".to_string(),
+        };
+        let room = self.room();
+        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
+        let fits = match which::one_named(&wanted, &name, room).map_err(words)? {
+            Ok(fits) => fits,
+            Err(why) => return Err(format!("{name} does not run on this computer: {why}")),
+        };
+        let (fits, bytes) = which::as_downloaded(&wanted, fits, &entry, room)
+            .map_err(words)?
+            .ok_or_else(|| format!("{name} calls no tools, and a coding agent does all of its work through them: glyd run {name} chats with it"))?;
+        if bytes == 0 {
+            return Err(format!("{} is on this computer already.", fits.name));
+        }
+        if !which::goes_on(which::room_on_the_disk(&self.cache), bytes + fits.grows) {
+            return Err(format!("{} is a download of {}, and the disk has not that much room.", fits.name, crate::models::size(bytes)));
+        }
+        Ok(which::Offer::of(fits, &entry, bytes, &self.cache))
+    }
+}
+
+/// An offer as the list has it.
+fn said(o: &which::Offer) -> Value {
+    json!({
+        "id": o.fits.name, "repo": o.repo, "released": o.released, "license": o.license, "bytes": o.bytes, "into": o.into,
+        "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, which::LINE)),
+    })
+}
+
 impl crate::service::More for Downloads {
     fn list(self: Arc<Self>) -> Value {
         let mut looked = self.looked();
@@ -92,13 +156,7 @@ impl crate::service::More for Downloads {
                 *looked = Looked::default();
             }
         }
-        let of = |o: &which::Offer| {
-            json!({
-                "id": o.fits.name, "repo": o.repo, "released": o.released, "license": o.license, "bytes": o.bytes, "into": o.into,
-                "runs": o.fits.where_it_runs(), "takes": format!("{} at 100 Mbit/s", which::how_long(o.bytes, which::LINE)),
-            })
-        };
-        json!({"object": "glyd.more", "looking": looked.on, "why": looked.why, "data": looked.found.iter().map(of).collect::<Vec<_>>()})
+        json!({"object": "glyd.more", "looking": looked.on, "why": looked.why, "data": looked.found.iter().map(said).collect::<Vec<_>>()})
     }
 
     fn wanted(&self, body: &[u8]) -> Result<String, String> {
@@ -108,6 +166,18 @@ impl crate::service::More for Downloads {
             true => Ok(name.to_string()),
             false => Err(format!("{name} is none of the models offered here for a download: glyd pull has any")),
         }
+    }
+
+    fn looked_at(&self, body: &[u8]) -> Option<Result<Value, String>> {
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        let typed = v["look"].as_str()?;
+        Some(self.one(typed).map(|o| {
+            let one = said(&o);
+            let mut looked = self.looked();
+            looked.found.retain(|x| x.fits.name != o.fits.name);
+            looked.found.insert(0, o);
+            one
+        }))
     }
 }
 
@@ -137,6 +207,20 @@ mod tests {
         assert_eq!(d.wanted(br#"{"model":"fam:8b:linnet"}"#).as_deref(), Ok("fam:8b:linnet"));
         for other in [&br#"{"model":"fam:8b"}"#[..], b"{}", b"words"] {
             assert!(d.wanted(other).unwrap_err().contains("none of the models offered"));
+        }
+    }
+
+    #[test]
+    fn a_model_is_named_as_a_person_pastes_it() {
+        for (typed, name) in [
+            (" qwen4:35b ", "qwen4:35b"),
+            ("Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B"),
+            ("https://huggingface.co/Qwen/Qwen4-35B-A3B/", "Qwen/Qwen4-35B-A3B"),
+            ("https://huggingface.co/org/model-GGUF/blob/main/model-Q4_K_M.gguf?download=true", "org/model-GGUF"),
+            ("hf.co/org/model#files", "org/model"),
+            ("glyd pull qwen4:35b", "qwen4:35b"),
+        ] {
+            assert_eq!(named(typed), name);
         }
     }
 

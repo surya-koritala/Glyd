@@ -178,3 +178,19 @@ test("the account's secret and the state folder are asked about, from wherever a
   const asks = (action: string, resource: string) => GlydApart.asks({ action, resources: [resource] }, places)
   expect([asks("read", `${state}/service.secret`), asks("edit", `${state}/settings.kept`), asks("read", "src/service.rs")]).toEqual([true, true, false])
 })
+
+test("a script's call to the program itself is asked about where it changes something, gives something away or cannot be judged", () => {
+  // (the places that are said, none, and not said at all)
+  for (const places of [list, [], null]) {
+    const asked = (...resources: string[]) => GlydApart.asks({ sessionID: "ses_1", action: "opencode_api", resources }, places)
+    for (const one of ["POST /api/session", "DELETE /api/session/ses_1", "POST /api/session/ses_1/prompt", "POST /api/session/ses_1/form/f/reply", "POST /api/a/new/one", "TRACE /api/info", "post /api/session", "", "GET /api/info\nPOST /api/session"])
+      expect([one, asked(one)]).toEqual([one, true])
+    for (const one of ["GET /api/provider", "GET /api/provider/x", "GET /api/model", "GET /api/agent", "GET /api/session", "GET /api/session/active", "GET /api/session/ses_2", "GET /api/session/ses_2/message", "POST /api/session/ses_2/generate", "GET /api/a/new/one"])
+      expect([one, asked(one)]).toEqual([one, true])
+    for (const one of ["GET /api/session/ses_1/message", "HEAD /api/info", "POST /api/experimental/session/ses_1/wait", "POST /api/session/ses_1/compact"]) expect([one, asked(one)]).toEqual([one, false])
+    expect(asked("GET /api/info", "POST /api/vcs/init")).toBe(true)
+    expect(asked()).toBe(true)
+  }
+  // (whose conversation it is has to be known)
+  expect(GlydApart.asks({ action: "opencode_api", resources: ["GET /api/session/ses_1/message"] }, [])).toBe(true)
+})

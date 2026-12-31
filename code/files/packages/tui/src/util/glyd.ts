@@ -1,7 +1,9 @@
 // What Glyd says of the model a conversation runs on: its level, and the memory it holds.
 
-/** Where a Glyd server is asked, and for which model. */
-export type Where = { readonly base: string; readonly model: string; readonly key?: string }
+import type { Where } from "@opencode/util/glyd-more"
+import type { Status } from "@opencode/util/glyd-speed"
+
+export { look, more, pull, size, type More, type Where } from "@opencode/util/glyd-more"
 
 export type Said =
   /** the server does not answer, or not as a Glyd server does */
@@ -95,6 +97,16 @@ export async function ask(at: Where, get: Ask = fetch): Promise<Said> {
   }
 }
 
+/** What the server is writing now, for `GlydSpeed`. A model that is not in memory is not loaded for the question. */
+export async function writing(at: Where, get: Ask = fetch): Promise<Status | undefined> {
+  try {
+    const answer = await get(`${at.base}/v1/glyd/status?model=${encodeURIComponent(at.model)}&autoload=false`, { ...asked(at), signal: AbortSignal.timeout(2_000) })
+    return answer.ok ? ((await answer.json()) as Status) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Has the server load the model, which it does to answer for it: the context window the model got (undefined where the server does not say), or what stands in the
  * way, in the server's own words.
@@ -112,81 +124,6 @@ export async function load(at: Where, signal: AbortSignal, get: Ask = fetch): Pr
     return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
   }
 }
-
-/** A model that is not on this computer, and that this computer runs. */
-export type More = {
-  readonly id: string
-  readonly repo: string
-  readonly released: string
-  readonly license?: string | null
-  /** what is to be downloaded, where to, and about how long it takes */
-  readonly bytes: number
-  readonly into: string
-  readonly takes: string
-  /** where it runs, and with what context */
-  readonly runs: string
-}
-
-/** The models that can be downloaded from here. Glyd looks for them when it is asked first ("looking"); `why`: what stood in the way. None: this server offers none. */
-export async function more(at: Where, get: Ask = fetch): Promise<{ looking: boolean; why?: string; models: More[] } | undefined> {
-  try {
-    const answer = await get(`${at.base}/v1/glyd/more`, { ...asked(at), signal: AbortSignal.timeout(5_000) })
-    const said = answer.ok ? ((await answer.json()) as any) : undefined
-    if (said?.object !== "glyd.more" || !Array.isArray(said.data)) return
-    return { looking: said.looking === true, models: said.data, ...(typeof said.why === "string" && { why: said.why }) }
-  } catch {
-    return
-  }
-}
-
-/**
- * Has Glyd download the model, one of `more`'s: `shown` is told the bytes that are here and those of the whole as they come. What stands in the way, in Glyd's own
- * words; none where the model is here. What was downloaded before `signal` stays, and the next download goes on from there.
- */
-export async function pull(
-  at: Where,
-  signal: AbortSignal,
-  shown: (here: number, all: number) => void,
-  get: (url: string, init: RequestInit) => Promise<Response> = fetch,
-): Promise<{ trouble: string } | undefined> {
-  try {
-    const answer = await get(`${at.base}/v1/glyd/more`, {
-      ...asked(at),
-      method: "POST",
-      body: JSON.stringify({ model: at.model }),
-      signal,
-      timeout: false,
-    } as RequestInit)
-    if (!answer.ok || !answer.body)
-      return { trouble: ((await answer.json().catch(() => undefined)) as any)?.error?.message ?? `Glyd answered ${answer.status}` }
-    const files = new Map<string, number>()
-    const text = new TextDecoder()
-    let [rest, all, done] = ["", 0, false]
-    let trouble: string | undefined
-    const line = (words: string) => {
-      if (!words.trim()) return
-      const said = JSON.parse(words)
-      if (said.error) trouble = String(said.error?.message ?? said.error)
-      if (said.status === "success") done = true
-      if (number(said.glyd?.total)) all = said.glyd.total
-      if (typeof said.digest === "string" && number(said.completed) !== undefined) files.set(said.digest, said.completed)
-      if (all) shown([...files.values()].reduce((a, b) => a + b, 0), all)
-    }
-    for await (const part of answer.body as unknown as AsyncIterable<Uint8Array>) {
-      const lines = (rest + text.decode(part, { stream: true })).split("\n")
-      rest = lines.pop()!
-      lines.forEach(line)
-    }
-    line(rest)
-    if (trouble) return { trouble }
-    return done ? undefined : { trouble: "The download ended before the model was here. What came is kept: choose it again to go on." }
-  } catch (error) {
-    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
-  }
-}
-
-/** Bytes as a download's size is given. */
-export const size = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`)
 
 /** The context, in tokens, under which a conversation of a few files is shortened on the way: less than `glyd code` gives a model that has room for it. */
 const ROOM = 65_536
