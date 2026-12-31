@@ -205,6 +205,12 @@ fn no(code: u16, why: &str) -> No {
 }
 
 impl Health {
+    /// The background service as a test of another part has it.
+    #[cfg(test)]
+    pub(super) fn pretend(&mut self, b: Background) {
+        self.around.background = Box::new(move || b.clone());
+    }
+
     fn command(&self, words: &[String], file: Option<&Path>) -> Result<Command, No> {
         let own = std::env::current_exe().map_err(|e| no(500, &format!("glyd: {e}")))?;
         let beside = own.with_file_name(format!("glyd{}", std::env::consts::EXE_SUFFIX));
@@ -608,7 +614,7 @@ fn own_words(l: &str) -> Option<String> {
 }
 
 impl Server {
-    fn health(&self) -> std::sync::MutexGuard<'_, Health> {
+    pub(super) fn health(&self) -> std::sync::MutexGuard<'_, Health> {
         self.health.lock().unwrap_or_else(|e| e.into_inner())
     }
 

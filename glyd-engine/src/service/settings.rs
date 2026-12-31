@@ -8,7 +8,7 @@ use crate::cmdtable::{self, Flag, Kind, Scope};
 use crate::config::{ident, Source};
 use serde_json::{json, Value};
 
-/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}` (and `"health"`, `"mend"`, `"logs"`: health.rs), and for a change `"key"`, `"value"` (null: back to the default) and, to
+/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}` (and `"health"`, `"mend"`, `"logs"`: health.rs; `"tools"`, `"connect"`, `"disconnect"`, `"works"`, `"context"`: connecting.rs), and for a change `"key"`, `"value"` (null: back to the default) and, to
 /// save, `"when"` (`Moment`).
 pub(crate) const PATH: &str = "/v1/glyd/settings";
 
@@ -744,9 +744,14 @@ impl Server {
             Some("health") => self.show_health(&v),
             Some("mend") => self.mend(&v),
             Some("logs") => self.last_logs(),
+            Some("tools") => self.show_tools(&v),
+            Some("connect") => self.connect_tool(&v),
+            Some("disconnect") => self.disconnect_tool(&v),
+            Some("works") => self.tool_works(&v),
+            Some("context") => self.context_given(&v),
             _ => Err(No {
                 code: 400,
-                why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, try, health, mend or logs".into(),
+                why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, try, health, mend, logs, tools, connect, disconnect, works or context".into(),
                 nearest: None,
             }),
         };

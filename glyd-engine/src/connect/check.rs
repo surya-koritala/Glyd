@@ -4,6 +4,7 @@
 
 use super::tools::{self, Stands, TOOLS};
 use super::{ask, at_port, files, get, is_loopback, one_line, ports, Found, TlsClient, AGENT_WINDOW, DEFAULT_PORT, KEY_REFUSAL, OLLAMA_PORT};
+use crate::term::grouped;
 use serde_json::{json, Value};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
@@ -36,14 +37,17 @@ impl Line {
     /// The line for a person at a screen, who types no command.
     fn plain(&self, title: &str) -> String {
         match self.what {
-            "server" => format!("Glyd does not answer, so {title} has no model to talk to."),
-            "key" => format!("Glyd asks for a key here that this window does not have, so {title} cannot be checked."),
-            "model" => "Glyd names no model that can be written into a file.".into(),
-            "file" => format!("{title} is not set up for this Glyd and this model as they are now. Connect it first."),
-            "context" => {
-                format!("The chat length of this model is short for {title}, which needs {AGENT_WINDOW} tokens or more. Set a longer one under Chat length.")
-            }
-            _ => format!("The model did not use the tool that {title} gives it: {}. Another model may be better at it.", one_line(&self.says)),
+            "server" => format!("Glyd isn't answering, so {title} has no model to talk to."),
+            "key" => format!("Glyd asks for a key that this window doesn't have, so {title} can't be tested here."),
+            "model" => "Glyd doesn't name a model that an app's file can hold.".into(),
+            "file" => format!("{title} isn't set up for this Glyd and this model as they are now. Update it first."),
+            "context" => format!(
+                "The chat length of this model is too short for {title}, which needs {} tokens or more. Raise it under Chat length.",
+                grouped(AGENT_WINDOW)
+            ),
+            // (the server's own reason: no room for the model, a model that calls no tools)
+            _ if self.says.starts_with("the server ") => format!("Glyd couldn't answer {title}: {}.", one_line(&self.says).trim_end_matches('.')),
+            _ => format!("The model didn't use the tool that {title} gave it: {}. Another model may be better at this.", one_line(&self.says)),
         }
     }
 
@@ -80,7 +84,7 @@ pub fn one(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Op
     let mut all = Vec::new();
     run(tool, host, port, key, tls, home, &mut |l| all.push(l));
     let wrong = all.iter().find(|l| l.good == Some(false));
-    let words = wrong.map_or(format!("{title} works with this model: asked the way {title} asks, it used the tool it was given."), |l| l.plain(title));
+    let words = wrong.map_or(format!("{title} works with this model. Asked the way {title} asks, it used the tool it was given."), |l| l.plain(title));
     json!({"object": "glyd.connect.check", "tool": tool, "good": wrong.is_none(), "words": words, "lines": all.iter().map(Line::text).collect::<Vec<_>>()})
 }
 
@@ -413,7 +417,7 @@ mod tests {
         let (other, _) = server(Some(40_000), 200, CALL);
         assert_eq!(lines("qwen-code", other, &home)[2].good, Some(false));
         let v = one("qwen-code", "127.0.0.1", Some(other), None, None, &home);
-        assert!(v["good"] == false && v["words"].as_str().unwrap().contains("is not set up for this Glyd") && v["lines"].as_array().unwrap().len() == 5, "{v}");
+        assert!(v["good"] == false && v["words"].as_str().unwrap().contains("isn't set up for this Glyd") && v["lines"].as_array().unwrap().len() == 5, "{v}");
         let sent = sent.lock().unwrap();
         let post = sent.iter().find(|s| s.starts_with("POST ")).unwrap();
         assert!(post.starts_with("POST /v1/chat/completions ") && post.contains("\"stream\":true") && post.contains("\"tool_choice\":\"auto\""), "{post}");

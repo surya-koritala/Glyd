@@ -323,6 +323,12 @@ The releases up to v0.43.0 do not have it.
   removed, which says first how much room that frees and asks. *Find a model by name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
+- **Other apps.** On the same screen: the apps from the top of this page that Glyd finds on this computer, and whether they use your models already. *Connect* shows the lines that go into the app's
+  own settings file, and writes them when you say yes; *Test* has the model use a tool the way that app asks for it; *Disconnect* gives the file back as it was. An app keeps working when you
+  close Glyd Code, because it uses Glyd's background service: where that isn't set up yet, it's asked about first. An app that was set up for another port, model or chat length says
+  that it needs an update. Apps whose settings Glyd doesn't change have their lines to copy.
+- **Tool servers (MCP).** There too: *Add a tool server* takes the command that starts one, or its address, and shows the whole of it with what it can do before anything starts. You can add it turned
+  off, turn it on and off, and remove it. They're kept in `~/.config/glyd/code/opencode.json`, as plain text with the values you enter for them. `/mcps` shows how each is doing.
 - **What asks you about these settings.** Glyd Code asks you each time, with `--auto` and after *Allow always* too, before one of its tools edits a file in
   `~/.config/glyd` (or the settings file that `GLYD_CONFIG` names), and before a shell command whose words name that folder, that file or `glyd config set`, or cannot
   be judged; what a script does that a command starts is not seen. So Glyd also keeps your settings file as you last had it on this screen, and where another program

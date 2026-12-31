@@ -13,7 +13,10 @@ import { answer, changed, defaults, fits, keeps, look, over, save, show, tried, 
 import { DialogGlydHealth } from "./dialog-glyd-health"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { DialogGlydModels } from "./dialog-glyd-models"
+import { DialogGlydToolServers } from "./dialog-glyd-tool-servers"
+import { DialogGlydTools } from "./dialog-glyd-tools"
 import { DialogGlydWays } from "./dialog-glyd-ways"
+import { DialogMcp } from "./dialog-mcp"
 import { DialogModel } from "./dialog-model"
 import { Spinner } from "./spinner"
 
@@ -77,6 +80,8 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
       { title: "Model", value: "model", category: "Glyd", searchText: "Model. The model that answers you. The end of the list has more that run on this computer. download more get choose", footer: model.shown() || "none", detail: "The model that answers you. The end of the list has more that run on this computer." },
       { title: "Your models", value: "models", category: "Glyd", searchText: "Your models. The models on this computer and the space they take. Load, keep, or remove one, find one by name, or make your own. remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "The models on this computer and the space they take. Load, keep, or remove one, find one by name, or make your own." },
       { title: "Health", value: "health", category: "Glyd", searchText: "Health. Whether Glyd has everything it needs here. Also updates, starting when you log in, and the log. doctor check problem broken driver update upgrade version autostart log", footer: "open", detail: "Whether Glyd has everything it needs here. Also updates, starting when you log in, and the log." },
+      { title: "Other apps", value: "apps", category: "Glyd", searchText: "Other apps. Use your models in Codex CLI, OpenCode, Continue, and other apps on this computer. connect claude cline kilo qwen goose aider webui ollama openai api", footer: "open", detail: "Use your models in Codex CLI, OpenCode, Continue, and other apps on this computer." },
+      { title: "Tool servers (MCP)", value: "servers", category: "Glyd", searchText: "Tool servers (MCP). Give the model more tools, from a program on this computer or a site. model context protocol add", footer: "open", detail: "Give the model more tools, from a program on this computer or a site." },
       ...first.flatMap((part) => part.rows.map((row) => one(row, "Glyd"))),
       { title: "Show token speed", value: "speed", category: "Glyd", searchText: "Show token speed. Shows how fast each answer is written, while it's being written and after. On by default. tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "Shows how fast each answer is written, while it's being written and after. On by default." },
       ...(looked() === ""
@@ -116,6 +121,15 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     if (value === "models")
       return dialog.replace(() => <DialogGlydModels at={where(data.location.provider.list(location.ref)?.find((item) => item.id === "glyd")?.settings, "")} back={() => <DialogGlydSettings current="models" />} />)
     if (value === "health") return dialog.replace(() => <DialogGlydHealth back={() => <DialogGlydSettings current="health" />} />)
+    if (value === "apps") return dialog.replace(() => <DialogGlydTools model={model.name} back={() => <DialogGlydSettings current="apps" />} />)
+    if (value === "servers")
+      return dialog.replace(() => (
+        <DialogGlydToolServers
+          now={() => data.location.mcp.server.list(location.ref ?? data.location.default()) ?? []}
+          more={(name) => <DialogMcp initialServer={name} details />}
+          back={() => <DialogGlydSettings current="servers" />}
+        />
+      ))
     if (value === "defaults") return void back()
     if (value === "speed")
       return void config

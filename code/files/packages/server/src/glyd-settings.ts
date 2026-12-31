@@ -11,7 +11,7 @@ import { GlydScreen } from "@opencode/util/glyd-screen"
 /** The id under which the page asks. */
 export const id = "glyd-settings"
 
-const calls = ["show", "fits", "check", "save", "load", "unload", "models", "remove", "own", "defaults", "try", "file", "keep", "back", "health", "mend", "logs"]
+const calls = ["show", "fits", "check", "save", "load", "unload", "models", "remove", "own", "defaults", "try", "file", "keep", "back", "health", "mend", "logs", "tools", "connect", "disconnect", "works", "tool_servers", "tool_server"]
 
 /** The download that the page asked for: one at a time, which goes on when the page is closed or read again. */
 type Download = { readonly model: string; readonly stop: AbortController; here: number; all: number; state: "running" | "done" | "stopped" | "failed"; trouble?: string; kept?: number }

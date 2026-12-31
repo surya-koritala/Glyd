@@ -3,6 +3,7 @@
 
 const ui = require("@opencode/ui");
 const health = require("./health");
+const tools = require("./tools");
 
 const RPC = "glyd-settings";
 /** Seconds between two looks at the file. */
@@ -46,6 +47,7 @@ exports.add = (ctx, current, moved, plain) => {
         const model = current();
         return model == null ? "" : model.id;
     };
+    const others = tools.part(ctx, ask, changed, name);
 
     async function read() {
         const [model, mine] = [name(), ++turn];
@@ -62,6 +64,8 @@ exports.add = (ctx, current, moved, plain) => {
                 { id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text"), keywords: "glyd tokens per second tok/s" },
                 { id: "glyd-held", title: I18n.T("held.search"), description: I18n.T("held.search.text"), keywords: "glyd remove delete disk size load unload keep find hugging face own variant adapter lora" },
                 { id: "glyd-health", title: I18n.T("health.title"), description: I18n.T("health.text"), keywords: "glyd doctor check problem broken driver update upgrade version login autostart records log" },
+                { id: "glyd-apps", title: I18n.T("apps.title"), description: I18n.T("apps.text"), keywords: "glyd connect codex opencode continue cline kilo qwen goose claude aider webui ollama openai api tool" },
+                { id: "glyd-servers", title: I18n.T("servers.title"), description: I18n.T("servers.text"), keywords: "glyd mcp model context protocol tool server add connect" },
                 { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
         }
         changed.Fire();
@@ -571,6 +575,7 @@ exports.add = (ctx, current, moved, plain) => {
             } else {
                 opened.add(one.id);
                 closed = "";
+                others.again(one.id);
             }
             changed.Fire();
         };
@@ -611,6 +616,8 @@ exports.add = (ctx, current, moved, plain) => {
         const coming = offered != null && offered.download != null && offered.download.state !== "done" ? offered.download : null;
         const more = { id: "get", anchor: "glyd-get", title: I18n.T("more.title"), text: coming != null ? `${called(coming.model)}: ${way(coming)}` : I18n.T("more.text"), rows: downloads };
         rows.push(group(more, target, target === "glyd-get"));
+        rows.push(group({ id: "apps", anchor: "glyd-apps", title: I18n.T("apps.title"), text: others.text(), rows: others.apps }, target, target === "glyd-apps"));
+        rows.push(group({ id: "servers", anchor: "glyd-servers", title: I18n.T("servers.title"), text: I18n.T("servers.text"), rows: others.servers }, target, target === "glyd-servers"));
         rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));
         const groups = now.parts
             .filter((part) => !part.first && part.rows.length > 0)

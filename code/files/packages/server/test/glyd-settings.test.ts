@@ -30,11 +30,11 @@ test("the server's own page alone asks for Glyd's settings", async () => {
   expect(await GlydSettings.call(page, "shutdown", {}, ask)).toEqual({ trouble: "Glyd's settings have no shutdown." })
   expect(asked).toHaveLength(1)
   // (how this computer stands, one mend and the records go the same way)
-  for (const method of ["health", "mend", "logs"]) {
+  for (const method of ["health", "mend", "logs", "tools", "connect", "tool_servers"]) {
     expect(await GlydSettings.call({ ...page, "x-glyd-page": undefined }, method, {}, ask)).toHaveProperty("trouble")
     expect(await GlydSettings.call(page, method, { do: "save" }, ask)).toEqual({ said: "well" })
   }
-  expect(asked.slice(1)).toEqual([{ do: "health" }, { do: "mend" }, { do: "logs" }])
+  expect(asked.slice(1)).toEqual([{ do: "health" }, { do: "mend" }, { do: "logs" }, { do: "tools" }, { do: "connect" }, { do: "tool_servers" }])
 })
 
 test("the page's download is one at a time, goes on by itself and says how far it is", async () => {

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 mod more;
 mod named;
+pub(crate) mod tool_servers;
 mod which;
 
 use named::Model;

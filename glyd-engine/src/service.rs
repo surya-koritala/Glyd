@@ -3185,6 +3185,7 @@ struct Server {
     /// `glyd tune` at work for a screen (`trying`).
     trying: Mutex<Option<trying::Trying>>,
     health: Mutex<health::Health>,
+    connecting: Mutex<connecting::Connecting>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3207,6 +3208,7 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod connecting;
 mod health;
 mod holdings;
 mod settings;
@@ -4540,6 +4542,10 @@ impl Screen {
     /// their answer to it (`keep`, `back`). While there is one, no setting is looked at or saved: a service that saves takes the whole file as it is.
     fn answer(&self, body: &[u8]) -> Option<Result<serde_json::Value, String>> {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        // (the tool servers are in Glyd Code's own settings: no service has a part in them)
+        if let Some(said) = crate::code::tool_servers::answer(&v, &crate::code::tool_servers::folder()) {
+            return Some(said);
+        }
         let change = self.kept.as_ref().and_then(|k| k.look());
         let kept = self.kept.as_ref();
         Some(match (v["do"].as_str().unwrap_or(""), change) {
@@ -4698,6 +4704,9 @@ impl Towards {
             if !matches!(self.role, Role::Service) {
                 let asked: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
                 let why = match asked["do"].as_str() {
+                    Some("tools" | "connect" | "disconnect" | "works") => {
+                        "This model runs in a server of its own (glyd serve), so other apps can't be connected from here. Use glyd connect in a terminal."
+                    }
                     Some("health" | "mend" | "logs") => {
                         "This model runs in a server of its own (glyd serve), which does not look after the rest: glyd doctor says in a terminal how this computer stands."
                     }
@@ -5183,6 +5192,7 @@ fn serve_with(
         saving: Mutex::default(),
         trying: Mutex::default(),
         health: Mutex::default(),
+        connecting: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),
@@ -10944,7 +10954,16 @@ mod way_tests {
             assert!(again.starts_with("HTTP/1.1 403 ") && !again.contains(&key), "{again}");
         }
         for wrong in ["", &way.key, &key[1..]] {
-            for body in ["{}", "{\"do\":\"health\"}", "{\"do\":\"mend\",\"mend\":\"start\"}", "{\"do\":\"logs\"}"] {
+            for body in [
+                "{}",
+                "{\"do\":\"health\"}",
+                "{\"do\":\"mend\",\"mend\":\"start\"}",
+                "{\"do\":\"logs\"}",
+                "{\"do\":\"tools\"}",
+                "{\"do\":\"tool_servers\"}",
+                "{\"do\":\"connect\",\"tool\":\"codex\"}",
+                "{\"do\":\"disconnect\",\"tool\":\"codex\"}",
+            ] {
                 assert!(to(&way, SETTINGS, wrong, body).starts_with("HTTP/1.1 403 "), "{wrong} {body}");
             }
         }

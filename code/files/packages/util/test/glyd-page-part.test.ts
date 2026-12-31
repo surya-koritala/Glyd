@@ -11,7 +11,7 @@ type Node = { readonly args: readonly any[] }
 const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && Array.isArray((value as any).args)
 
 let begin: (ctx: unknown) => void = () => {}
-const drawing = new Set(["init.js", "settings.js", "health.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
+const drawing = new Set(["init.js", "settings.js", "health.js", "tools.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
 mock.module("@opencode/ui", () => Object.fromEntries([...drawing].map((name) => [name, (...args: unknown[]) => ({ args })])))
 mock.module("@opencode/plugin", () => ({ defineWindow: (start: typeof begin) => (begin = start) }))
 
@@ -25,6 +25,10 @@ const row = (part: string, key: string, more: object = {}) => ({
 })
 const group = (id: string) => ({ id, title: id, text: "What is in it.", rows: [row(id, `${id}_set`, { source: "Set in your settings file", changed: true }), row(id, `${id}_held`, { held: "Not here." })] })
 const first = { id: "model", title: "This model: m", text: "", first: true, rows: [row("model.own", "context"), row("model.own", "level", { choices: [{ value: "wren", label: "Small" }] })] }
+
+const app = (name: string, more: object) => ({ name, title: name, what: "An app.", group: "here", at: "~/bin", connected: false, update: false, words: "Not connected.", does: [{ do: "connect", label: "Connect" }], file: "~/f", lines: null, start: null, ...more })
+// (Glyd does not run in the background at first: that comes before the first app is connected)
+let background = false
 
 /** What Glyd says to each question of the page. */
 const answers: Record<string, (asked: any) => unknown> = {
@@ -52,8 +56,31 @@ const answers: Record<string, (asked: any) => unknown> = {
     downloads: [{ file: "a", model: "org/a", words: "3 GB", free: true, resume: true }, { file: "b", model: "org/b", words: "2 GB", free: true, resume: false }],
   }),
   // (asked about, then at work, then done)
-  mend: (asked) => (asked.mend === undefined ? { running: false, done: true, words: ["Done."] } : asked.yes ? { running: true, words: ["At work"] } : { running: false, ask: true, words: ["This is done."], label: "Do it", shown: { a: 1 } }),
+  mend: (asked) => (asked.mend === "login" && asked.yes && (background = true), asked.mend === undefined ? { running: false, done: true, words: ["Done."] } : asked.yes ? { running: true, words: ["At work"] } : { running: false, ask: true, words: ["This is done."], label: "Do it", shown: { a: 1 } }),
   logs: () => ({ files: [{ name: "service.log", lines: ["glyd: one"], left_out: 2 }] }),
+  tools: () => ({
+    words: "Apps you connect use your models.",
+    tools: [
+      app("pi", { connected: true, words: "Connected to m.", start: "pi --provider glyd", does: [{ do: "works", label: "Test" }, { do: "switch", label: "Use this chat's model" }, { do: "disconnect", label: "Disconnect" }] }),
+      app("codex", { update: true, words: "Needs an update: another port." }),
+      app("claude", { does: [], lines: "export A=b\n" }),
+      app("sdk", { group: "other", does: [], lines: "export A=b\n" }),
+      app("kilo", { group: "missing", at: null }),
+    ],
+  }),
+  connect: (asked) =>
+    !background
+      ? { ask: true, first: { do: "mend", mend: "login", on: true, yes: { port: 1 } }, words: ["It has to run in the background.", "Set it up?"], label: "Set up", change: [] }
+      : asked.yes
+        ? { ask: false, done: true, words: ["Connected."], start: "codex --profile glyd" }
+        : { ask: true, words: ["Connect it?"], label: "Connect", change: ["+ a", "+ b"], shown: { a: 1 } },
+  disconnect: (asked) => (asked.yes ? { ask: false, done: true, words: ["Disconnected."] } : { ask: true, words: ["Disconnect it?"], label: "Disconnect", change: ["- a"], shown: { a: 2 } }),
+  works: (asked) => (asked.begin ? { running: true, words: "Asking the model" } : { running: false, good: true, words: "It works." }),
+  tool_servers: () => ({ servers: [{ name: "files", on: true, kind: "command", line: "npx files", variables: ["TOKEN"], headers: [] }, { name: "site", on: false, kind: "address", line: "https://a.example", variables: [], headers: [] }] }),
+  tool_server: (asked) =>
+    asked.yes || asked.change === "off"
+      ? { ask: false, done: true, words: ["Done."] }
+      : { ask: true, words: ["Add it?", "It runs as you."], line: "npx files", variables: ["TOKEN"], headers: [], ways: asked.change === "add" ? [{ label: "Add", on: true }, { label: "Leave it off", on: false }] : [{ label: "Turn on", on: true }], shown: { a: 3 } },
   try: (asked) => (asked.answer ? { words: "Written" } : { running: asked.begin === true, found: !asked.begin, words: ["1 of 4"], choices: [{ when: "1", label: "Use 1" }] }),
 }
 
@@ -103,7 +130,13 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
       AlertAsync: async () => {},
       ConfirmAsync: async () => mode !== "no",
       // (whoever is refused gives up after a while)
-      PromptAsync: async () => (mode === "no" || (mode === "refused" && typed++ % 3 === 2) ? null : "typed"),
+      PromptAsync: async (one: { body: string }) => {
+        if (mode === "no" || (mode === "refused" && typed++ % 3 === 2)) return null
+        // (a tool server by its address too, with a key and with what is none)
+        if (one.body === texts["servers.what"]) return taken++ % 2 ? "npx files" : "https://a.example/mcp"
+        if (one.body === texts["servers.header"]) return ["Authorization: Bearer k", "", "typed"][typed++ % 3]
+        return "typed"
+      },
       SelectAsync: async (one: { options: { value: string }[] }) => (mode === "no" ? null : one.options[taken++ % one.options.length]!.value),
     },
     Toast: { Success: nothing, Info: nothing, Error: nothing },
