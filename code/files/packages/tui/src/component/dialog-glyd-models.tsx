@@ -104,7 +104,7 @@ export function DialogGlydModels(props: { at: Where | undefined; back: () => JSX
               title={GlydName.plain(found.id)}
               words={GlydMore.about(found)}
               ways={[{ when: "yes", label: "Download" }]}
-              onWay={() => dialog.replace(() => <DialogGlydPull at={{ ...at, model: found.id }} onHere={() => again(found.id)} />)}
+              onWay={() => dialog.replace(() => <DialogGlydPull at={{ ...at, model: found.id, bytes: found.bytes }} onHere={() => again(found.id)} />)}
               onNo={() => again()}
             />
           ))

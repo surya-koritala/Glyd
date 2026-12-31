@@ -1,5 +1,37 @@
 The page: the same settings, which its own part of Glyd alone may ask for (15-settings.patch), and no plugin that a person adds.
 
+diff --git a/packages/desktop/apps/desktop/src/plugin_host/native/browser/composer.rs b/packages/desktop/apps/desktop/src/plugin_host/native/browser/composer.rs
+index ef891774..1a7b7578 100644
+--- a/packages/desktop/apps/desktop/src/plugin_host/native/browser/composer.rs
++++ b/packages/desktop/apps/desktop/src/plugin_host/native/browser/composer.rs
+@@ -44,6 +44,18 @@ fn composer_later(what: &str, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static
+     })
+ }
+ 
++/// Glyd Code: `composer_later` for the choice of the model, which Glyd's own page of the settings has too: the conversation is under them, and its text is left alone.
++fn model_later(what: &str, f: impl FnOnce(&mut App, &mut Tx) + Send + 'static) -> JsResult<()> {
++    with_app(what, |app| {
++        app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
++            if s.has_composer() {
++                f(s, tx);
++            }
++        }));
++        Ok(())
++    })
++}
++
+ fn edit_composer_later(what: &str, focus: bool, f: impl FnOnce(&mut App) + Send + 'static) -> JsResult<()> {
+     composer_later(what, move |s, tx| {
+         tx.instant();
+@@ -216,7 +228,7 @@ impl binding::Service for ComposerServiceHost {
+         variant: Option<String>,
+     ) -> JsResult<()> {
+         self.check_origin("Composer.SetModel")?;
+-        composer_later("Composer.SetModel", move |s, tx| {
++        model_later("Composer.SetModel", move |s, tx| {
+             use crate::pickers::{Effort, PickerHost as _};
+             if !s.composer_ext.pickers.catalog.models.iter().any(|m| m.provider() == provider_id && m.id() == model_id) {
+                 return;
 diff --git a/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs b/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs
 index 7c875e42..b55d57aa 100644
 --- a/packages/desktop/apps/desktop/src/plugin_host/services/net/mod.rs

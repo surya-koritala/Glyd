@@ -3503,6 +3503,15 @@ impl Server {
         mac_ok(&self.secret, self.port, &req.method, path, &req.body, req.header("x-glyd-auth"))
     }
 
+    /// The bytes of the one download that `req` is, where the person said yes to it on Glyd Code's screen (`Screen::chosen`): of `/v1/glyd/pull` alone, and only as the account's
+    /// secret has signed it.
+    fn chosen(&self, req: &Request, path: &str) -> Option<u64> {
+        if (req.method.as_str(), path) != ("POST", "/v1/glyd/pull") || !self.control_ok(req, path) {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&req.body).ok()?["chosen"].as_u64()
+    }
+
     fn models_json(&self) -> String {
         let local = (self.local)();
         let loaded = self.pool.loaded();
@@ -3738,7 +3747,8 @@ impl Server {
         if let Some(f) = &fit {
             say(s, f.line());
         }
-        let result = self.fetch(&name, &repo, level.as_deref(), &stop, &mut |line| say(s, line));
+        let most = self.chosen(req, if ollama { "/api/pull" } else { "/v1/glyd/pull" });
+        let result = self.fetch(&name, &repo, level.as_deref(), most, &stop, &mut |line| say(s, line));
         self.unclaim(&claimed);
         if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
             self.pool.events.emit("pull_cancelled", &name, &repo, serde_json::json!({}));
@@ -3765,12 +3775,14 @@ impl Server {
     }
 
     /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, its license as the Hub states it said (#243), then
-    /// each file fetched with its progress said; the repo fetched, and its license as the answers give it (`License::json`). Err: (status, why).
+    /// each file fetched with its progress said; the repo fetched, and its license as the answers give it (`License::json`). `most`: the bytes that the person was shown and said yes
+    /// to; it is no larger download than that. Err: (status, why).
     fn fetch(
         &self,
         name: &str,
         repo: &str,
         level: Option<&str>,
+        most: Option<u64>,
         stop: &Arc<std::sync::atomic::AtomicBool>,
         say: &mut dyn FnMut(serde_json::Value),
     ) -> Result<(String, serde_json::Value), (u16, String)> {
@@ -3780,6 +3792,10 @@ impl Server {
         let license = remote.license.json(&remote.repo, hub.endpoint());
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let missing = hub.missing(&remote, &wanted);
+        if let Some(shown) = most.filter(|&shown| missing > shown) {
+            let [now, shown] = [missing, shown].map(crate::ui::gb);
+            return Err((409, format!("{name} is a download of {now} by now, and {shown} were shown: look at it again, and say yes to that")));
+        }
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
         let gb = crate::ui::gb;
         let mut line = progress_line(
@@ -4080,7 +4096,8 @@ impl Server {
             if let Some(why) = manage_refusal(peer, self.admin.remote && path != SETTINGS) {
                 return say(&mut s, &why);
             }
-            if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull {
+            // (one that the person said yes to on Glyd Code's screen is theirs, as `glyd pull` in their terminal is)
+            if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull && self.chosen(&req, &path).is_none() {
                 return say(
                     &mut s,
                     "pulling a model over HTTP is off: start the service with --allow-pull (GLYD_ALLOW_PULL=1, or allow_pull = true in the config file's [global]); a pull then carries the account's secret, as glyd stop does (docs/service.md). Or run glyd pull NAME on this computer",
@@ -4443,13 +4460,16 @@ pub(crate) trait More: Send + Sync {
     fn list(self: Arc<Self>) -> serde_json::Value;
     /// The model that the `POST` of `body` asks for. Err: it is none of the list.
     fn wanted(&self, body: &[u8]) -> Result<String, String>;
+    /// The bytes that the list says the download of `name` is.
+    fn bytes(&self, name: &str) -> Option<u64>;
     /// The answer to a `POST` that only has a model of any name looked at (`{"look": NAME}`), which is on the list from then on where it runs here. None: `body` asks for no look.
     fn looked_at(&self, _body: &[u8]) -> Option<Result<serde_json::Value, String>> {
         None
     }
 }
 
-/// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s).
+/// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s). With the `ticket` of a
+/// download that the person said yes to on their screen (`Screen::chosen`) the service takes it whatever `allow_pull` says; without one it is a program's, which that is for.
 pub(crate) const MORE: &str = "/v1/glyd/more";
 
 /// Where the program at a `Way` asks for the key of its screen, once.
@@ -4466,9 +4486,54 @@ struct Screen {
     offered: std::sync::atomic::AtomicBool,
     /// The person's settings file, held to what they last had in it. None: Glyd has none (GLYD_CONFIG=none), and there is nothing to hold.
     kept: Option<Arc<crate::own_settings::Kept>>,
+    /// The downloads that the person said yes to and that have not begun.
+    chosen: Mutex<Vec<Chosen>>,
 }
 
+/// One download that the person said yes to on their screen: of this model, of this size, once, and begun soon after.
+struct Chosen {
+    ticket: String,
+    model: String,
+    bytes: u64,
+    since: Instant,
+}
+
+/// How long after a yes its download can begin: the screen asks for it at once.
+const BEGINS: Duration = Duration::from_secs(60);
+
 impl Screen {
+    /// `{"do": "download", "model": NAME, "bytes": N}`: the person said yes to the download of a model of the list, shown to them with that size. The answer has a ticket for this one
+    /// download. None: `body` is about something else. Err: the status, and why there is none.
+    fn chosen(&self, body: &[u8], more: Option<&Arc<dyn More>>) -> Option<Result<serde_json::Value, (u16, String)>> {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if v["do"] != "download" {
+            return None;
+        }
+        let Some(more) = more else { return Some(Err((404, "no model can be downloaded from here".into()))) };
+        let model = match more.wanted(body) {
+            Ok(model) => model,
+            Err(why) => return Some(Err((404, why))),
+        };
+        let now = more.bytes(&model);
+        if now.is_none() || v["bytes"].as_u64() != now {
+            let size = now.map_or("not known".to_string(), crate::ui::gb);
+            return Some(Err((409, format!("The size of {model} is {size} by now, which is not what was shown: look at it again, and say yes to that."))));
+        }
+        let ticket = random_hex(32);
+        let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| c.since.elapsed() < BEGINS);
+        all.push(Chosen { ticket: ticket.clone(), model, bytes: now.unwrap_or(0), since: Instant::now() });
+        Some(Ok(serde_json::json!({"object": "glyd.download", "ticket": ticket})))
+    }
+
+    /// The size that the person said yes to with `ticket`, for the download of `model`. It is good for one.
+    fn takes(&self, ticket: &str, model: &str) -> Option<u64> {
+        let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| c.since.elapsed() < BEGINS);
+        let at = all.iter().position(|c| c.model == model && key_ok(&Some(c.ticket.clone()), Some(&format!("Bearer {ticket}"))))?;
+        Some(all.remove(at).bytes)
+    }
+
     /// What of the settings is answered here, by the window that the person sits at, and not by the service: a change of the file by another program (`file`), and
     /// their answer to it (`keep`, `back`). While there is one, no setting is looked at or saved: a service that saves takes the whole file as it is.
     fn answer(&self, body: &[u8]) -> Option<Result<serde_json::Value, String>> {
@@ -4536,7 +4601,7 @@ impl Way {
     ) -> std::io::Result<Way> {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
-        let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept });
+        let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept, chosen: Mutex::default() });
         let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
@@ -4620,6 +4685,11 @@ impl Towards {
                     "Glyd's settings are the person's to change, on the screen of Glyd Code or with glyd config set in a terminal of their own",
                 );
             }
+            match self.screen.as_ref().and_then(|s| s.chosen(&req.body, self.more.as_ref())) {
+                Some(Ok(v)) => return respond(&mut client, 200, "application/json", &v.to_string()),
+                Some(Err((code, why))) => return error(&mut client, code, &why),
+                None => {}
+            }
             match self.screen.as_ref().and_then(|s| s.answer(&req.body)) {
                 Some(Ok(v)) => return respond(&mut client, 200, "application/json", &v.to_string()),
                 Some(Err(why)) => return error(&mut client, 409, &why),
@@ -4648,10 +4718,18 @@ impl Towards {
                 };
             }
             // (the program has not the account's secret, which a request that manages the service is signed with: it is signed here, for a model of the list alone)
-            let body = match more.wanted(&req.body) {
-                Ok(name) => serde_json::json!({"model": name, "stream": true}).to_string(),
+            let mut body = match more.wanted(&req.body) {
+                Ok(name) => serde_json::json!({"model": name, "stream": true}),
                 Err(why) => return error(&mut client, 404, &why),
             };
+            let asked: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if let Some(ticket) = asked["ticket"].as_str() {
+                match self.screen.as_ref().and_then(|s| s.takes(ticket, body["model"].as_str().unwrap_or(""))) {
+                    Some(bytes) => body["chosen"] = bytes.into(),
+                    None => return error(&mut client, 403, "this download is not one that was said yes to just now: choose it again"),
+                }
+            }
+            let body = body.to_string();
             req.path = "/v1/glyd/pull".into();
             let auth = control_auth(&self.secret, self.port, "POST", &req.path, &body, now_secs());
             lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
@@ -9615,6 +9693,112 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&cache);
     }
 
+    /// The whole way of a download from Glyd Code's screen, through the real service with pulls off, as `glyd code` has it: one that the person said yes to on their screen is
+    /// fetched; it is that one, of the size they were shown, and once. Whatever comes without their yes is refused: a program of theirs or the agent's shell, which have the way's
+    /// key and not the screen's, a word of their own in the request, a ticket that was used, another route.
+    #[test]
+    fn a_download_that_the_person_said_yes_to_is_fetched_and_no_other() {
+        struct List(std::sync::atomic::AtomicU64);
+        impl More for List {
+            fn list(self: Arc<Self>) -> serde_json::Value {
+                serde_json::json!({"data": [{"id": "org/model", "bytes": self.0.load(Ordering::SeqCst)}]})
+            }
+            fn wanted(&self, body: &[u8]) -> Result<String, String> {
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                v["model"].as_str().filter(|m| *m == "org/model").map(str::to_string).ok_or_else(|| "none of the list".into())
+            }
+            fn bytes(&self, _name: &str) -> Option<u64> {
+                Some(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let config = br#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#
+            .to_vec();
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let whole = (config.len() + weights.len()) as u64;
+        let (_mock, hub, cache) = crate::hub::tests::mock_with(vec![("config.json".to_string(), config), ("model.safetensors".to_string(), weights.clone())]);
+        let _ = std::fs::remove_dir_all(&cache);
+        let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
+        let store = Store {
+            cache: cache.clone(),
+            packed: cache.with_extension("packed"),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))),
+            fit: Box::new(made_up_fit),
+        };
+        let scan_at = cache.clone();
+        // (Ollama's own routes are taken unsigned here: a pull is off for them all the same)
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(&Fakes::new(), None, 2),
+            Manifest::load(),
+            Box::new(move || models::scan(&scan_at, &Manifest::load())),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            Admin { store, allow_pull: false, remote: false, unsigned_local: true },
+        )
+        .unwrap();
+        let list = Arc::new(List(whole.into()));
+        let way = Way::open(addr.port(), Role::Service, SECRET, None, Some(list.clone()), Some(None)).unwrap();
+        let (to, pass) = (SocketAddr::from(([127, 0, 0, 1], way.port)), format!("Bearer {}", way.key));
+        let post = |path: &str, screen: &str, body: serde_json::Value| {
+            let (code, text) = http(to, "POST", path, &[("Authorization", &pass), ("X-Glyd-Screen", screen)], &body.to_string());
+            (code, text.lines().last().unwrap_or("").to_string())
+        };
+        let key = serde_json::from_str::<serde_json::Value>(&post(SCREEN, "", serde_json::json!({})).1).unwrap()["key"].as_str().unwrap().to_string();
+        let model = "org/model";
+        let yes = |screen: &str, model: &str, bytes: u64| post(SETTINGS, screen, serde_json::json!({"do": "download", "model": model, "bytes": bytes}));
+        let ticket = |bytes: u64| {
+            let (code, said) = yes(&key, model, bytes);
+            assert_eq!(code, 200, "{said}");
+            serde_json::from_str::<serde_json::Value>(&said).unwrap()["ticket"].as_str().unwrap().to_string()
+        };
+        let begin = |ticket: &str| post(MORE, "", serde_json::json!({"model": model, "ticket": ticket}));
+        let is_off = |(code, why): (u16, String)| assert!(code == 403 && why.contains("--allow-pull"), "{code} {why}");
+        let nothing = || !cache.join("models--org--model").exists();
+        // without the person's yes: as the agent's shell asks, with a word of its own, with the screen's key in the wrong place
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        is_off(post(MORE, "", serde_json::json!({"model": model, "chosen": whole})));
+        is_off(post(MORE, &key, serde_json::json!({"model": model})));
+        let (code, why) = begin("a guess");
+        assert!(code == 403 && why.contains("choose it again"), "{why}");
+        // the yes itself is said on the screen alone, for a model of the list and the size that was shown
+        assert_eq!((yes("", model, whole).0, yes(&way.key, model, whole).0, yes(&key, "org/another", whole).0), (403, 403, 404));
+        let (code, why) = yes(&key, model, whole - 1);
+        assert!(code == 409 && why.contains("not what was shown"), "{why}");
+        assert!(nothing());
+        // said yes to: fetched, and that was it
+        let one = ticket(whole);
+        let (code, last) = begin(&one);
+        assert!(code == 200 && last.contains("success"), "{code} {last}");
+        let file = cache.join("models--org--model").join("snapshots").join("c".repeat(40)).join("model.safetensors");
+        assert_eq!(std::fs::read(&file).unwrap(), weights);
+        assert_eq!(begin(&one).0, 403, "a ticket is good for one download");
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        // one that was stopped goes on with a new yes, to what was shown, of which part is here
+        std::fs::remove_file(std::fs::canonicalize(&file).unwrap()).unwrap();
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        let (code, last) = begin(&ticket(whole));
+        assert!(code == 200 && last.contains("success") && std::fs::read(&file).unwrap() == weights, "{code} {last}");
+        // larger than what was shown by the time it begins: nothing of it is fetched
+        std::fs::remove_dir_all(cache.join("models--org--model")).unwrap();
+        list.0.store(100, Ordering::SeqCst);
+        let (_, last) = begin(&ticket(100));
+        assert!(last.contains("error") && last.contains("were shown") && !file.exists(), "{last}");
+        // the mark that `glyd code` signs is good at this one route, and signed alone
+        let marked = serde_json::json!({"model": model, "stream": false, "chosen": whole}).to_string();
+        let signed = |path: &str| control_auth(SECRET, addr.port(), "POST", path, &marked, now_secs());
+        is_off(http(addr, "POST", "/api/pull", &[("X-Glyd-Auth", &signed("/api/pull"))], &marked));
+        is_off(http(addr, "POST", "/api/pull", &[], &marked));
+        is_off(http(addr, "POST", "/v1/glyd/pull", &[], &marked));
+        is_off(http(addr, "POST", "/v1/glyd/pull", &[("X-Glyd-Auth", &signed("/api/pull"))], &marked));
+        assert!(!file.exists());
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
     /// Waits until the service has said a pull's progress twice (it says it every 200 ms while the pull runs, whether or not a byte came in) to a watcher that joins now:
     /// each time it says it, it looks whether the pull's client is still there, and the second time was begun after this call, so after whoever was to leave had left.
     fn wait_for_two_looks(addr: SocketAddr) {
@@ -10670,6 +10854,9 @@ mod way_tests {
             fn wanted(&self, body: &[u8]) -> Result<String, String> {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 v["model"].as_str().filter(|m| *m == "one:8b:linnet").map(str::to_string).ok_or_else(|| "none of the list".into())
+            }
+            fn bytes(&self, _name: &str) -> Option<u64> {
+                None
             }
         }
         // (a stand-in for the service: the proof of its role)

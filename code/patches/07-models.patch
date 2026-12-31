@@ -24,7 +24,7 @@ index 8acf6cff..d1d652e4 100644
    DynamicProviderPlugin,
    ConfigObservers.websearch,
 diff --git a/packages/tui/src/component/dialog-model.tsx b/packages/tui/src/component/dialog-model.tsx
-index 2d862c7c..473d5437 100644
+index 2d862c7c..ef5ebf2b 100644
 --- a/packages/tui/src/component/dialog-model.tsx
 +++ b/packages/tui/src/component/dialog-model.tsx
 @@ -1,10 +1,9 @@
@@ -98,7 +98,7 @@ index 2d862c7c..473d5437 100644
 +    dialog.replace(() => (
 +      <DialogGlydMore
 +        model={one}
-+        onYes={() => dialog.replace(() => <DialogGlydPull at={at} onHere={() => loaded(at, one.id)} />)}
++        onYes={() => dialog.replace(() => <DialogGlydPull at={{ ...at, bytes: one.bytes }} onHere={() => loaded(at, one.id)} />)}
 +      />
 +    ))
 +  }

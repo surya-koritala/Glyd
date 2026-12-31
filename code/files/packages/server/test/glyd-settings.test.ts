@@ -33,11 +33,11 @@ test("the server's own page alone asks for Glyd's settings", async () => {
 
 test("the page's download is one at a time, goes on by itself and says how far it is", async () => {
   const one = { id: "qwen4:35b-a3b:wren", repo: "Qwen/Qwen4-35B-A3B", released: "2026-11-01", bytes: 19_500_000_000, into: "~/models", takes: "9 minutes", runs: "on the graphics card" }
-  const begun: { model: string; signal: AbortSignal; shown: (here: number, all: number) => void; end: (said?: { trouble: string }) => void }[] = []
+  const begun: { model: string; bytes: number; signal: AbortSignal; shown: (here: number, all: number) => void; end: (said?: { trouble: string }) => void }[] = []
   const from = {
     more: async () => ({ looking: false, models: [one] }),
-    pull: (at: { model: string }, signal: AbortSignal, shown: (here: number, all: number) => void) =>
-      new Promise<{ trouble: string } | undefined>((end) => void begun.push({ model: at.model, signal, shown, end })),
+    download: (at: { model: string; bytes: number }, signal: AbortSignal, shown: (here: number, all: number) => void) =>
+      new Promise<{ trouble: string } | undefined>((end) => void begun.push({ model: at.model, bytes: at.bytes, signal, shown, end })),
   }
   const answered = GlydSettings.downloads(() => ({ base: "http://127.0.0.1:8000", key: "k" }), from)
   // (each answer is JSON as it is: the server sends no other)
@@ -47,6 +47,8 @@ test("the page's download is one at a time, goes on by itself and says how far i
     return answer
   }
   const listed = async () => ((await download("more", {})) as any).said
+  // (nothing is said yes to that the page has not shown)
+  expect(await download("pull", { model: one.id })).toEqual({ trouble: `${one.id} was not shown here: look at the list first.` })
   expect(await listed()).toMatchObject({ looking: false, models: [{ id: one.id, size: "19.5 GB", about: expect.stringContaining("19.5 GB to download into ~/models, which takes about 9 minutes.") }] })
   expect(begun).toHaveLength(0)
   await download("pull", { model: one.id })
@@ -59,8 +61,9 @@ test("the page's download is one at a time, goes on by itself and says how far i
   await download("pull", { stop: true })
   expect([begun[0]!.signal.aborted, (await listed()).download.state]).toEqual([true, "stopped"])
   begun[0]!.end({ trouble: "aborted" })
-  // (it goes on, and what stands in the way is said)
+  // (it goes on, as a download of what was shown again, and what stands in the way is said)
   await download("pull", { model: one.id })
+  expect(begun.map((each) => [each.model, each.bytes])).toEqual([[one.id, one.bytes], [one.id, one.bytes]])
   begun[1]!.end({ trouble: "the disk is full" })
   await Bun.sleep(1)
   expect((await listed()).download).toMatchObject({ state: "failed", trouble: "the disk is full" })

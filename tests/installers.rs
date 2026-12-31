@@ -796,3 +796,60 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     assert_eq!(run(&[("GLYD_ENGINE", "rocm")]), "die: --engine=rocm: one of gpu, cpu or none.");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The sum that a release holds Glyd Code's page to (code/page.sh) is of the files in the packed page: the same whoever packed it and in what order, and another one where a file is
+/// more or less, has another name or another byte. What is no plain file is refused.
+#[cfg(unix)]
+#[test]
+fn the_sum_of_glyd_codes_page_is_of_the_files_in_it() {
+    let at = std::env::temp_dir().join(format!("glyd-page-sum-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&at);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("code/page.sh");
+    // (`made`: what is done with the folder before it is packed; `pack`: tar's own words)
+    let of = |name: &str, pack: &[&str], made: &dyn Fn(&std::path::Path)| {
+        let page = at.join(name);
+        std::fs::create_dir_all(page.join("web/plugins")).unwrap();
+        for (file, text) in [("licences.json", "[]"), ("web/app.js", "one"), ("web/index.html", "two"), ("web/plugins/glyd.txt", "three")] {
+            std::fs::write(page.join(file), text).unwrap();
+        }
+        made(&page);
+        let packed = at.join(format!("{name}.tar.gz"));
+        assert!(std::process::Command::new("tar").arg("-czf").arg(&packed).arg("-C").arg(&page).args(pack).status().unwrap().success());
+        let out = std::process::Command::new("bash").arg(&script).arg("of").arg(&packed).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).trim().to_string())
+    };
+    let whole = ["licences.json", "web"];
+    let (ok, sum) = of("page", &whole, &|_| {});
+    assert!(ok && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()), "{sum}");
+    // (another order, other times and rights: another archive of the same files)
+    let again = of("again", &["web", "licences.json"], &|p| {
+        std::fs::write(p.join("web/app.js"), "one").unwrap();
+        std::fs::set_permissions(p.join("web/app.js"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    });
+    assert_eq!(again, (true, sum.clone()));
+    let others: [(&str, &dyn Fn(&std::path::Path)); 6] = [
+        ("more", &|p| std::fs::write(p.join("web/more.js"), "").unwrap()),
+        ("less", &|p| std::fs::remove_file(p.join("web/index.html")).unwrap()),
+        ("name", &|p| std::fs::rename(p.join("web/app.js"), p.join("web/App.js.txt")).unwrap()),
+        ("place", &|p| std::fs::rename(p.join("web/app.js"), p.join("web/plugins/app.js")).unwrap()),
+        ("byte", &|p| std::fs::write(p.join("web/app.js"), "onf").unwrap()),
+        ("swapped", &|p| {
+            std::fs::write(p.join("web/app.js"), "two").unwrap();
+            std::fs::write(p.join("web/index.html"), "one").unwrap();
+        }),
+    ];
+    let mut all = vec![sum];
+    for (name, made) in others {
+        let (ok, sum) = of(name, &whole, made);
+        assert!(ok && !all.contains(&sum), "{name}: {sum}");
+        all.push(sum);
+    }
+    for (name, made) in [
+        ("link", &(|p: &std::path::Path| std::os::unix::fs::symlink("app.js", p.join("web/link.js")).unwrap()) as &dyn Fn(&std::path::Path)),
+        ("lines", &|p| std::fs::write(p.join("web/two\nlines.js"), "").unwrap()),
+    ] {
+        let (ok, why) = of(name, &whole, made);
+        assert!(!ok && why.contains("no plain file"), "{name}: {why}");
+    }
+    let _ = std::fs::remove_dir_all(&at);
+}

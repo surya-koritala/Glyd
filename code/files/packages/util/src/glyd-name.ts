@@ -47,4 +47,7 @@ export function plainly(models: readonly { readonly id: string; readonly level?:
   return new Map(names.map(([id, name]) => [id, often.get(name)!.length > 1 ? `${name} (${id})` : name] as const))
 }
 
+/** How much a model thinks, as it stands beside its name, where a bare "medium" reads like a size. (`thinks_label` in the page's model/mod.rs is the same.) */
+export const thinks = (variant: string) => (variant === "none" ? "thinking off" : variant === "thinking" ? "thinking on" : `thinks: ${variant}`)
+
 export * as GlydName from "./glyd-name.js"
