@@ -106,7 +106,6 @@ util	global roots > uses XDG overrides
 core	BifrostPlugin > connects from Bifrost's environment variables
 core	GithubCopilotPlugin > loads the account's model list for a COPILOT_GITHUB_TOKEN connection
 core	GithubCopilotPlugin > offers Auto at startup for a COPILOT_GITHUB_TOKEN connection
-core	Integration > projects credential and env connections
 core	KongPlugin > connects from the environment from the first request
 core	LMStudioPlugin > keeps sending the integration's env key after models load
 core	LiteLLMPlugin > discovers with LiteLLM's environment variables from the first request
@@ -174,7 +173,6 @@ server	enables media_blob by default on dev builds
 server	keeps media_blob off by default on latest builds
 
 # these fail without our patches too on the computer where they were tried (Linux x86-64)
-core	DatabaseMigration > declared schema has no ungenerated migrations
 core	Ripgrep > POSIX filenames > preserves leading and embedded backslashes in search results
 core	Ripgrep > cuts oversized line previews on whole characters
 core	Ripgrep > excludes protected directory trees from catch-all find results
