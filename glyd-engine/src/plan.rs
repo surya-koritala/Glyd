@@ -12258,6 +12258,8 @@ mod tests {
     /// take 2,048 tokens of a prompt in place of 512 (`PARTS`).
     /// Written anew 2026-12-29 for the plans cut over GPUs: the mixes' plain matrices are with the GPU of their layer, the tower's room is the first GPU's, and each end's
     /// matrices are with the stage that holds them (`sizing::Ends`).
+    /// Written anew 2026-12-31 for three served plans on the RTX 4080 SUPER that had one sequence as a run holds it, which a server's pools did not hold (`SeqRoom::copies`): Qwen3.5-9B's at penguin has the
+    /// copies of its states that fit, at the same context; GLM-5.3-Flash's at penguin and hummingbird hold three of the four users.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
