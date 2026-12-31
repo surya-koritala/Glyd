@@ -2591,6 +2591,10 @@ impl Pool {
         self.lock().entries.iter().map(|e| (e.spec.name.clone(), e.spec.arg.clone())).collect()
     }
 
+    fn loaded_keys(&self) -> Vec<String> {
+        self.lock().entries.iter().map(|e| e.spec.arg.clone()).collect()
+    }
+
     pub fn loaded(&self) -> Vec<String> {
         self.lock().entries.iter().map(|e| e.spec.name.clone()).collect()
     }
@@ -4634,7 +4638,77 @@ pub(crate) struct Behind {
     again: Option<Again>,
     turn: Mutex<()>,
     /// The connection by which this window holds the background service, with that service's port (`held_for_a_window`). One that was started again is held again.
-    held: Option<(u16, Mutex<TcpStream>)>,
+    held: Mutex<Option<(u16, TcpStream)>>,
+    /// The port of the window's own service, for as long as that is what stands here, and how the window moves from it to the background service.
+    own: Option<(u16, Moves)>,
+    gate: Gate,
+    /// The downloads on their way: they end with the service that has them.
+    pulls: AtomicUsize,
+}
+
+/// Moves the model from the window's own service to the background service: the port and the hold of that one, where the model is there now. Err: why not, for the person; the window's own
+/// has it then. (Nothing: there is no background service to move to, and nothing to say of it.)
+pub(crate) type Moves = Box<dyn Fn() -> Result<(u16, TcpStream), String> + Send + Sync>;
+
+/// The requests for the model on their way: while it moves none begins, and it moves once those that had begun are answered.
+#[derive(Default)]
+struct Gate {
+    /// How many are on their way, and whether it is shut.
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Through it, once it is open: it counts for as long as what this gives is there.
+    fn enter(&self) -> Through<'_> {
+        let mut s = self.changed.wait_while(self.lock(), |s| s.1).unwrap_or_else(|e| e.into_inner());
+        s.0 += 1;
+        Through { gate: self, shuts: false }
+    }
+
+    /// It is shut for as long as what this gives is there, from when nobody is on the way any more.
+    fn shut(&self) -> Through<'_> {
+        let mut s = self.changed.wait_while(self.lock(), |s| s.1).unwrap_or_else(|e| e.into_inner());
+        s.1 = true;
+        drop(self.changed.wait_while(s, |s| s.0 > 0).unwrap_or_else(|e| e.into_inner()));
+        Through { gate: self, shuts: true }
+    }
+}
+
+/// One more, for as long as this is there.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn of(n: &'a AtomicUsize) -> Counted<'a> {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Counted(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct Through<'a> {
+    gate: &'a Gate,
+    shuts: bool,
+}
+
+impl Drop for Through<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.lock();
+        match self.shuts {
+            true => s.1 = false,
+            false => s.0 -= 1,
+        }
+        self.gate.changed.notify_all();
+    }
 }
 
 /// Starts a server, and says its port. Err: why there is none.
@@ -4646,12 +4720,37 @@ const BACK_SOON: Duration = Duration::from_secs(8);
 impl Behind {
     /// The one on `port`, and none in its place.
     pub(crate) fn at(port: u16) -> Arc<Behind> {
-        Arc::new(Behind { port: port.into(), again: None, turn: Mutex::default(), held: None })
+        Arc::new(Behind { port: port.into(), again: None, turn: Mutex::default(), held: Mutex::default(), own: None, gate: Gate::default(), pulls: 0.into() })
     }
 
     /// The one on `port`, or what `again` starts where that has ended. `held`: the connection by which the window holds it, where it is the background service.
     pub(crate) fn or(port: u16, held: Option<TcpStream>, again: Again) -> Arc<Behind> {
-        Arc::new(Behind { port: port.into(), again: Some(again), turn: Mutex::default(), held: held.map(|h| (port, Mutex::new(h))) })
+        let held = Mutex::new(held.map(|h| (port, h)));
+        Arc::new(Behind { port: port.into(), again: Some(again), turn: Mutex::default(), held, own: None, gate: Gate::default(), pulls: 0.into() })
+    }
+
+    /// The window's own on `port`, which it can move from (`Behind::over`); once it has, `again` starts another where the background service has ended.
+    pub(crate) fn own(port: u16, moves: Moves, again: Again) -> Arc<Behind> {
+        let (held, own) = (Mutex::default(), Some((port, moves)));
+        Arc::new(Behind { port: port.into(), again: Some(again), turn: Mutex::default(), held, own, gate: Gate::default(), pulls: 0.into() })
+    }
+
+    /// Over to the background service, which the person turned on from this window: the answers that are being written end where they began, and what is asked meanwhile waits. None: the
+    /// window is not on a service of its own. Err: why it stays there.
+    fn over(&self) -> Option<Result<(), String>> {
+        let (own, moves) = self.own.as_ref()?;
+        let _one = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.port() != *own {
+            return None;
+        }
+        if self.pulls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Some(Err("a model is still downloading".into()));
+        }
+        let _shut = self.gate.shut();
+        Some(moves().map(|(port, held)| {
+            *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((port, held));
+            self.port.store(port, std::sync::atomic::Ordering::SeqCst);
+        }))
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -4661,9 +4760,8 @@ impl Behind {
     /// `reach`, with the background service held by this window: before a request goes to it, for that loads the model as a window needs it.
     fn conn(&self, secret: &str, role: Role, key: Option<&str>) -> Result<(TcpStream, u16), String> {
         let (s, port) = self.reach(secret, role)?;
-        if let Some((_, held)) = self.held.as_ref().filter(|(p, _)| *p == port) {
-            let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
-            if closed(&held) {
+        if let Some((_, held)) = self.held.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|(p, _)| *p == port) {
+            if closed(held) {
                 // (a service that will not be held answers all the same)
                 if let Ok(new) = held_for_a_window(port, secret, key) {
                     *held = new;
@@ -4688,7 +4786,9 @@ impl Behind {
             NotSent::Unproved | NotSent::Closed | NotSent::Older => true,
             NotSent::Failed(_) => false,
         };
-        let Some(again) = self.again.as_ref().filter(|_| ended) else { return Err(words(why, port)) };
+        // (the window's own service is no other's to replace: it ends with the window alone)
+        let own = self.own.as_ref().is_some_and(|(own, _)| *own == port);
+        let Some(again) = self.again.as_ref().filter(|_| ended && !own) else { return Err(words(why, port)) };
         let _one = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // (another request may have seen to it meanwhile)
         let until = Instant::now() + BACK_SOON;
@@ -4726,7 +4826,17 @@ struct Towards {
     own: Option<String>,
     more: Option<Arc<dyn More>>,
     screen: Option<Screen>,
+    /// The person has turned the background service on from this window, and that is not over yet.
+    turned_on: std::sync::atomic::AtomicBool,
+    /// The window goes over to it: what the service said of the mend, and once that is over how it came out.
+    moving: Mutex<Option<(serde_json::Value, Arc<Mutex<Option<Moved>>>)>>,
 }
+
+/// How `Behind::over` came out.
+type Moved = Option<Result<(), String>>;
+
+/// What the person reads while the window goes over.
+const GOES_OVER: &str = "Moving your model over. Glyd Code finishes the answer it's writing, then the model loads again";
 
 impl Way {
     /// (a server that stays where it is)
@@ -4754,7 +4864,17 @@ impl Way {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
         let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept, chosen: Mutex::default() });
-        let to = Arc::new(Towards { behind, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
+        let to = Arc::new(Towards {
+            behind,
+            role,
+            secret: secret.into(),
+            key: key.map(str::to_string),
+            own: Some(own.clone()),
+            more,
+            screen,
+            turned_on: false.into(),
+            moving: Mutex::default(),
+        });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
             match l.accept() {
@@ -4775,6 +4895,9 @@ impl Towards {
     /// A request of the screen's to the service's settings, signed here. A change is made to the state of the file that the person knows, and is known once it is made.
     fn saved_here(&self, client: &mut Stream, body: &[u8], kept: &crate::own_settings::Kept) {
         let mut v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if let Some(said) = self.how_far(&v) {
+            return respond(client, 200, "application/json", &said.to_string());
+        }
         if let Some(o) = v.as_object_mut() {
             o.insert("known".into(), kept.known_sum().into());
             o.insert("of".into(), kept.path().display().to_string().into());
@@ -4792,7 +4915,7 @@ impl Towards {
                 kept.changing(left)
             }
         });
-        let body = v.to_string();
+        let (body, asked) = (v.to_string(), v);
         let port = match self.behind.conn(&self.secret, self.role, self.key.as_deref()) {
             Ok((_, port)) => port,
             Err(why) => return error(client, 502, &why),
@@ -4803,6 +4926,10 @@ impl Towards {
         match said {
             Ok((code, text)) => {
                 let mut v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                if code == 200 && v["object"] == "glyd.mend" {
+                    self.goes_over(&asked, &mut v);
+                    return respond(client, 200, "application/json", &v.to_string());
+                }
                 if code != 200 || v["object"] != "glyd.settings.saved" {
                     return respond(client, code, "application/json", &text);
                 }
@@ -4813,6 +4940,53 @@ impl Towards {
             }
             Err(e) => error(client, 502, &format!("the model does not answer: {}", e.words("Glyd's server", port))),
         }
+    }
+
+    /// `said` is the service's answer to `asked`, a mend of the person's screen. Where that has turned the background service on, this window goes over to it: that begins here, the mend is
+    /// said to be at work until it is over (`how_far`), and nothing is asked twice.
+    fn goes_over(&self, asked: &serde_json::Value, said: &mut serde_json::Value) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let turns_on = asked["mend"] == "start" || asked["mend"] == "login" && asked["on"] == true;
+        if turns_on && !asked["yes"].is_null() && said["ask"] != true {
+            self.turned_on.store(true, SeqCst);
+        }
+        if said["running"] == true || !self.turned_on.swap(false, SeqCst) || said["done"] != true || self.behind.own.is_none() {
+            return;
+        }
+        let (out, behind) = (Arc::new(Mutex::new(None)), self.behind.clone());
+        let to = out.clone();
+        let goes = std::thread::Builder::new().name("over".into()).spawn(move || {
+            let how = behind.over();
+            *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(how);
+        });
+        if goes.is_ok() {
+            *self.moving.lock().unwrap_or_else(|e| e.into_inner()) = Some((said.clone(), out));
+            (said["running"], said["done"], said["words"]) = (true.into(), false.into(), serde_json::json!([GOES_OVER]));
+        }
+    }
+
+    /// How far the mend is, where that is this window's own to say: it goes over to the background service. None: it does not.
+    fn how_far(&self, asked: &serde_json::Value) -> Option<serde_json::Value> {
+        if asked["do"] != "mend" || !asked["mend"].is_null() {
+            return None;
+        }
+        let mut moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        let (said, out) = moving.as_ref()?;
+        let mut v = said.clone();
+        let Some(how) = out.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            (v["running"], v["done"], v["words"]) = (true.into(), false.into(), serde_json::json!([GOES_OVER]));
+            return Some(v);
+        };
+        let words = match how {
+            Some(Ok(())) => "Glyd Code uses it too now.".to_string(),
+            Some(Err(why)) if !why.is_empty() => format!("Glyd Code keeps its own copy of the model for now: {}.", why.trim_end_matches('.')),
+            _ => String::new(),
+        };
+        if let Some(l) = v["words"].as_array_mut().filter(|_| !words.is_empty()) {
+            l.push(words.into());
+        }
+        *moving = None;
+        Some(v)
     }
 
     /// One request from `client` and its answer, as it comes. The server is told at once where the client leaves.
@@ -4899,6 +5073,10 @@ impl Towards {
             req.body = body.to_string().into_bytes();
             signed = true;
         }
+        // (it waits where the model is moving, and the model does not move before this has its answer)
+        // (a download does not hold it back: with one on its way it does not move at all)
+        let pulls = (req.path == "/v1/glyd/pull").then(|| Counted::of(&self.behind.pulls));
+        let _through = pulls.is_none().then(|| self.behind.gate.enter());
         let (mut up, port) = match self.behind.conn(&self.secret, self.role, self.key.as_deref()) {
             Ok(up) => up,
             Err(why) => return error(&mut client, 502, &why),
@@ -9693,7 +9871,9 @@ pub(crate) mod tests {
         let (addr, sv) = live_service(&Fakes::new(), None, None, true);
         let port = addr.port();
         let join = || held_for_a_window(port, SECRET, None);
-        assert!(matches!(join(), Err(NotSent::Failed(why)) if why.contains("glyd code")), "a service that glyd code did not start has no windows");
+        // (the background service is held for its models alone: it has no windows that it ends with)
+        assert_eq!((http(addr, "POST", WINDOW, &[], "{}").0, http(addr, "GET", WINDOW, &[], "").0), (403, 404));
+        drop(join().unwrap());
         let ends = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let windows = crate::code::Windows::new(ends.clone());
         let _ = sv.windows.set(windows.clone());
@@ -11078,11 +11258,16 @@ mod way_tests {
 
     /// A service of the account that proves itself on `l`, from `begins` on, answers a request by its own `name`, and writes down whether each was signed for it.
     fn serves(l: TcpListener, name: &'static str, begins: Instant) -> Arc<Mutex<Vec<String>>> {
+        serves_when(l, name, begins, Arc::new(true.into()))
+    }
+
+    /// `serves`, with each answer once `go` says so.
+    fn serves_when(l: TcpListener, name: &'static str, begins: Instant, go: Arc<std::sync::atomic::AtomicBool>) -> Arc<Mutex<Vec<String>>> {
         let (port, asked) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(Vec::new())));
         let all = asked.clone();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
-                let all = all.clone();
+                let (all, go) = (all.clone(), go.clone());
                 std::thread::spawn(move || {
                     let mut s = Stream::Plain(s);
                     while let Ok(req) = read_request(&mut s, &crate::server::Times::default()) {
@@ -11098,6 +11283,9 @@ mod way_tests {
                         if req.path == WINDOW {
                             respond_kept(&mut s, 200, "application/json", "{\"held\":true}", true);
                             return until_closed(&mut s);
+                        }
+                        while !go.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                         return s.write_all(&[OK, name.as_bytes()].concat()).unwrap();
                     }
@@ -11178,6 +11366,67 @@ mod way_tests {
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with(WINDOW)).count(), 1, "{asked:?}");
         assert!(asked[0] == format!("{WINDOW} true false"), "{asked:?}");
+    }
+
+    /// A window goes over from its own service to the background one: what is on its way there ends there, what comes meanwhile waits and goes to the other, at the same address; it goes over
+    /// once, and with the hold of the new one.
+    #[test]
+    fn a_window_goes_over_between_two_answers() {
+        // (its own service answers a request once it is told to)
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old = l.local_addr().unwrap().port();
+        let slow = serves_when(l, "the old one", Instant::now(), go.clone());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let new = l.local_addr().unwrap().port();
+        let asked = serves(l, "the new one", Instant::now());
+        let (moves, done) = (Arc::new(AtomicUsize::new(0)), slow.clone());
+        let n = moves.clone();
+        let behind = Behind::own(
+            old,
+            Box::new(move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(done.lock().unwrap().len(), 1, "the answer that was on its way has ended, and none has begun since");
+                held_for_a_window(new, "mine", None).map(|h| (new, h)).map_err(|e| e.words("it", new))
+            }),
+            Box::new(|| panic!("another one was started")),
+        );
+        let way = Way::to(behind.clone(), Role::Service, "mine", None, None, None).unwrap();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| text_of(ask(&way, &way.key, b"words")));
+            while slow.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let over = s.spawn(|| behind.over());
+            std::thread::sleep(Duration::from_millis(200));
+            let second = s.spawn(|| text_of(ask(&way, &way.key, b"words")));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!over.is_finished() && !second.is_finished() && moves.load(Ordering::SeqCst) == 0, "it waits for the answer that is being written");
+            go.store(true, Ordering::SeqCst);
+            assert!(first.join().unwrap().ends_with("the old one"));
+            assert_eq!(over.join().unwrap(), Some(Ok(())));
+            assert!(second.join().unwrap().ends_with("the new one"));
+        });
+        assert_eq!((behind.port(), behind.over(), moves.load(Ordering::SeqCst)), (new, None, 1));
+        assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with(WINDOW)).count(), 1);
+    }
+
+    /// Where the model cannot move the window goes on with its own service, and nothing stays shut. With a download on its way it does not try.
+    #[test]
+    fn a_window_that_cannot_go_over_stays_where_it_is() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        serves(l, "the old one", Instant::now());
+        let behind = Behind::own(port, Box::new(|| Err("no room for it there".into())), Box::new(|| panic!("another one was started")));
+        let way = Way::to(behind.clone(), Role::Service, "mine", None, None, None).unwrap();
+        assert_eq!(behind.over(), Some(Err("no room for it there".into())));
+        assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the old one"));
+        let one = Counted::of(&behind.pulls);
+        assert_eq!(behind.over(), Some(Err("a model is still downloading".into())));
+        drop(one);
+        assert_eq!(behind.over(), Some(Err("no room for it there".into())));
+        // (a window that is on the background service already has nowhere to go)
+        assert_eq!(Behind::at(port).over(), None);
     }
 
     /// Where no other can be started the person reads why.

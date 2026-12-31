@@ -190,6 +190,16 @@ fn runs(words: &[&str]) -> Does {
     Does::Runs(words.iter().map(|w| w.to_string()).collect())
 }
 
+/// What turning on the background service means for the window that does it, whose model took `secs` to load the last time (0: it is not known).
+fn goes_over(secs: f64) -> String {
+    let about = match secs {
+        s if s <= 0.0 => String::new(),
+        s if s < 100.0 => format!(", which takes about {} seconds", ((s / 5.0).ceil() * 5.0).max(5.0)),
+        s => format!(", which takes about {} minutes", (s / 60.0).ceil()),
+    };
+    format!("Glyd Code uses it too then, so there's only one copy of the model. The model loads once more for that{about}.")
+}
+
 /// How long ago, in words.
 fn ago(secs: u64) -> String {
     let (n, unit) = match secs {
@@ -626,7 +636,16 @@ impl Server {
     /// `{"do": "mend"}`: how far the last mend is; with `"mend"` what that one would do, and with that as `"yes"` it is done.
     pub(super) fn mend(&self, v: &Value) -> Result<Value, No> {
         let file = self.models().place.clone();
-        self.health().mend(v, file.as_deref())
+        let mut said = self.health().mend(v, file.as_deref())?;
+        // (a window of Glyd Code goes over to the background service that it turns on: `Towards::goes_over`)
+        let turns_on = v["mend"] == "start" || v["mend"] == "login" && v["on"] == true && said["shown"]["installed"] != true;
+        if self.models().agent && said["ask"] == true && turns_on {
+            let secs = self.pool.loaded_keys().iter().filter_map(|k| self.pool.last_load(k)).fold(0.0, f64::max);
+            if let Some(l) = said["words"].as_array_mut() {
+                l.push(goes_over(secs).into());
+            }
+        }
+        Ok(said)
     }
 
     /// `{"do": "logs"}`.
@@ -642,6 +661,14 @@ impl Server {
 mod tests {
     use super::super::tests::{live_with, Fakes, SECRET};
     use super::*;
+
+    #[test]
+    fn a_window_is_told_that_its_model_loads_once_more() {
+        assert!(goes_over(0.0).ends_with("loads once more for that."));
+        assert!(
+            goes_over(2.1).ends_with("about 5 seconds.") && goes_over(31.0).ends_with("about 35 seconds.") && goes_over(130.0).ends_with("about 3 minutes.")
+        );
+    }
 
     #[test]
     fn a_time_is_said_as_a_person_says_it() {

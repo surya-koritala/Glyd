@@ -920,11 +920,20 @@ pub(crate) fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest
 
 /// The model `name` loaded by the service on `port`, and what it says of itself then. `way`: how it is given a yes to the steps of a load (`the_way`).
 fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop> {
-    let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
     let moving = Moving::start(&format!("reading {name} into memory"));
-    let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
-    got.map_err(|why| if service::for_memory(&why) { Stop::Room(format!("{why}{}", the_way(&why, way)), 1) } else { Stop::Why(why) })?;
+    let up = quietly_loaded(asker, port, name).map_err(|e| match e {
+        Stop::Room(why, code) => Stop::Room(format!("{why}{}", the_way(&why, way)), code),
+        e => e,
+    });
     drop(moving);
+    up
+}
+
+/// `loaded_by` with nothing written on the terminal: a screen may be open there.
+fn quietly_loaded(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
+    let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
+    let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
+    got.map_err(|why| if service::for_memory(&why) { Stop::Room(why, 1) } else { Stop::Why(why) })?;
     let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER)?;
     match up_of(port, name, &info) {
         Some(up) if up.tools => Ok(up),
@@ -1585,6 +1594,51 @@ fn on_the_background(asker: &Asker, port: u16) -> Result<std::net::TcpStream, St
     let has = asker.ask(Role::Service, port, "/version", None, ANSWER)?;
     this_version(has["version"].as_str().unwrap_or("of another version"))?;
     service::held_for_a_window(port, &asker.secret, asker.key.as_deref()).map_err(|e| e.words("the background service", port))
+}
+
+/// The model of the window's own service on `port` (`own`) moved to the background service, which the person has turned on just now. That one is given a moment to be there; the own one lets go
+/// of the model before the other loads it, for there may be room for one alone, and ends once the other has it.
+fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Result<(u16, std::net::TcpStream), String> {
+    let to = service::port_of(&Args::from(vec!["service".to_string()]))?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while !service::running(to) {
+        if Instant::now() >= until {
+            // (it starts at the next login: there is nothing to move to)
+            return Err(String::new());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let held = on_the_background(asker, to)?;
+    let windows = asker.ask(Role::Service, port, service::WINDOW, None, ANSWER)?;
+    if windows["joined"].as_u64() > Some(0) {
+        return Err("another window of Glyd Code works on it. The next window you open uses the background service".into());
+    }
+    let list = asker.ask(Role::Service, port, "/v1/models", None, ANSWER)?;
+    let loaded = list["data"].as_array().into_iter().flatten().find(|m| m["status"] == "loaded").and_then(|m| m["id"].as_str()).map(str::to_string);
+    let said = |s: Stop| match s {
+        Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _) => w.lines().next().unwrap_or_default().to_string(),
+        Stop::CtrlC => "it was stopped".into(),
+    };
+    if let Some(name) = loaded {
+        let window = |port: u16| {
+            let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(&name)), None, ANSWER).ok()?;
+            info["limits"]["context_tokens"].as_u64()
+        };
+        let has = window(port);
+        asker.ask(Role::Service, port, "/v1/glyd/unload", Some(&json!({"all": true}).to_string()), LOAD)?;
+        let gets = quietly_loaded(asker, to, &name).map_err(said).and_then(|up| match has.is_some_and(|has| (up.window as u64) < has) {
+            true => Err(format!("there it would have a chat length of {} tokens only", crate::term::grouped(up.window))),
+            false => Ok(()),
+        });
+        if let Err(why) = gets {
+            // (whatever came of it there is let go of, and the own one has the model again before the next message asks for it)
+            let _ = asker.ask(Role::Service, to, "/v1/glyd/unload", Some(&json!({"model": name}).to_string()), LOAD);
+            let _ = quietly_loaded(asker, port, &name);
+            return Err(why);
+        }
+    }
+    drop(own.lock().unwrap_or_else(|e| e.into_inner()).take());
+    Ok((to, held))
 }
 
 /// A service of this window's own in place of one that has ended, where the next request waits for it: its models are loaded as they are asked for. It is kept in `at`, for as long as the
@@ -2391,7 +2445,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Some(up) => Ok(Ready { own: None, role: Role::Serve, up }),
         None => ready(&mut model, context, agent.ours, &asker, &services, &mut note),
     };
-    let Ready { mut own, role, up } = match got {
+    let Ready { own, role, up } = match got {
         Err(Stop::Room(why, code)) => {
             let mut says = |q: &str| {
                 eprint!("glyd: {q}");
@@ -2414,15 +2468,23 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Whose::Agent.remember(&m);
     }
     // (a service has a model once it is downloaded, a server of one model never has another)
-    // (a service that is not this command's own may end while the window is open: this window then goes on with one of its own)
+    // (a service that is not this command's own may end while the window is open: this window then goes on with one of its own. One of its own makes room for the background service where
+    // the person turns that on from here)
     let background = background.filter(|(_, port)| *port == up.port).map(|(held, _)| held);
+    let had = own.is_some();
+    let own = std::sync::Arc::new(std::sync::Mutex::new(own));
     let spare: std::sync::Arc<std::sync::Mutex<Option<Own>>> = Default::default();
-    let behind = match own.is_none() && role == Role::Service && agent.ours {
-        true => {
-            let (asker, spare) = (asker.clone(), spare.clone());
-            service::Behind::or(up.port, background, Box::new(move || in_its_place(&asker, &spare)))
+    let again: service::Again = {
+        let (asker, spare) = (asker.clone(), spare.clone());
+        Box::new(move || in_its_place(&asker, &spare))
+    };
+    let behind = match (agent.ours && role == Role::Service, had) {
+        (true, false) => service::Behind::or(up.port, background, again),
+        (true, true) if shares => {
+            let (asker, own, port) = (asker.clone(), own.clone(), up.port);
+            service::Behind::own(up.port, Box::new(move || moved(&asker, port, &own)), again)
         }
-        false => service::Behind::at(up.port),
+        _ => service::Behind::at(up.port),
     };
     let more = (role == Role::Service && agent.ours).then(|| {
         std::sync::Arc::new(more::Downloads::new(asker.clone(), behind.clone(), crate::hub::hub_cache(), service::state_dir().join("more.kept")))
@@ -2465,6 +2527,8 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     } else if window.as_ref().is_some_and(|(held, port)| up.port == *port && service::closed(held)) && !sig::ended() {
         note(format!("the model's server ended while {} was open; glyd code starts another", agent.name()));
     }
+    // (gone where the background service has its place)
+    let mut own = own.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(o) = own.as_mut().filter(|_| !sig::ended()) {
         if !o.alive() {
             note(format!("the model's server ended while {} was open; its log: {}", agent.name(), crate::os::tilde(&o.log)));
