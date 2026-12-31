@@ -50,7 +50,22 @@ impl Status {
     }
 }
 
-/// One thing checked: its place in the failure matrix (`id`), the label of its line, what was found, and where it failed or is worth a note, the one line that fixes it.
+/// What Glyd can do itself about a check, where a person asks for it on the screen of Glyd Code (src/service/health.rs), each with what it is about.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "name", rename_all = "lowercase")]
+pub enum Mend {
+    /// The background service, which is set up, started.
+    Start,
+    /// The package of GPU kernels that this GPU takes, fetched.
+    Kernels { package: &'static str, bytes: u64 },
+    /// Downloads that were cut off, taken away or gone on with.
+    Downloads,
+    /// The release that is downloaded already, put in place.
+    Install { version: String },
+}
+
+/// One thing checked: its place in the failure matrix (`id`), the label of its line, what was found, and where it failed or is worth a note, the one line that fixes it and
+/// what of that Glyd can do itself. Its name for a person and what is wrong in a sentence of theirs are `plain`'s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Check {
     pub id: &'static str,
@@ -58,11 +73,109 @@ pub struct Check {
     pub status: Status,
     pub found: String,
     pub fix: Option<String>,
+    pub mend: Option<Mend>,
+    /// It asks something of a person: a failure, or a note of `ASKS`. The other notes are worth knowing.
+    pub asks: bool,
 }
 
+/// The notes that a person should look at, beside the failures: a model may not run or load, room is short, or something waits for them.
+const ASKS: &[&str] = &["gpu", "commit", "plan", "cache", "models", "unfinished", "service", "update"];
+
 fn check(id: &'static str, label: &'static str, status: Status, found: impl Into<String>, fix: Option<&str>) -> Check {
-    Check { id, label, status, found: found.into(), fix: fix.map(str::to_string) }
+    let asks = status == Status::Fail || status == Status::Note && ASKS.contains(&id);
+    Check { id, label, status, found: found.into(), fix: fix.map(str::to_string), mend: None, asks }
 }
+
+impl Check {
+    fn mended_by(self, mend: Option<Mend>) -> Check {
+        Check { mend, ..self }
+    }
+
+    /// A note that asks nothing of anybody here.
+    fn informs(self) -> Check {
+        Check { asks: false, ..self }
+    }
+
+    /// The check as a screen shows it and as `--json` says it.
+    pub fn json(&self) -> serde_json::Value {
+        let (title, wrong, todo) = plain(self.id);
+        let wrong = (self.asks && !wrong.is_empty()).then_some(wrong);
+        let todo = (wrong.is_some() && self.mend.is_none() && !todo.is_empty()).then_some(todo);
+        serde_json::json!({
+            "id": self.id, "label": self.label, "title": title, "status": self.status.word(), "asks": self.asks, "wrong": wrong, "todo": todo, "found": self.found, "fix": self.fix, "mend": self.mend,
+        })
+    }
+}
+
+/// What a check is called for a person who has not read the page of it (docs/doctor.md), what is wrong where it asks something of them, and what they can do where Glyd cannot
+/// do it for them (`Mend`). (The words of a line that is always fine
+/// or that only informs are none.)
+pub fn plain(id: &str) -> (&'static str, &'static str, &'static str) {
+    PLAIN.iter().find(|p| p.0 == id).map_or(("", "", ""), |p| (p.1, p.2, p.3))
+}
+
+const PLAIN: &[(&str, &str, &str, &str)] = &[
+    ("system", "This computer", "", ""),
+    ("cpu", "Processor", "", ""),
+    (
+        "gpu",
+        "Graphics card",
+        "Glyd can't find a graphics card it can use.",
+        "Install the latest driver for your graphics card, restart your computer, and check again. Until then, models run on the processor, which is slow.",
+    ),
+    ("gpu-age", "Age of the graphics card", "This graphics card is too old for Glyd.", "To be fast, Glyd needs an NVIDIA RTX 20 series card or newer."),
+    ("driver", "Graphics card driver", "The driver is too old for Glyd.", "Update your graphics card driver, restart your computer, and check again."),
+    (
+        "kernels",
+        "Glyd's files for the graphics card",
+        "The files Glyd needs for this graphics card are missing.",
+        "This version of Glyd has no files for this card. Update Glyd and check again.",
+    ),
+    ("wddm", "Windows and the graphics card", "", ""),
+    ("gpus", "Several graphics cards", "", ""),
+    ("layout", "How weights are packed", "", ""),
+    ("gpu-library", "Graphics card library", "The library you set for it doesn't load.", "Remove the GLYD_GPU_LIB setting and restart Glyd."),
+    ("cublas", "NVIDIA's cuBLAS", "", ""),
+    ("backend-cuda", "NVIDIA cards", "", ""),
+    ("backend-rocm", "AMD cards", "", ""),
+    ("backend-metal", "Apple's graphics", "", ""),
+    ("backend-cpu", "Without a graphics card", "", ""),
+    (
+        "machine",
+        "Kind of computer",
+        "Glyd doesn't run on this kind of graphics card or processor.",
+        "Glyd runs on NVIDIA cards, on a Mac's built-in graphics, and, as a preview, on AMD cards.",
+    ),
+    ("budget", "Room on the graphics card", "", ""),
+    ("shared-memory", "One memory for the card and the computer", "", ""),
+    ("ram", "Memory", "", ""),
+    (
+        "commit",
+        "Windows virtual memory",
+        "Windows may run out of memory while a large model loads.",
+        "Let Windows manage the paging file size (Advanced system settings, Performance, Advanced, Virtual memory).",
+    ),
+    ("memlock", "Memory that may be held in place", "", ""),
+    ("topology", "Connections of the cards", "", ""),
+    ("plan", "Room for a small model", "Even a small model doesn't fit.", "Close other apps that use the graphics card, or choose a smaller model."),
+    ("cache", "Disk space for prepared models", "The disk is almost full.", "Free up some space. You can remove models you don't use under Your models."),
+    ("models", "Disk space for downloads", "The disk is almost full.", "Free up some space. You can remove models you don't use under Your models."),
+    ("cached", "Models on this computer", "", ""),
+    ("unfinished", "Unfinished downloads", "They're taking up space on your disk.", ""),
+    ("hub-token", "Hugging Face account", "", ""),
+    (
+        "hub",
+        "Hugging Face",
+        "Glyd can't reach it, so nothing can be downloaded.",
+        "Check your internet connection. The models you already have work without it.",
+    ),
+    ("proxy", "Proxy", "The address set for it isn't a proxy's address.", "Remove the proxy setting, or give it an address like http://NAME:PORT."),
+    ("certificates", "Certificates", "A certificate file you set can't be used.", "Remove that setting, or point it to a file that exists."),
+    ("service", "Background service", "It's set up but not running.", ""),
+    ("service-port", "Port of the background service", "", ""),
+    ("server-port", "Port of a model's server", "", ""),
+    ("update", "Version of Glyd", "A new version is downloaded and ready to install.", ""),
+];
 
 /// A folder and the disk space free where it is (or would be).
 #[derive(Clone, Debug)]
@@ -111,6 +224,17 @@ pub struct Listener {
     pub role: &'static str,
     /// None: free; Some(who): held (who: the program, where the system says).
     pub held_by: Option<String>,
+    /// What holds it is this account's own service.
+    pub ours: bool,
+}
+
+/// The background service of this account.
+#[derive(Clone, Debug)]
+pub struct Background {
+    pub port: u16,
+    pub running: bool,
+    /// Whether it starts at login; None: it is not installed.
+    pub login: Option<bool>,
 }
 
 /// A model in a cache and the bytes it takes there.
@@ -166,6 +290,13 @@ pub struct Facts {
     /// The packages of GPU kernels asked in processes of their own (`backend::Listed::doctor`): for each GPU whether one runs there, and what each is worth.
     /// Empty: no GPU, or a build with no packages to ask.
     pub kernels: Vec<(bool, String)>,
+    /// The package that `glyd backend fetch` would get for a GPU that no package here runs on: its name and its bytes.
+    pub to_fetch: Option<(&'static str, u64)>,
+    pub background: Background,
+    /// The downloads of models that are not whole (src/unfinished.rs).
+    pub unfinished: Vec<crate::unfinished::Part>,
+    /// A later release that is downloaded and waits beside this install.
+    pub staged: Option<String>,
 }
 
 fn dir_of(p: &Path) -> Dir {
@@ -236,6 +367,7 @@ fn listeners() -> Vec<Listener> {
                 port,
                 role,
                 held_by: (!free).then(|| crate::service::port_owner(port).unwrap_or_else(|| "a program the system does not name".to_string())),
+                ours: !free && role.starts_with("the service") && crate::service::verified(port),
             }
         })
         .collect()
@@ -270,8 +402,14 @@ impl Facts {
             }
         };
         let network = Network::probe(h.endpoint());
-        let kernels =
-            if gpus.as_ref().is_ok_and(|all| !all.is_empty()) { crate::backend::listed().map(|l| l.doctor()).unwrap_or_default() } else { Vec::new() };
+        let packages = gpus.as_ref().is_ok_and(|all| !all.is_empty()).then(crate::backend::listed).flatten();
+        let listeners = listeners();
+        let service = listeners.iter().find(|l| l.role.starts_with("the service"));
+        let background = Background {
+            port: service.map_or(crate::service::DEFAULT_PORT, |l| l.port),
+            running: service.is_some_and(|l| l.ours),
+            login: crate::service::at_login(),
+        };
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -288,7 +426,10 @@ impl Facts {
             hub_token: h.has_token(),
             hub: hub_state,
             network,
-            listeners: listeners(),
+            listeners,
+            unfinished: crate::unfinished::scan(&hub_dir, crate::service::now_secs()),
+            background,
+            staged: crate::update_check::staged(),
             hub_models,
             packed_models,
             hip: crate::vendor::amd(),
@@ -301,7 +442,8 @@ impl Facts {
             memlock: crate::os::lock_limit(),
             topology,
             apple: crate::runtime::metal::probe(),
-            kernels,
+            to_fetch: packages.as_ref().and_then(|l| l.to_fetch()).map(|m| (m.name, m.size)),
+            kernels: packages.map(|l| l.doctor()).unwrap_or_default(),
         }
     }
 
@@ -480,12 +622,15 @@ pub const LINES: &[&str] = &[
     "cache",
     "models",
     "cached",
+    "unfinished",
     "hub-token",
     "hub",
     "proxy",
     "certificates",
+    "service",
     "service-port",
     "server-port",
+    "update",
 ];
 
 /// Every check, in the order `doctor` says them.
@@ -533,7 +678,8 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             for (runs, found) in &f.kernels {
                 v.push(match runs {
                     true => check("kernels", "kernels", Status::Ok, found.clone(), None),
-                    false => check("kernels", "kernels", Status::Fail, found.clone(), Some(KERNELS_FIX)),
+                    false => check("kernels", "kernels", Status::Fail, found.clone(), Some(KERNELS_FIX))
+                        .mended_by(f.to_fetch.map(|(package, bytes)| Mend::Kernels { package, bytes })),
                 });
             }
             if f.wddm {
@@ -568,13 +714,14 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             }
             None => {
                 let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
-                v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+                let c = check("gpu", "GPU", Status::Note, found, Some(fix));
+                v.push(if f.os == "macos" { c.informs() } else { c })
             }
         },
         // (a Mac's is no failure: the CPU backend is what runs its models)
         _ if f.os == "macos" => {
             let (found, fix) = no_gpu_words(&f.os, String::new(), f.apple.as_ref(), f.ram.map(|r| r.0));
-            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)).informs())
         }
         _ => {
             let why = f.gpus.as_ref().err().cloned().unwrap_or_else(|| "the driver shows none".to_string());
@@ -725,6 +872,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     v.push(disk("models", "models", &f.models, MATRIX[7].fix));
     let held = |v: &[Cached]| format!("{} models, {}", v.len(), gb(v.iter().map(|c| c.bytes).sum()));
     v.push(check("cached", "cached", Status::Ok, format!("{} in the Hub's cache, {} packed here", held(&f.hub_models), held(&f.packed_models)), None));
+    v.push(unfinished_check(&f.unfinished));
     v.push(if f.hub_token {
         check("hub-token", "Hub token", Status::Ok, "found", None)
     } else {
@@ -746,14 +894,57 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     } else {
         check("certificates", "certificates", Status::Fail, format!("{}; {}", f.network.ca_problems.join("; "), sources.join(", ")), Some(CA_FIX))
     });
+    v.push(match (&f.background, f.background.login) {
+        (b, login) if b.running => {
+            let login = match login {
+                Some(true) => ", starts at login",
+                Some(false) => ", does not start at login (glyd service login on)",
+                None => ", started by hand",
+            };
+            check("service", "service", Status::Ok, format!("running on port {}{login}", b.port), None)
+        }
+        (_, Some(_)) => check("service", "service", Status::Note, "installed, not running", Some("glyd service start")).mended_by(Some(Mend::Start)),
+        (_, None) => {
+            let found = "not installed: glyd run and glyd code start what they need; glyd service install keeps one for other programs, from login on";
+            check("service", "service", Status::Ok, found, None)
+        }
+    });
     for l in &f.listeners {
         let (id, fix) = if l.role.starts_with("the service") { ("service-port", MATRIX[11].fix) } else { ("server-port", MATRIX[12].fix) };
         v.push(match &l.held_by {
             None => check(id, "port", Status::Ok, format!("{} is free for {}", l.port, l.role), None),
+            Some(_) if l.ours => check(id, "port", Status::Ok, format!("{} is the running service's ({})", l.port, l.role), None),
             Some(who) => check(id, "port", Status::Note, format!("{} is in use by {who} ({})", l.port, l.role), Some(fix)),
         });
     }
+    v.push(match &f.staged {
+        Some(to) => check(
+            "update",
+            "update",
+            Status::Note,
+            format!("glyd {to} is downloaded and checked (this is {VERSION})"),
+            Some("glyd update puts it in place, in one step"),
+        )
+        .mended_by(Some(Mend::Install { version: to.clone() })),
+        None => check("update", "update", Status::Ok, format!("this is glyd {VERSION}; glyd update --check looks for a newer one"), None),
+    });
     v
+}
+
+/// The downloads that were cut off and that nobody goes on with: what they take, and how to go on with those that Glyd began.
+fn unfinished_check(all: &[crate::unfinished::Part]) -> Check {
+    let rest: Vec<&crate::unfinished::Part> = all.iter().filter(|p| !p.busy).collect();
+    if rest.is_empty() {
+        return check("unfinished", "cut off", Status::Ok, "no download was cut off and left", None);
+    }
+    let mut names: Vec<&str> = rest.iter().map(|p| p.model.as_str()).collect();
+    names.sort();
+    names.dedup();
+    let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
+    let found = format!("downloads that were cut off take {}: {}{more}", gb(rest.iter().map(|p| p.bytes).sum()), names[..names.len().min(3)].join(", "));
+    let on = rest.iter().find(|p| p.left.is_some()).map(|p| format!("glyd pull {} goes on with it; ", p.model)).unwrap_or_default();
+    let fix = format!("{on}Glyd Code shows each and takes away those you choose (/settings, Glyd, Health)");
+    check("unfinished", "cut off", Status::Note, found, Some(&fix)).mended_by(Some(Mend::Downloads))
 }
 
 /// Below this a limit of locked memory is worth a note: `--load-mode lock` would lock little of a host tier.
@@ -802,12 +993,7 @@ const SHORT_NOTES: &[&str] = &["gpu", "plan", "cache", "models"];
 /// check that asks something of the user (a failure, or one of `SHORT_NOTES`), and the verdict and the exit code of `text`. Where a note is among them, the verdict of
 /// a computer that has all a run needs says so beside it: in a few lines "Everything ... is here" would read as if it denied the note. A folder under `home` is said from `~`.
 pub fn short(f: &Facts, cs: &[Check], home: &str) -> (String, i32) {
-    // (a Mac's GPU line is a note that asks for nothing: the Apple GPU or the CPU backend runs the models)
-    let asks = |c: &Check| match c.status {
-        Status::Ok => false,
-        Status::Note => SHORT_NOTES.contains(&c.id) && !(c.id == "gpu" && f.os == "macos"),
-        Status::Fail => true,
-    };
+    let asks = |c: &Check| c.asks && (c.status == Status::Fail || SHORT_NOTES.contains(&c.id));
     let fine = |id: &str| !cs.iter().any(|c| c.id == id && asks(c));
     let mut s = String::new();
     let mut say = |label: &str, found: String| s += &format!("  {label:<14}{found}\n");
@@ -1036,7 +1222,7 @@ fn environment() -> Vec<(String, String)> {
 }
 
 /// The last `n` lines of the newest `count` files of the service's log folder: (name, lines).
-fn recent_logs(dir: &Path, count: usize, n: usize) -> Vec<(String, Vec<String>)> {
+pub(crate) fn recent_logs(dir: &Path, count: usize, n: usize) -> Vec<(String, Vec<String>)> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .map(|d| d.flatten().filter(|e| e.path().is_file()).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect())
         .unwrap_or_default();
@@ -1101,12 +1287,14 @@ pub fn bundle(
         "glyd_engine": VERSION,
         "os": f.os, "arch": f.arch, "kernel": f.kernel, "cpu": f.cpu, "threads": f.threads,
         "ok": !cs.iter().any(|c| c.status == Status::Fail),
-        "checks": cs.iter().map(|c| serde_json::json!({"id": c.id, "label": c.label, "status": c.status.word(), "found": c.found, "fix": c.fix})).collect::<Vec<_>>(),
+        "checks": cs.iter().map(Check::json).collect::<Vec<_>>(),
         "gpus": gpus,
         "gpu_error": f.gpus.as_ref().err(),
         "ram": f.ram.map(|(t, a)| serde_json::json!({"total_bytes": t, "available_bytes": a, "host_margin_bytes": plan::margin_of(Some(t), None)})),
         "memlock": {"limit_bytes": f.memlock.bytes, "set_by": f.memlock.what},
         "sample_plan": plan,
+        "background": {"port": f.background.port, "running": f.background.running, "installed": f.background.login.is_some(), "login": f.background.login},
+        "unfinished": f.unfinished,
         "listeners": f.listeners.iter().map(|l| serde_json::json!({"port": l.port, "role": l.role, "held_by": l.held_by})).collect::<Vec<_>>(),
         "models": {"hub": list(&f.hub_models), "packed": list(&f.packed_models)},
         "matrix": MATRIX.iter().map(|x| serde_json::json!({"class": x.class, "check": x.check, "fix": x.fix})).collect::<Vec<_>>(),
@@ -1248,9 +1436,13 @@ mod tests {
             hub: HubState::Reachable("https://huggingface.co".into()),
             network: Network { proxy: Ok(None), ca: vec![("built in".into(), 140), ("the system's store".into(), 150)], ca_problems: vec![] },
             listeners: vec![
-                Listener { port: 11434, role: "the service (glyd service)", held_by: None },
-                Listener { port: 8000, role: "a server (glyd serve; the next free port up to 8020 where this is taken)", held_by: None },
+                Listener { port: 11434, role: "the service (glyd service)", held_by: None, ours: false },
+                Listener { port: 8000, role: "a server (glyd serve; the next free port up to 8020 where this is taken)", held_by: None, ours: false },
             ],
+            background: Background { port: 11434, running: false, login: None },
+            unfinished: vec![],
+            staged: None,
+            to_fetch: None,
             hub_models: vec![Cached { name: "google/gemma-4-12B-it".into(), bytes: 24 << 30 }],
             packed_models: vec![],
             hip: false,
@@ -1608,6 +1800,93 @@ mod tests {
         (f.kernel, f.cpu, f.threads) = (None, None, None);
         let cs = checks(&f);
         assert!(cs[..2].iter().all(|c| c.status == Status::Ok && c.found.contains("unknown") && c.fix.is_none()) && text(&cs).1 == 0, "{cs:#?}");
+    }
+
+    /// What a screen shows of the checks: every line has a name for a person, one that asks for something says in a sentence what is wrong, and one that is fine says nothing
+    /// of the kind. (`json` is what `--json` prints too.)
+    #[test]
+    fn every_check_has_a_name_for_a_person_and_says_what_is_wrong() {
+        for id in LINES {
+            assert!(!plain(id).0.is_empty(), "{id}: a name for a person in PLAIN");
+        }
+        assert_eq!(PLAIN.len(), LINES.len());
+        // (each that asks something of a person says what is wrong: the failures by the source, and the notes of ASKS)
+        let failing = ["gpu", "gpu-age", "driver", "kernels", "gpu-library", "machine", "hub", "proxy", "certificates"];
+        for id in failing.iter().chain(ASKS) {
+            assert!(plain(id).1.ends_with('.'), "{id}: what is wrong, a sentence, in PLAIN");
+            let mended = ["unfinished", "service", "update"].contains(id);
+            assert!(mended || plain(id).2.ends_with('.'), "{id}: what a person can do, a sentence, in PLAIN");
+        }
+        let src = include_str!("doctor.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        for piece in src.split("check(\"").skip(1) {
+            let id = piece.split('"').next().unwrap();
+            let call = &piece[..piece.find(");").unwrap_or(piece.len()).min(300)];
+            assert!(!call.contains("Status::Fail") || failing.contains(&id), "{id} can fail: say in PLAIN what is wrong, and name it here");
+        }
+        for (_, title, wrong, todo) in PLAIN {
+            for words in [title, wrong, todo] {
+                assert!(!words.contains('`') && !words.contains("glyd ") && !words.contains("--"), "{words}: no commands, a screen has buttons");
+            }
+        }
+        let mut f = healthy();
+        f.cache.free = Some(1 << 30);
+        // (cuBLAS is not here, and no token: worth knowing, and nothing is wrong)
+        (f.cublas, f.hub_token) = (None, false);
+        for c in checks(&f) {
+            let v = c.json();
+            assert_eq!([v["wrong"].is_string(), v["todo"].is_string(), v["asks"] == true], [c.id == "cache"; 3], "{v}");
+            assert_eq!((v["id"].as_str(), v["status"].as_str(), v["mend"].is_null()), (Some(c.id), Some(c.status.word()), true));
+        }
+        // no card is something to look at, but on a Mac, whose models run on its own graphics or its processor
+        (f.gpus, f.kernels) = (Ok(vec![]), vec![]);
+        assert!(get(&checks(&f), "gpu")[0].asks);
+        f.os = "macos".into();
+        assert!(!get(&checks(&f), "gpu")[0].asks);
+    }
+
+    /// What Glyd can mend itself is said with the check, and nothing else is.
+    #[test]
+    fn a_check_says_what_glyd_can_mend() {
+        let mend = |f: &Facts, id: &str| get(&checks(f), id)[0].json()["mend"].clone();
+        let part = |model: &str, left: Option<u64>, busy: bool| crate::unfinished::Part {
+            file: format!("models--{}/blobs/x.incomplete", model.replace('/', "--")),
+            model: model.into(),
+            bytes: 3_000_000_000,
+            written: 1,
+            left,
+            busy,
+        };
+        let mut f = healthy();
+        (f.kernels, f.to_fetch) = (vec![(false, "none that runs here: cuda13-ada 105 (not fetched)".into())], Some(("cuda13-ada", 21_000_000)));
+        assert_eq!(mend(&f, "kernels"), serde_json::json!({"name": "kernels", "package": "cuda13-ada", "bytes": 21_000_000}));
+        // (none of them is for this card: there is nothing to fetch)
+        f.to_fetch = None;
+        assert!(mend(&f, "kernels").is_null());
+        // the service: set up and not running can be started, not set up is fine, running is fine with its port held by it
+        f.background.login = Some(true);
+        assert_eq!((mend(&f, "service"), get(&checks(&f), "service")[0].status), (serde_json::json!({"name": "start"}), Status::Note));
+        f.background.running = true;
+        (f.listeners[0].held_by, f.listeners[0].ours) = (Some("glyd".into()), true);
+        let cs = checks(&f);
+        assert!(get(&cs, "service")[0].found.contains("starts at login") && get(&cs, "service")[0].status == Status::Ok);
+        assert_eq!((get(&cs, "service-port")[0].status, get(&cs, "service-port")[0].fix.clone()), (Status::Ok, None));
+        f.listeners[0].ours = false;
+        assert_eq!(get(&checks(&f), "service-port")[0].status, Status::Note);
+        // downloads that were cut off: those that somebody may be going on with are not counted
+        f.unfinished = vec![part("org/busy", None, true)];
+        assert_eq!((mend(&f, "unfinished"), get(&checks(&f), "unfinished")[0].status), (serde_json::Value::Null, Status::Ok));
+        f.unfinished.extend([part("org/theirs", None, false), part("org/ours", Some(9), false)]);
+        let c = get(&checks(&f), "unfinished")[0].clone();
+        assert_eq!(c.json()["mend"], serde_json::json!({"name": "downloads"}));
+        assert!(c.found.contains("6.0 GB: org/ours, org/theirs") && !c.found.contains("busy"), "{}", c.found);
+        assert!(c.fix.as_deref().unwrap().starts_with("glyd pull org/ours goes on with it"), "{c:?}");
+        // a release that waits
+        f.staged = Some("9.0.0".into());
+        assert_eq!(mend(&f, "update"), serde_json::json!({"name": "install", "version": "9.0.0"}));
+        // (none of these is what a run needs: the exit code stays)
+        f.kernels = healthy().kernels;
+        assert_eq!(text(&checks(&f)).1, 0);
     }
 
     /// #289: docs/doctor.md explains every line `doctor` can print. `LINES` names them: every id this file gives a check (read from the source, so a line no

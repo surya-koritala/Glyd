@@ -24,12 +24,17 @@ impl Server {
             let pin = spec.as_ref().is_some_and(|s| self.pool.pin_set(key).unwrap_or(s.own.pin));
             (self.pool.status(key).to_string(), pin)
         };
+        let begun = self.health.lock().unwrap_or_else(|e| e.into_inner()).begun();
+        let room = |l: &crate::models::Local| match begun.contains(&l.repo) {
+            true => format!("{} so far", size(l.bytes)),
+            false => size(l.bytes),
+        };
         let mut data: Vec<Value> = local
             .iter()
             .map(|l| {
                 let id = local_id(l);
                 let (status, pinned) = state(&id);
-                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": size(l.bytes), "status": status, "pinned": pinned})
+                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": room(l), "status": status, "pinned": pinned})
             })
             .collect();
         data.extend(self.variants().iter().map(|v| {
@@ -44,24 +49,23 @@ impl Server {
         let name = v["model"].as_str().unwrap_or("");
         let here = self.holdings();
         let Some(one) = here["data"].as_array().into_iter().flatten().find(|m| m["id"] == name) else {
-            return Err(settings::No::new(404, &format!("{name} is not on this computer.")));
+            return Err(settings::No::new(404, &format!("{name} isn't on this computer.")));
         };
         if v["yes"] != true {
             let words = match one["own"] == true {
                 true => {
-                    format!("{name} is a model of your own over {}, which stays. Its words and settings are gone then.", one["from"].as_str().unwrap_or(""))
+                    format!("{name} is your own version of {}, which stays. Its instructions and settings are deleted.", one["from"].as_str().unwrap_or(""))
                 }
-                false => format!(
-                    "{name} takes {}. Removed, that room is free again; to use it later it has to be downloaded again.",
-                    one["size"].as_str().unwrap_or("")
-                ),
+                false => {
+                    format!("Remove {name} and free up {}? To use it again later, you'll have to download it again.", size(one["bytes"].as_u64().unwrap_or(0)))
+                }
             };
-            return Ok(json!({"object": "glyd.removed", "words": words, "label": "Remove it"}));
+            return Ok(json!({"object": "glyd.removed", "words": words, "label": "Remove"}));
         }
         let gone = self.removed(name)?;
         let freed = gone["freed_bytes"].as_u64().unwrap_or(0);
         Ok(
-            json!({"object": "glyd.removed", "done": true, "words": if freed > 0 { format!("{name} is gone, and {} are free again.", size(freed)) } else { format!("{name} is gone.") }}),
+            json!({"object": "glyd.removed", "done": true, "words": if freed > 0 { format!("{name} is removed. That freed up {}.", size(freed)) } else { format!("{name} is removed.") }}),
         )
     }
 
@@ -70,35 +74,35 @@ impl Server {
         let name = v["model"].as_str().unwrap_or("");
         let spec = self.spec_now(&self.models(), name)?;
         if !self.pool.is_loaded(&spec.arg) {
-            return Ok(json!({"object": "glyd.unloaded", "words": format!("{name} is not in memory.")}));
+            return Ok(json!({"object": "glyd.unloaded", "words": format!("{name} isn't loaded.")}));
         }
         match self.pool.unload(Some(&spec.arg)) {
-            0 => Err(settings::No::new(409, &format!("{name} is answering now: it stays until that is done."))),
-            _ => Ok(json!({"object": "glyd.unloaded", "words": format!("{name} is out of memory. The next message to it loads it again.")})),
+            0 => Err(settings::No::new(409, &format!("{name} is answering right now. Try again when it's done."))),
+            _ => Ok(json!({"object": "glyd.unloaded", "words": format!("{name} is unloaded. The next message to it loads it again.")})),
         }
     }
 
     /// A model of the person's own: `name`, over the model `from`, with `system` (words it is told each time), `temperature` and `adapter` where they are given. One of that name
     /// is replaced only with `"yes": true`.
     pub(super) fn own_model(&self, v: &Value) -> Result<Value, settings::No> {
-        let dir = self.models().variants.clone().ok_or_else(|| "this Glyd keeps no models of your own".to_string())?;
+        let dir = self.models().variants.clone().ok_or_else(|| "This Glyd can't save models of your own.".to_string())?;
         let text = |k: &str| v[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let name = crate::variant::clean_name(&text("name").ok_or_else(|| "It needs a name.".to_string())?, &self.manifest)?;
-        let from = text("from").ok_or_else(|| "It needs a model that it is over.".to_string())?;
+        let from = text("from").ok_or_else(|| "Choose a model to base it on.".to_string())?;
         let mut x = crate::variant::Variant { name: name.clone(), from: from.clone(), system: text("system"), adapter: text("adapter"), ..Default::default() };
         if let Some(t) = text("temperature") {
-            let t: f64 = t.parse().ok().filter(|t| (0.0..=2.0).contains(t)).ok_or_else(|| format!("{t} is not a number from 0 to 2."))?;
+            let t: f64 = t.parse().ok().filter(|t| (0.0..=2.0).contains(t)).ok_or_else(|| format!("{t} isn't a number from 0 to 2."))?;
             x.set("temperature", &json!(t))?;
         }
         if v["yes"] != true && crate::variant::load_in(&dir, &name, &self.manifest).is_some() {
-            return Ok(json!({"object": "glyd.own", "words": format!("There is a model of your own by the name {name} already."), "label": "Replace it"}));
+            return Ok(json!({"object": "glyd.own", "words": format!("You already have a model of your own named {name}."), "label": "Replace"}));
         }
         // (over a model that is here: a message to it then loads it)
         Models { variants: None, ..(*self.models()).clone() }.spec(&from, &self.manifest, &(self.local)(), &ident)?;
         crate::variant::save_in(&dir, &x, &self.manifest)?;
         self.pool.unload(Some(&name));
         self.pool.events.emit("created", &name, &from, json!({}));
-        Ok(json!({"object": "glyd.own", "done": true, "model": name, "words": format!("{name} is made: choose it where you choose a model.")}))
+        Ok(json!({"object": "glyd.own", "done": true, "model": name, "words": format!("{name} is ready. You'll find it in the list of models.")}))
     }
 }
 
@@ -119,9 +123,9 @@ mod tests {
         assert!(ids().contains(&"helper".to_string()));
         // (another of that name is asked about)
         let again = made(json!({"name": "helper", "from": "a/x"})).unwrap();
-        assert!(again["done"].is_null() && again["label"] == "Replace it", "{again}");
+        assert!(again["done"].is_null() && again["label"] == "Replace", "{again}");
         for (bad, why) in
-            [(json!({"from": "a/x"}), "name"), (json!({"name": "h"}), "over"), (json!({"name": "h", "from": "a/x", "temperature": "9"}), "0 to 2")]
+            [(json!({"from": "a/x"}), "name"), (json!({"name": "h"}), "base it on"), (json!({"name": "h", "from": "a/x", "temperature": "9"}), "0 to 2")]
         {
             assert!(format!("{:?}", made(bad).unwrap_err()).contains(why), "{why}");
         }

@@ -9,7 +9,8 @@ import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { where } from "../util/glyd"
-import { answer, changed, defaults, fits, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
+import { answer, changed, defaults, fits, keeps, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
+import { DialogGlydHealth } from "./dialog-glyd-health"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { DialogGlydModels } from "./dialog-glyd-models"
 import { DialogGlydWays } from "./dialog-glyd-ways"
@@ -73,17 +74,18 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     const others = now.parts.filter((part) => !part.first && part.rows.length > 0)
     return [
       ...(now.try ? [{ title: now.try.title, value: "try", category: "Glyd", searchText: `${now.try.title}. ${now.try.text} best fastest speed tune`, footer: "open", detail: now.try.text }] : []),
-      { title: "Model", value: "model", category: "Glyd", searchText: "Model. Which model answers. The list ends with more that this computer runs, to download. download more get choose", footer: model.shown() || "none chosen", detail: "Which model answers. The list ends with more that this computer runs, to download." },
-      { title: "Your models", value: "models", category: "Glyd", searchText: "Your models. What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own. remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own." },
+      { title: "Model", value: "model", category: "Glyd", searchText: "Model. The model that answers you. The end of the list has more that run on this computer. download more get choose", footer: model.shown() || "none", detail: "The model that answers you. The end of the list has more that run on this computer." },
+      { title: "Your models", value: "models", category: "Glyd", searchText: "Your models. The models on this computer and the space they take. Load, keep, or remove one, find one by name, or make your own. remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "The models on this computer and the space they take. Load, keep, or remove one, find one by name, or make your own." },
+      { title: "Health", value: "health", category: "Glyd", searchText: "Health. Whether Glyd has everything it needs here. Also updates, starting when you log in, and the log. doctor check problem broken driver update upgrade version autostart log", footer: "open", detail: "Whether Glyd has everything it needs here. Also updates, starting when you log in, and the log." },
       ...first.flatMap((part) => part.rows.map((row) => one(row, "Glyd"))),
-      { title: "Show token speed", value: "speed", category: "Glyd", searchText: "Show token speed. How fast an answer is written: beside it while it comes, and under it once it is done. tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "How fast an answer is written: beside it while it comes, and under it once it is done." },
+      { title: "Show token speed", value: "speed", category: "Glyd", searchText: "Show token speed. Shows how fast each answer is written, while it's being written and after. On by default. tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "Shows how fast each answer is written, while it's being written and after. On by default." },
       ...(looked() === ""
         ? others.map((part) => {
             const set = part.rows.filter((row) => row.source !== "default").length
             return { title: part.title, value: `group ${part.id}`, category: all, searchText: "", footer: set ? `${set} changed` : "", detail: part.text ?? "" }
           })
         : others.flatMap((part) => part.rows.map((row) => one(row, part.title)))),
-      ...(now.back ? [{ title: now.back, value: "defaults", category: all, searchText: "reset default", footer: "", detail: "Says first what would change, and asks." }] : []),
+      ...(now.back ? [{ title: now.back, value: "defaults", category: all, searchText: "reset default", footer: "", detail: "Shows what would change first, and asks." }] : []),
     ]
   }
   const here = () => <DialogGlydSettings current="defaults" />
@@ -113,6 +115,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     if (value === "model") return dialog.replace(() => <DialogModel />)
     if (value === "models")
       return dialog.replace(() => <DialogGlydModels at={where(data.location.provider.list(location.ref)?.find((item) => item.id === "glyd")?.settings, "")} back={() => <DialogGlydSettings current="models" />} />)
+    if (value === "health") return dialog.replace(() => <DialogGlydHealth back={() => <DialogGlydSettings current="health" />} />)
     if (value === "defaults") return void back()
     if (value === "speed")
       return void config
@@ -131,7 +134,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
       when={settings()}
       fallback={
         <DialogLayout header={<DialogHeader title="Glyd" />}>
-          <Show when={said()} fallback={<Spinner>Glyd is asked for its settings</Spinner>}>
+          <Show when={said()} fallback={<Spinner>Loading the settings</Spinner>}>
             {(now) => <text fg={theme.text.muted}>{"trouble" in now() ? (now() as { trouble: string }).trouble : ""}</text>}
           </Show>
         </DialogLayout>
@@ -142,7 +145,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
           <DialogSelect
             title="Glyd"
             searchInTitle
-            titlePlaceholder="Search Glyd's settings"
+            titlePlaceholder="Search Glyd settings"
             options={options(now())}
             onFilter={setLooked}
             focusTarget={props.current}
@@ -209,21 +212,21 @@ function DialogGlydSetting(props: { model: Model; row: Row; group?: string; type
       </text>
       <Show when={over(row, props.model.variant)}>{(said) => <text fg={theme.text.base} wrapMode="word">{said()}</text>}</Show>
       <text fg={theme.text.base} wrapMode="word">
-        {row.source === "default" ? `Now: ${row.shown}, the default.` : `Now: ${row.shown}. ${row.source}. The default: ${row.default}.`}
+        {row.source === "default" ? `Current: ${row.shown} (default).` : `Current: ${row.shown}. ${row.source}. Default: ${row.default}.`}
       </text>
       <Show when={!row.choices && !row.held}>
-        <text fg={theme.text.muted}>Leave it empty for the default.</text>
+        <text fg={theme.text.muted}>Leave it empty to use the default.</text>
       </Show>
-      <Show when={row.flag}>{(flag) => <text fg={theme.text.muted}>{`For commands: ${flag()}`}</text>}</Show>
+      <Show when={row.flag}>{(flag) => <text fg={theme.text.muted}>{`In commands: ${flag()}`}</text>}</Show>
       <Show when={room()}>{(said) => <text fg={theme.text.base}>{said()}</text>}</Show>
       <Show when={props.trouble}>{(why) => <text fg={theme.text.feedback.error.base} wrapMode="word">{why()}</text>}</Show>
       <Show when={busy()}>
-        <Spinner>Glyd works out whether it fits</Spinner>
+        <Spinner>Checking whether it fits</Spinner>
       </Show>
     </box>
   )
 
-  if (row.held) return <DialogGlydWays title={row.title} words={`${row.text}\n\nNow: ${row.shown}. ${row.held}`} ways={[]} onWay={() => {}} onNo={back} />
+  if (row.held) return <DialogGlydWays title={row.title} words={`${row.text}\n\nCurrent: ${row.shown}. ${row.held}`} ways={[]} onWay={() => {}} onNo={back} />
   if (!row.choices)
     return (
       <DialogPrompt
@@ -234,7 +237,7 @@ function DialogGlydSetting(props: { model: Model; row: Row; group?: string; type
         value={props.typed ?? row.value ?? ""}
         onConfirm={(value) => void change(value.trim() === "" ? null : value)}
         onCancel={back}
-        actions={row.changed ? [{ title: "back to the default", command: "glyd.default", onTrigger: () => void change(null) }] : []}
+        actions={row.changed ? [{ title: "reset to default", command: "glyd.default", onTrigger: () => void change(null) }] : []}
       />
     )
   return (
@@ -242,8 +245,8 @@ function DialogGlydSetting(props: { model: Model; row: Row; group?: string; type
       title={row.title}
       body={words}
       ways={[
-        ...row.choices.map((one) => ({ when: one.value, label: one.value === row.value ? `${one.label} (now)` : one.label })),
-        ...(row.changed ? [{ when: DEFAULT, label: `Back to the default: ${row.default}` }] : []),
+        ...row.choices.map((one) => ({ when: one.value, label: one.value === row.value ? `${one.label} (current)` : one.label })),
+        ...(row.changed ? [{ when: DEFAULT, label: `Reset to default: ${row.default}` }] : []),
       ]}
       onWay={(way) => void (way.when === row.value ? back() : change(way.when === DEFAULT ? null : way.when))}
       onNo={back}
@@ -258,7 +261,7 @@ function DialogGlydTryAsk(props: { model: Model; title: string; words: string })
     <DialogGlydWays
       title={props.title}
       words={props.words}
-      ways={[{ when: "try", label: "Try them" }]}
+      ways={[{ when: "try", label: "Start" }]}
       onWay={() => dialog.replace(() => <DialogGlydTry model={props.model} title={props.title} />)}
       onNo={() => dialog.replace(() => <DialogGlydSettings current="try" />)}
     />
@@ -318,15 +321,16 @@ function DialogGlydTry(props: { model: Model; title: string }) {
           words={trouble()}
           body={trouble() === undefined ? said : undefined}
           ways={state()?.choices ?? []}
+          no={keeps(state()?.choices ?? [])}
           onWay={(way) => void end(way.when)}
           onNo={() => (trouble() === undefined ? void end("stop") : back())}
         />
       }
     >
       <DialogLayout header={<DialogHeader title={props.title} />}>
-        <Spinner>Glyd tries the settings</Spinner>
+        <Spinner>Trying different settings</Spinner>
         {said()}
-        <text fg={theme.text.muted}>esc: stop, and change nothing</text>
+        <text fg={theme.text.muted}>esc: stop without changing anything</text>
       </DialogLayout>
     </Show>
   )

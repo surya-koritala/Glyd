@@ -283,6 +283,7 @@ pub mod tower_check;
 pub mod trace;
 pub mod tune;
 pub mod ui;
+pub mod unfinished;
 pub mod update_check;
 pub mod variant;
 pub mod vendor;

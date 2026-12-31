@@ -17,10 +17,10 @@ work=${GLYD_CODE_WORK:-$(dirname "$here")/target/glyd-code}
 
 sha() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
 of() (
-  at=$(mktemp -d)
+  at=$(mktemp -d) || exit 1
   trap 'cd / && chmod -R u+rwX "$at" && rm -rf "$at"' EXIT
-  tar -xzf "$1" -C "$at"
-  cd "$at"
+  tar -xzf "$1" -C "$at" || exit 1
+  cd "$at" || exit 1
   # (a link, or a name that would be two lines of the list, is none of the page's)
   odd=$(find . ! -type d \( ! -type f -o -name '*[[:cntrl:]]*' \) | head -1)
   [ -z "$odd" ] || { echo "glyd code: $1 has in it what is no plain file: $odd" >&2; exit 1; }

@@ -8,7 +8,7 @@ use crate::cmdtable::{self, Flag, Kind, Scope};
 use crate::config::{ident, Source};
 use serde_json::{json, Value};
 
-/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}`, and for a change `"key"`, `"value"` (null: back to the default) and, to
+/// The route. Its body: `{"do": "show" | "fits" | "check" | "save" | "load" | "unload" | "models" | "remove" | "own" | "defaults" | "try", "model": NAME}` (and `"health"`, `"mend"`, `"logs"`: health.rs), and for a change `"key"`, `"value"` (null: back to the default) and, to
 /// save, `"when"` (`Moment`).
 pub(crate) const PATH: &str = "/v1/glyd/settings";
 
@@ -28,13 +28,13 @@ enum Part {
 impl Part {
     /// The groups in their order, each with its title and what is in it.
     const GROUPS: &'static [(Part, &'static str, &'static str)] = &[
-        (Part::Answers, "Answers", "How the model writes, thinks and calls tools."),
-        (Part::Memory, "Memory and graphics cards", "What is held where, and for how long."),
-        (Part::People, "Several people at once", "How many are answered side by side, and who goes first."),
-        (Part::Media, "Pictures and sound", "What a question may carry."),
-        (Part::Network, "Network and safety", "Who can reach Glyd, and what they may do."),
-        (Part::Records, "Records and updates", "What Glyd writes down, and new versions."),
-        (Part::Programs, "For other programs", "What other programs see of Glyd."),
+        (Part::Answers, "Answers", "How the model writes, thinks, and uses tools."),
+        (Part::Memory, "Memory and graphics cards", "Where models are kept, and for how long."),
+        (Part::People, "Several people at once", "How many requests run at the same time, and who goes first."),
+        (Part::Media, "Images and audio", "Limits for the images and audio in a message."),
+        (Part::Network, "Network and security", "Who can connect to Glyd, and what they can do."),
+        (Part::Records, "Log and updates", "What Glyd writes to its log, and new versions."),
+        (Part::Programs, "Other apps", "How Glyd works with other apps."),
     ];
 
     fn id(self) -> String {
@@ -71,9 +71,9 @@ const fn typed(key: &'static str, part: Part, title: &'static str, entry: &'stat
 }
 
 /// How long a model stays whose time is `never`.
-const UNTIL_NEEDED: &str = "Until memory is needed";
+const UNTIL_NEEDED: &str = "Until the memory is needed";
 
-const A_TIME: &str = "a time such as 90s, 5m or 2h, or never";
+const A_TIME: &str = "a time such as 90s, 5m, or 2h, or never";
 
 const ROWS: &[Row] = &[
     // ---- the first screen
@@ -82,7 +82,7 @@ const ROWS: &[Row] = &[
         Part::Model,
         "Quality",
         &[],
-        "How close the answers are to the original model. Fewer bits take less memory and are often faster: go down where a model does not fit, up where it does with room to spare.",
+        "How close the answers are to the original model. Lower quality takes less memory and is often faster. Go lower if a model doesn't fit, higher if there's room to spare.",
     ).own(),
     typed(
         "context",
@@ -91,116 +91,116 @@ const ROWS: &[Row] = &[
         "a number of tokens",
         512.0,
         16_777_216.0,
-        "How much of the conversation the model can see, in tokens: 1,000 are about 750 words. More of it for large projects; it takes more memory.",
+        "How much of the chat the model can see at once, in tokens (1,000 tokens is about 750 words). Raise it for large projects. Longer chats take more memory.",
     ).own(),
     pick(
         "no_think",
         Part::Model,
         "Thinking",
-        &[("false", "As the model does"), ("true", "Off")],
-        "Whether the model thinks before it answers: better for hard questions, slower for easy ones. What you choose beside the model goes over it.",
+        &[("false", "Model's default"), ("true", "Off")],
+        "Whether the model thinks before it answers. Better for hard questions, slower for easy ones. What you pick next to the model's name overrides this.",
     ).own(),
     // ---- answers
     typed(
         "temperature",
         Part::Answers,
-        "How freely it writes",
+        "Creativity",
         "a number from 0 to 2",
         0.0,
         2.0,
-        "0 takes the likeliest word each time, 1 is as the model was trained. Lower for code and facts, higher for ideas.",
+        "0 always picks the most likely word; 1 is how the model was trained. Lower is better for code and facts, higher for ideas.",
     ).own(),
     typed(
         "reply_room",
         Part::Answers,
-        "Room for each answer",
+        "Answer length limit",
         "a number of tokens",
         256.0,
         16_777_216.0,
-        "The most tokens of one answer in Glyd Code. Its thinking counts as part of it.",
+        "The most tokens one answer in Glyd Code can use, including its thinking.",
     ),
-    typed("reasoning_budget", Part::Answers, "Thinking at most", "a number of tokens, 0 for none, -1 for no limit", -1.0, 16777216.0, "Ends the thinking of an answer at this many tokens. Set it where a model thinks too long before it writes."),
-    typed("reasoning_budget_message", Part::Answers, "Words that end the thinking", "a sentence, such as Let me answer now.", 0.0, 0.0, "What the model reads as its own words where the limit above ends its thinking. It helps some models to begin their answer."),
-    pick("no_draft", Part::Answers, "Guess ahead", &[("false", "On"), ("true", "Off")], "The model guesses a few words ahead and checks each one, which is often faster and never changes an answer's quality. Turn it off to compare.").own(),
-    pick("exact_replies", Part::Answers, "Exactly repeatable answers", ON, "The same question gets the same answer to the last bit, whoever else asks beside it. Prompts are read slower, and some models cannot."),
-    typed("top_p", Part::Answers, "Likeliest words by share", "a number from 0 to 1", 0.0, 1.0, "Only the likeliest words that make up this share are considered. Lower is more careful; leave it unless a model's maker says a number."),
-    typed("top_k", Part::Answers, "Likeliest words by count", "a number of words, 0 for all", 0.0, 1000000.0, "Only this many of the likeliest words are considered. Leave it unless a model's maker says a number."),
-    typed("min_p", Part::Answers, "Unlikely words", "a number from 0 to 1", 0.0, 1.0, "Leaves out words that are less likely than this share of the likeliest. A little, such as 0.05, helps where answers wander."),
-    typed("repetition_penalty", Part::Answers, "Against repetition", "a number, 1 for none", 0.0, 10.0, "Makes words that were used already less likely. Raise it a little, to 1.05 or 1.1, where a model repeats itself."),
-    typed("frequency_penalty", Part::Answers, "Against words used often", "a number from -2 to 2, 0 for none", -2.0, 2.0, "Makes a word less likely each time it is used. Leave it unless answers repeat the same words."),
-    typed("presence_penalty", Part::Answers, "Towards new subjects", "a number from -2 to 2, 0 for none", -2.0, 2.0, "Makes a word that was used once less likely. Leave it unless answers go round in circles."),
-    typed("samplers", Part::Answers, "Order of the steps that pick a word", "names with commas between them, or glyd, or llama.cpp", 0.0, 0.0, "The order in which the rules above are used. Leave it unless you copy the settings of another program."),
-    pick("tool_strict", Part::Answers, "Hold tool calls to their form", &[("off", "Off"), ("forced", "Where a tool is asked for by name"), ("function", "Every call's name"), ("all", "Every call, whole")], "How firmly the model is kept to what a tool takes. Raise it where a model often calls tools wrongly."),
-    typed("chat_template", Part::Answers, "Chat template", "a file", 0.0, 0.0, "The file that says how a conversation is written down for the model, in place of the model's own. Only where the model's own is wrong or missing."),
-    typed("chat_template_kwargs", Part::Answers, "Values for the chat template", "a JSON object, such as {\"enable_thinking\": false}", 0.0, 0.0, "Values that the chat template is given each time. Leave it unless the model's page names one."),
-    typed("reasoning_effort_map", Part::Answers, "What each thinking level means", "a JSON object, such as {\"xhigh\": \"high\"}", 0.0, 0.0, "What the model is told for a thinking level that it does not know itself. Leave it unless a program asks for such a level."),
+    typed("reasoning_budget", Part::Answers, "Thinking limit", "a number of tokens, 0 for none, -1 for no limit", -1.0, 16777216.0, "Stops the model's thinking after this many tokens. Use it if a model thinks too long before it answers."),
+    typed("reasoning_budget_message", Part::Answers, "Message when thinking is cut short", "a sentence, such as Let me answer now.", 0.0, 0.0, "What the model sees as its own words when the limit above stops its thinking. It helps some models start their answer."),
+    pick("no_draft", Part::Answers, "Guess ahead", &[("false", "On"), ("true", "Off")], "The model guesses a few words ahead and checks each guess. It's often faster and never lowers the quality. Turn it off to compare.").own(),
+    pick("exact_replies", Part::Answers, "Repeatable answers", ON, "The same question gets exactly the same answer, no matter who else is using the model. Prompts are read more slowly, and some models can't do it."),
+    typed("top_p", Part::Answers, "Likely words only, by share (top p)", "a number from 0 to 1", 0.0, 1.0, "Only considers the most likely words that together make up this share. Lower is more careful. Leave it alone unless the model's maker recommends a value."),
+    typed("top_k", Part::Answers, "Likely words only, by count (top k)", "a number of words, 0 for all", 0.0, 1000000.0, "Only considers this many of the most likely words. Leave it alone unless the model's maker recommends a value."),
+    typed("min_p", Part::Answers, "Skip unlikely words (min p)", "a number from 0 to 1", 0.0, 1.0, "Skips words that are less likely than this share of the most likely one. A small value such as 0.05 helps if answers wander."),
+    typed("repetition_penalty", Part::Answers, "Reduce repetition", "a number, 1 for none", 0.0, 10.0, "Makes words that were already used less likely. If a model repeats itself, try 1.05 or 1.1."),
+    typed("frequency_penalty", Part::Answers, "Avoid overused words", "a number from -2 to 2, 0 for none", -2.0, 2.0, "Makes a word less likely each time it's used. Leave it alone unless answers repeat the same words."),
+    typed("presence_penalty", Part::Answers, "Encourage new topics", "a number from -2 to 2, 0 for none", -2.0, 2.0, "Makes a word less likely once it has been used. Leave it alone unless answers go in circles."),
+    typed("samplers", Part::Answers, "Order of the word choice steps", "names separated by commas, or glyd, or llama.cpp", 0.0, 0.0, "The order the rules above are applied in. Leave it alone unless you're copying settings from another app."),
+    pick("tool_strict", Part::Answers, "Strict tool calls", &[("off", "Off"), ("forced", "When a specific tool is requested"), ("function", "Every call, tool name only"), ("all", "Every call, completely")], "How strictly the model has to follow a tool's format. Raise it if a model often gets tool calls wrong."),
+    typed("chat_template", Part::Answers, "Chat template", "a file", 0.0, 0.0, "A file that sets how a chat is formatted for the model, used instead of the model's own. Only needed if the model's own is wrong or missing."),
+    typed("chat_template_kwargs", Part::Answers, "Chat template options", "a JSON object, such as {\"enable_thinking\": false}", 0.0, 0.0, "Options passed to the chat template every time. Leave it alone unless the model's page mentions one."),
+    typed("reasoning_effort_map", Part::Answers, "Thinking levels", "a JSON object, such as {\"xhigh\": \"high\"}", 0.0, 0.0, "What to tell the model when an app asks for a thinking level the model doesn't know. Leave it alone unless an app does."),
     // ---- memory and graphics cards
     typed(
         "keep_alive",
         Part::Memory,
-        "This model stays loaded for",
+        "Keep this model loaded for",
         A_TIME,
         0.0,
         0.0,
-        "How long this model stays in memory after its last answer: 90s, 5m, 2h, or never to keep it until memory is needed. Longer where you come back to it often.",
+        "How long this model stays in memory after its last answer: 90s, 5m, 2h, or never to keep it until the memory is needed. Raise it if you come back to it often.",
     ).own(),
     typed(
         "keep_alive",
         Part::Memory,
-        "Idle models stay loaded for",
+        "Keep idle models loaded for",
         A_TIME,
         0.0,
         0.0,
-        "The same for each model that has no time of its own. Shorter frees the graphics card sooner, for games or other programs.",
+        "The same, for every model without its own setting. A shorter time frees up the graphics card sooner for games and other apps.",
     ),
-    pick("pin", Part::Memory, "Always loaded", ON, "Keeps this model in memory, even when it is idle or another model needs the room. For the one that you always use.").own(),
-    pick("load_on_startup", Part::Memory, "Ready when Glyd starts", ON, "Loads this model as soon as Glyd starts, so that the first answer does not wait for it. For the one that you always use.").own(),
+    pick("pin", Part::Memory, "Always keep loaded", ON, "Keeps this model in memory even when it's idle or another model needs the space. Good for the model you use most.").own(),
+    pick("load_on_startup", Part::Memory, "Load when Glyd starts", ON, "Loads this model as soon as Glyd starts, so your first answer doesn't have to wait for it. Good for the model you use most.").own(),
     typed(
         "max_loaded",
         Part::Memory,
-        "Models at once",
+        "Models loaded at once",
         "a number of models",
         1.0,
         64.0,
-        "How many models are held in memory side by side, where there is room. More where you go back and forth between models.",
+        "How many models can be in memory at the same time, if there's room. Raise it if you switch between models a lot.",
     ),
     typed(
         "model_folders",
         Part::Memory,
-        "Folders with models",
-        "folders, with commas between them",
+        "Model folders",
+        "folders, separated by commas",
         0.0,
         0.0,
-        "Folders of your own where models are looked for, beside Glyd's. Nothing in them is changed. Add one where you have models from another program.",
+        "Your own folders to look for models in, besides Glyd's. Nothing in them is changed. Add one if you have models from another app.",
     ),
-    pick("goal", Part::Memory, "What to aim for", &[("latency", "The fastest answers for one person"), ("throughput", "The most people at once"), ("max-context", "The longest chats")], "What Glyd picks the quality for, where you have chosen none."),
-    typed("devices", Part::Memory, "Graphics cards to use", "numbers with commas between them, such as 0,1", 0.0, 0.0, "Which graphics cards Glyd may use, numbered from 0. Set it where one of them is for something else."),
-    typed("host_memory", Part::Memory, "Computer memory for a large model", "a number of GiB", 0.0, 65536.0, "How much of the computer's own memory may hold parts of a model that the graphics card has no room for. Less where other programs need it."),
-    typed("host_margin", Part::Memory, "Computer memory left free", "a number of GiB", 0.0, 65536.0, "What Glyd leaves to other programs when a model uses the computer's own memory. More where the computer gets slow beside a large model."),
-    typed("models_memory_margin", Part::Memory, "Graphics memory left free", "a number of MiB", 0.0, 1048576.0, "What stays free on the graphics card beside a model. More where a game or a browser needs it."),
+    pick("goal", Part::Memory, "Optimize for", &[("latency", "Fastest answers for one person"), ("throughput", "Most people at once"), ("max-context", "Longest chats")], "What Glyd goes for when it picks the quality for you."),
+    typed("devices", Part::Memory, "Graphics cards to use", "numbers separated by commas, such as 0,1", 0.0, 0.0, "Which graphics cards Glyd can use, numbered from 0. Set this if one of them is for something else."),
+    typed("host_memory", Part::Memory, "System memory for large models", "a number of GiB", 0.0, 65536.0, "How much system memory (RAM) Glyd can use for the parts of a model that don't fit on the graphics card. Lower it if other apps need the memory."),
+    typed("host_margin", Part::Memory, "System memory to keep free", "a number of GiB", 0.0, 65536.0, "How much system memory Glyd leaves for other apps when a model uses it. Raise it if your computer gets slow while a large model is running."),
+    typed("models_memory_margin", Part::Memory, "Graphics memory to keep free", "a number of MiB", 0.0, 1048576.0, "How much of the graphics card's memory Glyd leaves free. Raise it if a game or your browser needs it."),
     typed(
         "kv_host_memory",
         Part::Memory,
-        "Memory for kept chats",
+        "Memory for recent chats",
         "a number of GiB, 0 for none",
         0.0,
         4096.0,
-        "The computer's memory that keeps conversations which had to leave the graphics card, so that they go on without being read again. \
-         Give it more if you go back and forth between long conversations.",
+        "System memory for chats that had to leave the graphics card, so they can continue without being read again. \
+         Raise it if you switch between long chats.",
     ),
     pick(
         "kv",
         Part::Memory,
         "Compress chat memory",
         &[("bf16", "Off"), ("lossless", "On")],
-        "Worth it with many people at once: keeps their chats in up to about a fifth less memory and loses nothing of them. \
-         The model does not draft while it is on.",
+        "Useful with many people at once: stores their chats in up to about a fifth less memory, with nothing lost. \
+         Guess ahead is off while this is on.",
     ),
-    typed("sleep_memory", Part::Memory, "Memory for sleeping models", "a number of GiB, 0 for none", 0.0, 65536.0, "Keeps the files of unloaded models in the computer's memory, so that they are back sooner. Set it where you have memory to spare."),
-    typed("sleep_idle_seconds", Part::Memory, "Free the graphics card when idle", "a number of seconds, -1 for never", -1.0, 31536000.0, "Gives the graphics card's memory back after this long without a question and takes it again at the next one. For a card that is shared with other work."),
-    pick("sleep_level", Part::Memory, "What is freed then", &[("1", "The memory of the chats"), ("2", "The model too")], "How much of the graphics card is given back when idle. The model too frees more, and the next answer begins later."),
-    pick("load_mode", Part::Memory, "How a model is read", &[("auto", "As Glyd sees fit"), ("mmap", "Through the system's file memory"), ("lock", "Kept locked in memory"), ("direct", "Straight from the disk"), ("stream", "From the internet as it loads")], "How a model comes from the disk into memory. Leave it unless loading is slow or fails."),
-    typed("kv_file_dir", Part::Memory, "Folder for saved chats", "a folder", 0.0, 0.0, "Where programs may save a conversation as the model holds it, to go on with it later without reading it again. Off without a folder."),
+    typed("sleep_memory", Part::Memory, "Memory for sleeping models", "a number of GiB, 0 for none", 0.0, 65536.0, "Keeps the files of unloaded models in system memory so they load again faster. Use it if you have memory to spare."),
+    typed("sleep_idle_seconds", Part::Memory, "Free the graphics card when idle", "a number of seconds, -1 for never", -1.0, 31536000.0, "Frees the graphics card's memory after this long without a message, and takes it back at the next one. Good for a card that also does other work."),
+    pick("sleep_level", Part::Memory, "What to free when idle", &[("1", "Chat memory"), ("2", "Chat memory and the model")], "How much of the graphics card's memory to free when idle. Freeing the model too gives back more, but the next answer takes longer to start."),
+    pick("load_mode", Part::Memory, "How models are loaded", &[("auto", "Automatic"), ("mmap", "Through the system's file cache"), ("lock", "Locked in memory"), ("direct", "Directly from the disk"), ("stream", "From the internet while loading")], "How a model gets from the disk into memory. Leave it alone unless loading is slow or fails."),
+    typed("kv_file_dir", Part::Memory, "Folder for saved chats", "a folder", 0.0, 0.0, "Where apps can save a chat the way the model holds it, to continue later without reading it again. Off if empty."),
     // ---- several people at once
     typed(
         "users",
@@ -209,46 +209,46 @@ const ROWS: &[Row] = &[
         "a number of requests",
         1.0,
         1024.0,
-        "How many answers the model writes side by side. More where others use this computer's model too; each takes memory.",
+        "How many answers the model can write at the same time. Raise it if other people use this model too. Each one takes memory.",
     ).own(),
     pick(
         "admission_order",
         Part::People,
         "Who goes first",
-        &[("fcfs", "Who asked first"), ("lpm", "Whose conversation is in memory already"), ("shortest-prefill-first", "Who has the least to read")],
-        "The order in which waiting requests begin. Leave it unless requests often wait.",
+        &[("fcfs", "Whoever asked first"), ("lpm", "Whoever's chat is already in memory"), ("shortest-prefill-first", "Whoever has the least to read")],
+        "The order waiting requests start in. Leave it alone unless requests often have to wait.",
     ),
     pick(
         "scheduling_policy",
         Part::People,
-        "Requests with a priority",
-        &[("fcfs", "Treated as all others"), ("priority", "Go first")],
-        "Whether a program may name a priority for its request. Leave it unless your programs do: Glyd Code names none.",
+        "Priority requests",
+        &[("fcfs", "Treated like all others"), ("priority", "Go first")],
+        "Whether an app can give its requests a priority. Leave it alone unless your apps do that. Glyd Code doesn't.",
     ),
-    typed("admission_aging", Part::People, "Nobody waits longer than", "a number of seconds", 0.0, 86400.0, "Whoever has waited this long goes before those that the order above puts first."),
-    typed("priority_scheduling_preemption_threshold", Part::People, "When a priority interrupts", "a number", 0.0, 1000000000.0, "With priorities on: an answer is paused for another whose priority is higher by more than this. Leave it unless your programs name priorities."),
-    typed("wait_cap", Part::People, "Next in line after", "a number of seconds", 0.0, 86400.0, "Whoever has waited this long is next, whatever the order or the priority."),
+    typed("admission_aging", Part::People, "Move ahead in line after", "a number of seconds", 0.0, 86400.0, "Anyone who has waited this long goes ahead of those the order above puts first."),
+    typed("priority_scheduling_preemption_threshold", Part::People, "When priority interrupts", "a number", 0.0, 1000000000.0, "With priorities on, an answer is paused for one whose priority is higher by more than this. Leave it alone unless your apps use priorities."),
+    typed("wait_cap", Part::People, "Next in line after", "a number of seconds", 0.0, 86400.0, "Anyone who has waited this long goes next, no matter the order or priority."),
     typed(
         "long_prefill_token_threshold",
         Part::People,
-        "Long prompts in parts",
+        "Split long prompts",
         "a number of tokens, 0 for no limit",
         0.0,
         16_777_216.0,
-        "The most of one prompt that is read in a step while another answer is written, so that a long prompt does not hold the others up. \
-         Leave it unless several people use this model at once.",
+        "The most of one prompt to read in a step while another answer is being written, so a long prompt doesn't hold up everyone else. \
+         Leave it alone unless several people use this model at once.",
     ),
     typed(
         "max_long_partial_prefills",
         Part::People,
-        "Long prompts side by side",
+        "Long prompts at once",
         "a number of prompts",
         1.0,
         1024.0,
-        "How many of the prompts above that limit are read at the same time; the next one waits, and shorter ones go ahead of it. \
-         Leave it unless you have set the limit above.",
+        "How many prompts over the limit above are read at the same time. The next one waits, and shorter ones go ahead of it. \
+         Leave it alone unless you've set the limit above.",
     ),
-    pick("long_prefill_token_threshold_adaptive", Part::People, "Share the reading evenly", ON, "With the limit on long prompts: prompts that are read side by side all move on alike. Leave it unless several long ones come together."),
+    pick("long_prefill_token_threshold_adaptive", Part::People, "Read long prompts evenly", ON, "With the long prompt limit set, prompts that are read at the same time all move along evenly. Leave it alone unless several long ones often come in together."),
     typed(
         "prefill_schedule_interval",
         Part::People,
@@ -256,69 +256,69 @@ const ROWS: &[Row] = &[
         "a number of steps, 1 for none",
         1.0,
         1024.0,
-        "While an answer is written, new prompts are read in one step of every so many: with 4 the words come more evenly, and a new answer begins later. \
-         Leave it unless answers stutter when someone else asks.",
+        "While an answer is being written, new prompts are only read in one of every so many steps. At 4, words come out more evenly, but new answers start later. \
+         Leave it alone unless answers stutter when someone else sends a message.",
     ),
-    typed("batch_wait_timeout_ms", Part::People, "Gather questions for", "a number of milliseconds, 0 for not at all", 0.0, 60000.0, "Waits this long for more questions and begins them together. Only for many people at once: alone, it only delays."),
-    typed("max_num_active_seqs", Part::People, "Answers at work at most", "a number of answers", 1.0, 1024.0, "Fewer answers at a time than the model has room for; the others wait. Leave it unless answers get too slow with many people."),
-    typed("first_token_target", Part::People, "Answers begin within", "a number of seconds", 0.0, 86400.0, "Turns new questions away where so many wait that an answer would begin later than this. For a server that others rely on."),
-    typed("max_queued_requests", Part::People, "Questions that may wait", "a number", 0.0, 1000000000.0, "The next one is told that the queue is full. For a server that others rely on."),
-    typed("max_queued_tokens", Part::People, "Text that may wait", "a number of tokens", 0.0, 1000000000000000.0, "The most text of waiting questions. The next one is told to come back later."),
-    typed("max_concurrent_requests", Part::People, "Questions at once at most", "a number", 0.0, 1000000000.0, "More than these are turned away at once and never wait. Leave it unless your programs try again by themselves."),
-    typed("max_in_flight", Part::People, "Open questions at most", "a number", 1.0, 1000000.0, "All questions that wait or are being answered. Leave it unless a program opens thousands."),
-    typed("max_queue", Part::People, "Waiting for a model at most", "a number", 0.0, 1000000000.0, "Questions that may wait until their model is loaded. The next one is turned away."),
-    typed("kv_free_floor", Part::People, "Keep some chat memory free", "a share from 0 to 1", 0.0, 1.0, "Turns new questions away while others wait and less than this share is free. For a server with many people."),
-    typed("waiting_timeout", Part::People, "Give up waiting after", "a number of seconds, 0 for never", 0.0, 31536000.0, "A question that has not begun by then is ended."),
-    typed("running_timeout", Part::People, "Longest answer", "a number of seconds, 0 for no limit", 0.0, 31536000.0, "An answer that takes longer is ended. Set it where a model sometimes does not stop."),
-    typed("busy_timeout", Part::People, "Start a stuck model again after", "a number of seconds, 0 for never", 0.0, 31536000.0, "A model that has been at one answer this long is ended and loaded again."),
+    typed("batch_wait_timeout_ms", Part::People, "Wait to group requests for", "a number of milliseconds, 0 for off", 0.0, 60000.0, "Waits this long for more requests and starts them together. Only useful with many people at once. On your own, it just adds a delay."),
+    typed("max_num_active_seqs", Part::People, "Most answers at once", "a number of answers", 1.0, 1024.0, "Writes fewer answers at a time than the model has room for; the rest wait. Leave it alone unless answers get too slow with many people."),
+    typed("first_token_target", Part::People, "Answers must start within", "a number of seconds", 0.0, 86400.0, "Turns new requests away when so many are waiting that an answer would start later than this. For a server other people rely on."),
+    typed("max_queued_requests", Part::People, "Requests allowed to wait", "a number", 0.0, 1000000000.0, "After that, the next one is told the line is full. For a server other people rely on."),
+    typed("max_queued_tokens", Part::People, "Text allowed to wait", "a number of tokens", 0.0, 1000000000000000.0, "The most text all waiting requests can add up to. The next one is told to try again later."),
+    typed("max_concurrent_requests", Part::People, "Most requests at once", "a number", 0.0, 1000000000.0, "Any more than this are turned away immediately instead of waiting. Leave it alone unless your apps try again on their own."),
+    typed("max_in_flight", Part::People, "Most open requests", "a number", 1.0, 1000000.0, "Everything that's waiting or being answered. Leave it alone unless an app opens thousands."),
+    typed("max_queue", Part::People, "Most requests waiting for a model", "a number", 0.0, 1000000000.0, "How many requests can wait for their model to load. The next one is turned away."),
+    typed("kv_free_floor", Part::People, "Keep some chat memory free", "a share from 0 to 1", 0.0, 1.0, "Turns new requests away while others are waiting and less than this share is free. For a server with many people."),
+    typed("waiting_timeout", Part::People, "Give up waiting after", "a number of seconds, 0 for never", 0.0, 31536000.0, "Cancels a request that hasn't started by then."),
+    typed("running_timeout", Part::People, "Time limit for an answer", "a number of seconds, 0 for no limit", 0.0, 31536000.0, "Stops an answer that takes longer than this. Use it if a model sometimes doesn't stop."),
+    typed("busy_timeout", Part::People, "Restart a stuck model after", "a number of seconds, 0 for never", 0.0, 31536000.0, "A model that has been on one answer this long is stopped and loaded again."),
     // ---- pictures and sound
-    typed("limit_mm_per_prompt", Part::Media, "Pictures and sounds in one question", "a JSON object, such as {\"image\": 4, \"audio\": 2}", 0.0, 0.0, "The most that one question may carry. Fewer where large ones fill the memory."),
-    typed("allowed_media_domains", Part::Media, "Sites that pictures may come from", "names with commas between them, such as example.org", 0.0, 0.0, "Where a program gives a picture's address, only these sites are asked. Empty: every public site."),
-    pick("media_allow_private_urls", Part::Media, "Pictures from your own network", ON, "Also fetches pictures from this computer and your network. Only where your programs keep pictures there.").asks("Every program that may ask Glyd can then reach the devices and pages of your own network through it."),
-    typed("image_fetch_timeout", Part::Media, "Give up fetching after", "a number of seconds", 1.0, 3600.0, "How long a picture's site may take. More on a slow connection."),
-    typed("max_image_fetch_size", Part::Media, "Largest picture", "a number of bytes", 1.0, 1000000000000000.0, "Larger ones are refused. 67,108,864 are 64 MiB."),
-    typed("media_memory", Part::Media, "Memory for opening pictures", "a number of bytes", 1.0, 1000000000000000.0, "What all pictures and sounds that are being opened may take together. Leave it unless large ones are refused."),
+    typed("limit_mm_per_prompt", Part::Media, "Images and audio clips per message", "a JSON object, such as {\"image\": 4, \"audio\": 2}", 0.0, 0.0, "The most one message can include. Lower it if large ones fill up the memory."),
+    typed("allowed_media_domains", Part::Media, "Sites images can come from", "names separated by commas, such as example.org", 0.0, 0.0, "When an app sends a link to an image, only these sites are used. Leave it empty for any public site."),
+    pick("media_allow_private_urls", Part::Media, "Images from your own network", ON, "Also gets images from this computer and your network. Only turn it on if your apps keep images there.").asks("Any app that can use Glyd can then reach the devices and pages on your own network through it."),
+    typed("image_fetch_timeout", Part::Media, "Give up on an image after", "a number of seconds", 1.0, 3600.0, "How long to wait for the site an image is on. Raise it on a slow connection."),
+    typed("max_image_fetch_size", Part::Media, "Largest image", "a number of bytes", 1.0, 1000000000000000.0, "Larger ones are rejected. 67,108,864 bytes is 64 MiB."),
+    typed("media_memory", Part::Media, "Memory for opening images", "a number of bytes", 1.0, 1000000000000000.0, "The most memory all images and audio being opened can use together. Leave it alone unless large ones are rejected."),
     // ---- network and safety
-    typed("port", Part::Network, "Port", "a number from 1 to 65,535", 1.0, 65535.0, "The number behind the address. Change it where another program has it already."),
-    typed("allowed_origins", Part::Network, "Web pages that may use Glyd", "addresses with commas between them, such as http://localhost:3000", 0.0, 0.0, "Pages in a browser whose scripts may ask Glyd. Add the one of your own web program.").asks("A page on this list can use your models from the browser of everybody who opens it."),
-    typed("allowed_hosts", Part::Network, "Names that Glyd answers to", "names with commas between them, such as glyd.home", 0.0, 0.0, "Names of this computer, beside its own, that other computers call it by. Add one where a proxy or a name of your network leads here.").asks("A name that somebody else controls could then lead a web page to Glyd."),
-    pick("allow_remote_manage", Part::Network, "Manage from another computer", ON, "Whether another computer of yours may download, load, unload and remove models here.").asks("Whoever has your account's secret can then change which models are here from another computer."),
-    pick("allow_unsigned_local", Part::Network, "Ollama's programs may manage models", ON, "Whether programs made for Ollama may download and remove models here, as they do with Ollama.").asks("Every program on this computer can then download and remove models without asking you."),
-    pick("allow_pull", Part::Network, "Programs may download models", ON, "Whether a program of yours may have Glyd download a model by its name.").asks("A download then begins without a question to you, and can take many GB."),
-    pick("metrics_no_auth", Part::Network, "Figures without a key", ON, "Whether a monitoring program may read counts and times without the key. They hold no text of any question.").asks("Everybody who can reach Glyd can then see how much it is used and which model runs."),
-    pick("offline", Part::Network, "Never use the internet", ON, "Glyd then runs what is on this computer and downloads nothing."),
-    typed("tls_cert", Part::Network, "Certificate for HTTPS", "a file (PEM)", 0.0, 0.0, "With it Glyd is reached by https. Your network's administrator has it."),
-    typed("tls_key", Part::Network, "Its private key", "a file (PEM)", 0.0, 0.0, "The file that belongs to the certificate above. Nobody else should be able to read it."),
-    typed("tls_client_ca", Part::Network, "Who signs the certificates of others", "a file (PEM)", 0.0, 0.0, "With it only computers with a certificate signed by it are let in."),
-    pick("tls_client_auth", Part::Network, "Certificates of others", &[("off", "Not asked for"), ("optional", "Checked where there is one"), ("required", "Needed")], "Whether a computer that connects has to show a certificate."),
-    typed("max_connections_per_address", Part::Network, "Connections of one computer", "a number, 0 for no limit", 0.0, 1000000.0, "So that one computer does not take all of them. No limit where a proxy stands in between."),
-    typed("max_body_bytes_per_address", Part::Network, "Unread text of one computer", "a number of bytes, 0 for no limit", 0.0, 1000000000000000.0, "What one computer may have on its way at once. No limit where a proxy stands in between."),
-    typed("max_body_bytes", Part::Network, "Largest question", "a number of bytes", 1024.0, 1000000000000000.0, "Larger ones are refused. 16,777,216 are 16 MiB. More where programs send large pictures."),
-    typed("ipv6_share_prefix", Part::Network, "What counts as one computer (IPv6)", "a number of bits, such as 64", 1.0, 128.0, "How many bits of an IPv6 address stand for one computer or site. Leave it unless you run a public server."),
+    typed("port", Part::Network, "Port", "a number from 1 to 65,535", 1.0, 65535.0, "The number at the end of Glyd's address. Change it if another app already uses it."),
+    typed("allowed_origins", Part::Network, "Websites that can use Glyd", "addresses separated by commas, such as http://localhost:3000", 0.0, 0.0, "Websites whose pages can send requests to Glyd from a browser. Add your own web app here.").asks("A website on this list can use your models from the browser of anyone who opens it."),
+    typed("allowed_hosts", Part::Network, "Names Glyd answers to", "names separated by commas, such as glyd.home", 0.0, 0.0, "Other names that computers use for this one. Add one if a proxy or a name on your network points here.").asks("If someone else controls that name, they could use it to lead a web page to Glyd."),
+    pick("allow_remote_manage", Part::Network, "Manage from another computer", ON, "Whether your other computers can download, load, unload, and remove models here.").asks("Anyone who has your account's secret can then change which models are here from another computer."),
+    pick("allow_unsigned_local", Part::Network, "Let Ollama apps manage models", ON, "Whether apps made for Ollama can download and remove models here, like they do with Ollama.").asks("Any app on this computer can then download and remove models without asking you."),
+    pick("allow_pull", Part::Network, "Let apps download models", ON, "Whether your apps can have Glyd download a model by its name.").asks("Downloads can then start without asking you, and can be many GB."),
+    pick("metrics_no_auth", Part::Network, "Usage numbers without a key", ON, "Whether a monitoring app can read counts and times without the key. They never include the text of a message.").asks("Anyone who can connect to Glyd can then see how much it's used and which model is running."),
+    pick("offline", Part::Network, "Never use the internet", ON, "Glyd then only runs what's on this computer and downloads nothing."),
+    typed("tls_cert", Part::Network, "HTTPS certificate", "a file (PEM)", 0.0, 0.0, "Makes Glyd use https. Your network administrator can give you one."),
+    typed("tls_key", Part::Network, "HTTPS private key", "a file (PEM)", 0.0, 0.0, "The file that goes with the certificate above. No one else should be able to read it."),
+    typed("tls_client_ca", Part::Network, "Who signs other computers' certificates", "a file (PEM)", 0.0, 0.0, "With it, only computers with a certificate signed by it are let in."),
+    pick("tls_client_auth", Part::Network, "Other computers' certificates", &[("off", "Not requested"), ("optional", "Checked if there is one"), ("required", "Required")], "Whether other computers have to show a certificate to connect."),
+    typed("max_connections_per_address", Part::Network, "Connections per computer", "a number, 0 for no limit", 0.0, 1000000.0, "Keeps one computer from taking all of them. Set no limit if there's a proxy in between."),
+    typed("max_body_bytes_per_address", Part::Network, "Incoming data per computer", "a number of bytes, 0 for no limit", 0.0, 1000000000000000.0, "How much one computer can be sending at once. Set no limit if there's a proxy in between."),
+    typed("max_body_bytes", Part::Network, "Largest request", "a number of bytes", 1024.0, 1000000000000000.0, "Larger ones are rejected. 16,777,216 bytes is 16 MiB. Raise it if your apps send large images."),
+    typed("ipv6_share_prefix", Part::Network, "What counts as one computer (IPv6)", "a number of bits, such as 64", 1.0, 128.0, "How many bits of an IPv6 address stand for one computer or site. Leave it alone unless you run a public server."),
     // ---- records and updates
-    pick("access_log", Part::Records, "Write down each request", ON, "A line for each: when, from where and how long. No text of any question."),
-    pick("enable_log_requests", Part::Records, "Write down the questions", ON, "Keeps what is asked, to find a fault in a program. Turn it off again after that.").asks("What people ask is then written into Glyd's record on this computer, in plain text."),
-    pick("enable_log_outputs", Part::Records, "Write down the answers", ON, "Keeps what the model answers, to find a fault in a program. Turn it off again after that.").asks("What the model answers is then written into Glyd's record on this computer, in plain text."),
-    typed("max_log_len", Part::Records, "How much of each", "a number of characters", 0.0, 1000000000000000.0, "The most of one question or answer that is written down."),
-    pick("update_check", Part::Records, "Look for a new version", ON, "Once a day Glyd looks whether there is a new version, and says so in one line. It installs nothing by itself."),
+    pick("access_log", Part::Records, "Log each request", ON, "One line for each: when, from where, and how long it took. Never the text of a message."),
+    pick("enable_log_requests", Part::Records, "Log messages", ON, "Saves what's sent to the model, to help find a problem in an app. Turn it off again when you're done.").asks("What people send is then saved in Glyd's log on this computer, in plain text."),
+    pick("enable_log_outputs", Part::Records, "Log answers", ON, "Saves what the model answers, to help find a problem in an app. Turn it off again when you're done.").asks("What the model answers is then saved in Glyd's log on this computer, in plain text."),
+    typed("max_log_len", Part::Records, "How much to log", "a number of characters", 0.0, 1000000000000000.0, "The most characters to save from one message or answer."),
+    pick("update_check", Part::Records, "Check for updates", ON, "Glyd checks once a day for a new version and tells you in one line. It never installs anything on its own."),
     // ---- for other programs
-    typed("default_model", Part::Programs, "Model for programs that name none", "a model's name", 0.0, 0.0, "Which model answers a program that does not say one, and opens on Glyd's own chat page."),
-    typed("ollama_port", Part::Programs, "Also listen where Ollama does", "a port, 11434 for Ollama's own", 1.0, 65535.0, "Programs made for Ollama then find Glyd by themselves. Only where Ollama itself does not run."),
-    pick("no_models_autoload", Part::Programs, "Load a model when it is asked for", &[("false", "On"), ("true", "Off")], "Whether a question loads its model. Off where you want to say yourself what is in memory."),
-    typed("stream_interval", Part::Programs, "Words sent together", "a number of tokens", 1.0, 1024.0, "How many tokens each piece of an answer has. More are easier on a slow connection, and the words come in jumps."),
-    typed("sse_keep_alive_interval", Part::Programs, "Sign of life while thinking", "a number of seconds, 0 for none", 0.0, 3600.0, "So that a program or a proxy does not hang up while nothing is written. Shorter where connections break."),
-    pick("enable_force_include_usage", Part::Programs, "Counts with every answer", ON, "Always says how many tokens a question and its answer had, also to programs that do not ask."),
-    typed("max_logprobs", Part::Programs, "Other words that may be shown", "a number", 0.0, 1000000.0, "How many likely words a program may see beside each one that was written. For programs that study a model."),
-    pick("return_tokens_as_token_ids", Part::Programs, "Words as numbers", ON, "Names each word by its number in the lists above. For programs that study a model."),
-    typed("responses_store", Part::Programs, "Answers kept for programs", "a number, 0 for none", 0.0, 1000000000.0, "Keeps finished answers in memory, for programs that go on from one by its number.").asks("What people ask and what the model answers then stays in memory for that long."),
-    typed("responses_store_bytes", Part::Programs, "Memory for them", "a number of bytes", 0.0, 1000000000000000.0, "The oldest go first where they take more."),
-    typed("responses_store_ttl", Part::Programs, "They are kept for", "a time such as 90s, 5m or 2h, or never", 0.0, 0.0, "How long a kept answer stays once nobody uses it."),
-    typed("max_client_batch_size", Part::Programs, "Texts in one search request", "a number", 1.0, 1000000000.0, "For programs that turn texts into numbers or sort them: the most texts at once."),
-    typed("max_client_batch_tokens", Part::Programs, "Length of one search request", "a number of tokens", 1.0, 1000000000000000.0, "The same, counted in tokens."),
-    typed("max_client_answer_bytes", Part::Programs, "Largest answer to one", "a number of bytes", 1.0, 1000000000000000.0, "Larger ones are refused before they are made."),
-    typed("embed_batch_wait", Part::Programs, "Gather search requests for", "a number of milliseconds, 0 for not at all", 0.0, 1000.0, "Waits this long for more texts and reads them together. Only where many programs ask at once."),
-    pick("rerank_answer", Part::Programs, "Form of sorted answers", &[("jina", "As Jina and Cohere write them"), ("sglang", "As SGLang writes them")], "What a program expects that has texts sorted by how well they fit."),
-    typed("served_model_name", Part::Programs, "Name shown to programs", "a name, or several with commas between them", 0.0, 0.0, "What programs see in place of the model's own name. For a program that knows only one name."),
+    typed("default_model", Part::Programs, "Default model for apps", "a model's name", 0.0, 0.0, "The model used when an app doesn't name one. Glyd's own chat page opens with it too."),
+    typed("ollama_port", Part::Programs, "Also use Ollama's port", "a port, 11434 for Ollama's own", 1.0, 65535.0, "Lets apps made for Ollama find Glyd on their own. Only works if Ollama itself isn't running."),
+    pick("no_models_autoload", Part::Programs, "Load models when needed", &[("false", "On"), ("true", "Off")], "Whether a message loads the model it's for. Turn it off if you want to decide yourself what's in memory."),
+    typed("stream_interval", Part::Programs, "Words sent at a time", "a number of tokens", 1.0, 1024.0, "How many tokens each piece of an answer has. More is easier on a slow connection, but the words come in jumps."),
+    typed("sse_keep_alive_interval", Part::Programs, "Keep the connection open while thinking", "a number of seconds, 0 for none", 0.0, 3600.0, "Sends a signal this often so an app or a proxy doesn't hang up while nothing is being written. Lower it if connections drop."),
+    pick("enable_force_include_usage", Part::Programs, "Always include token counts", ON, "Always says how many tokens a message and its answer had, even to apps that don't ask."),
+    typed("max_logprobs", Part::Programs, "Other likely words apps can see", "a number", 0.0, 1000000.0, "How many likely words an app can see for each one that was written. For apps that study a model."),
+    pick("return_tokens_as_token_ids", Part::Programs, "Show words as numbers", ON, "Shows each word by its number in the lists above. For apps that study a model."),
+    typed("responses_store", Part::Programs, "Answers saved for apps", "a number, 0 for none", 0.0, 1000000000.0, "Keeps finished answers in memory for apps that continue from one by its ID.").asks("What people send and what the model answers then stays in memory for that long."),
+    typed("responses_store_bytes", Part::Programs, "Memory for saved answers", "a number of bytes", 0.0, 1000000000000000.0, "If they take more than this, the oldest are removed first."),
+    typed("responses_store_ttl", Part::Programs, "Keep saved answers for", "a time such as 90s, 5m, or 2h, or never", 0.0, 0.0, "How long a saved answer stays after it was last used."),
+    typed("max_client_batch_size", Part::Programs, "Texts per search request", "a number", 1.0, 1000000000.0, "For apps that use a model to search or sort texts: the most texts at once."),
+    typed("max_client_batch_tokens", Part::Programs, "Length of a search request", "a number of tokens", 1.0, 1000000000000000.0, "The same limit, counted in tokens."),
+    typed("max_client_answer_bytes", Part::Programs, "Largest answer to a search request", "a number of bytes", 1.0, 1000000000000000.0, "Larger ones are rejected before they're made."),
+    typed("embed_batch_wait", Part::Programs, "Wait to group search requests for", "a number of milliseconds, 0 for off", 0.0, 1000.0, "Waits this long for more texts and reads them together. Only useful if many apps send them at once."),
+    pick("rerank_answer", Part::Programs, "Format of sorted results", &[("jina", "Like Jina and Cohere"), ("sglang", "Like SGLang")], "What an app expects when it has texts sorted by how well they match."),
+    typed("served_model_name", Part::Programs, "Model name shown to apps", "a name, or several separated by commas", 0.0, 0.0, "What apps see instead of the model's own name. For an app that only knows one name."),
 ];
 
 /// The keys that no screen shows, each with why: they stay in the file, and with the commands.
@@ -411,7 +411,7 @@ impl Row {
             "models_memory_margin" => some("MiB", "none"),
             "waiting_timeout" | "running_timeout" | "busy_timeout" | "sleep_idle_seconds" => some("seconds", "never"),
             "admission_aging" | "wait_cap" | "first_token_target" | "image_fetch_timeout" | "sse_keep_alive_interval" => some("seconds", "none"),
-            "batch_wait_timeout_ms" | "embed_batch_wait" => some("milliseconds", "not at all"),
+            "batch_wait_timeout_ms" | "embed_batch_wait" => some("milliseconds", "off"),
             "max_body_bytes" | "max_body_bytes_per_address" | "max_image_fetch_size" | "media_memory" | "responses_store_bytes" | "max_client_answer_bytes" => {
                 match value.parse::<u64>() {
                     Ok(0) => "no limit".into(),
@@ -427,7 +427,7 @@ impl Row {
     /// What was typed or picked, as the file takes it. Err: what the setting takes, in words.
     fn read(&self, typed: &str) -> Result<String, String> {
         let text = typed.trim();
-        let wrong = |holds: &str| format!("{}: {typed} is not {holds}", self.title);
+        let wrong = |holds: &str| format!("{}: {typed} isn't {holds}", self.title);
         let words = self.words_of();
         if !words.is_empty() {
             let known = words.iter().find(|(v, _)| *v == text).map(|(v, _)| v.to_string());
@@ -450,7 +450,7 @@ impl Row {
                 let folders = text.split(',').map(str::trim).filter(|f| !f.is_empty());
                 let whole = folders.map(|f| f.strip_prefix("~/").map_or_else(|| PathBuf::from(f), |rest| Path::new(&crate::os::home()).join(rest)));
                 let gone = whole.filter(|p| !p.is_absolute() || !p.is_dir()).map(|p| p.display().to_string()).next();
-                gone.map_or_else(|| Ok(text.to_string()), |f| Err(format!("{}: there is no folder {f} on this computer. Write its whole path.", self.title)))
+                gone.map_or_else(|| Ok(text.to_string()), |f| Err(format!("{}: there's no folder {f} on this computer. Enter the full path.", self.title)))
             }
             Some(Kind::Object) if !serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object()) => Err(wrong(self.entry)),
             Some(Kind::File) => {
@@ -459,7 +459,7 @@ impl Row {
                 if path.is_absolute() && path.exists() {
                     Ok(path.display().to_string())
                 } else {
-                    Err(format!("{}: there is no {text} on this computer. Write its whole path.", self.title))
+                    Err(format!("{}: there's no {text} on this computer. Enter the full path.", self.title))
                 }
             }
             _ => Ok(text.to_string()),
@@ -564,11 +564,11 @@ fn of_the_background(flag: &Flag) -> bool {
 fn guards(key: &str) -> Option<&'static str> {
     Some(match key {
         "tls_cert" | "tls_key" => {
-            "Other computers can reach Glyd now. Without this, what they ask, the answers and the key itself go over the network for everybody on it to read."
+            "Other computers can connect to Glyd right now. Without this, their messages, the answers, and the key itself travel over the network where everyone on it can read them."
         }
-        "tls_client_ca" | "tls_client_auth" => "Other computers can reach Glyd now. Without this, a computer with no certificate gets as far as the key.",
+        "tls_client_ca" | "tls_client_auth" => "Other computers can connect to Glyd right now. Without this, a computer with no certificate gets as far as the key.",
         "max_connections_per_address" | "max_body_bytes_per_address" | "max_body_bytes" | "max_concurrent_requests" | "max_in_flight" => {
-            "Other computers can reach Glyd now. Without your number, one of them may take as much as Glyd's default lets it."
+            "Other computers can connect to Glyd right now. Without your number, one of them can take as much as Glyd's default allows."
         }
         _ => return None,
     })
@@ -577,40 +577,40 @@ fn guards(key: &str) -> Option<&'static str> {
 /// What holds where nothing sets `row`, in words. `agent`: in the service that `glyd code` starts.
 fn default_words(row: &Row, agent: bool) -> String {
     match row.key {
-        "level" => "the one that fits this computer".into(),
-        "context" if agent => "what fits, up to 65,536 tokens".into(),
-        "context" => "what fits".into(),
+        "level" => "whatever fits this computer".into(),
+        "context" if agent => "whatever fits, up to 65,536 tokens".into(),
+        "context" => "whatever fits".into(),
         "reply_room" => "Automatic".into(),
         "users" if agent => crate::code::USERS.into(),
         "keep_alive" if agent => UNTIL_NEEDED.into(),
         "pin" | "load_on_startup" => "Off".into(),
         "no_draft" => "On".into(),
-        "no_think" => "As the model does".into(),
-        "temperature" => "the model's own".into(),
+        "no_think" => "Model's default".into(),
+        "temperature" => "set by the model".into(),
         "model_folders" => "none".into(),
         "max_long_partial_prefills" => "no limit".into(),
         "long_prefill_token_threshold" => "no limit".into(),
         "prefill_schedule_interval" => "1".into(),
-        "kv_host_memory" => "8 GiB, where it is free".into(),
+        "kv_host_memory" => "8 GiB, if it's free".into(),
         "goal" => "the best quality that fits".into(),
-        "top_p" | "top_k" | "repetition_penalty" | "chat_template" => "the model's own".into(),
+        "top_p" | "top_k" | "repetition_penalty" | "chat_template" => "set by the model".into(),
         "served_model_name" => "the model's own name".into(),
         "max_loaded" => "as many as fit".into(),
-        "host_memory" => "what is free".into(),
+        "host_memory" => "whatever is free".into(),
         "host_margin" => "6 GiB or more".into(),
         "media_memory" => "up to 4 GiB".into(),
-        "max_connections_per_address" => "a quarter of all".into(),
-        "allowed_media_domains" => "every public site".into(),
-        "limit_mm_per_prompt" => "16 pictures, 16 sounds".into(),
-        "allowed_hosts" | "allowed_origins" => "none but this computer's".into(),
+        "max_connections_per_address" => "a quarter of all connections".into(),
+        "allowed_media_domains" => "any public site".into(),
+        "limit_mm_per_prompt" => "16 images, 16 audio clips".into(),
+        "allowed_hosts" | "allowed_origins" => "only this computer's".into(),
         "devices" => "the one with the most free memory".into(),
         "port" => "11434".into(),
-        "max_num_active_seqs" => "as many as People at once".into(),
-        "load_mode" => "As Glyd sees fit".into(),
-        "sleep_level" => "The model too".into(),
-        "tls_client_auth" => "Not asked for".into(),
+        "max_num_active_seqs" => "same as People at once".into(),
+        "load_mode" => "Automatic".into(),
+        "sleep_level" => "Chat memory and the model".into(),
+        "tls_client_auth" => "Not requested".into(),
         "update_check" => "On".into(),
-        "default_model" => "the one that is loaded".into(),
+        "default_model" => "whichever is loaded".into(),
         "samplers" => "Glyd's own order".into(),
         _ => row.flag().map_or("none".to_string(), |f| {
             // (the first words of the table's own: its reasons stand behind them)
@@ -643,6 +643,10 @@ pub(super) struct No {
 impl No {
     pub(super) fn new(code: u16, why: &str) -> No {
         No { code, why: why.into(), nearest: None }
+    }
+
+    pub(super) fn why(&self) -> &str {
+        &self.why
     }
 }
 
@@ -677,15 +681,15 @@ impl Change {
     /// From when the value holds, where nothing has to load again for it.
     fn holds(&self) -> &'static str {
         match (self.row.key, self.row.own) {
-            ("keep_alive" | "pin" | "max_loaded" | "model_folders" | "default_model", _) => "It holds at once.",
-            ("reply_room", _) => "It holds in a few seconds, from the next answer on: the model does not load again.",
-            ("load_on_startup", _) => "It holds from the next start of Glyd's background service on (glyd service start).",
-            (_, true) => "It holds the next time the model is loaded.",
+            ("keep_alive" | "pin" | "max_loaded" | "model_folders" | "default_model", _) => "It takes effect right away.",
+            ("reply_room", _) => "It takes effect in a few seconds, starting with the next answer. The model doesn't reload.",
+            ("load_on_startup", _) => "It takes effect the next time Glyd's background service starts (glyd service start).",
+            (_, true) => "It takes effect the next time the model loads.",
             _ if self.row.flag().is_some_and(of_the_background) => {
-                "It holds the next time Glyd's background service starts (glyd service stop, then glyd service start). Glyd Code's own window stays on this computer."
+                "It takes effect the next time Glyd's background service starts (glyd service stop, then glyd service start). Glyd Code itself stays on this computer only."
             }
-            _ if self.row.flag().is_none_or(|f| f.scope != Scope::Model) => "It holds the next time Glyd is started.",
-            _ => "It holds for each model the next time it is loaded.",
+            _ if self.row.flag().is_none_or(|f| f.scope != Scope::Model) => "It takes effect the next time Glyd starts.",
+            _ => "It takes effect for each model the next time it loads.",
         }
     }
 }
@@ -695,14 +699,14 @@ impl Change {
 pub(super) fn planned(v: &Value, agent: bool) -> Result<usize, String> {
     let d = &v["degrade"];
     if !d.is_null() && d["loads"] != true {
-        return Err(d["refusal"].as_str().unwrap_or("the model does not fit with it").to_string());
+        return Err(d["refusal"].as_str().unwrap_or("the model doesn't fit with it").to_string());
     }
     let steps = d["steps"].as_array().into_iter().flatten();
     if let Some(s) = steps.filter(|s| s["confirm"] == true).find(|s| !crate::code::takes_step(agent, v, s)) {
-        return Err(format!("the model would only load with {}", s["what"].as_str().unwrap_or("part of it in the computer's memory")));
+        return Err(format!("the model would only load with {}", s["what"].as_str().unwrap_or("part of it in system memory")));
     }
     let context = if d.is_null() { &v["context"] } else { &d["context"] };
-    context.as_u64().map(|n| n as usize).ok_or_else(|| "the model does not fit with it".to_string())
+    context.as_u64().map(|n| n as usize).ok_or_else(|| "the model doesn't fit with it".to_string())
 }
 
 /// The largest value that fits between `fits`, which does, and `not`, which does not, found in a few looks: a multiple of `step`, or `fits` itself.
@@ -737,7 +741,14 @@ impl Server {
             Some("unload") => self.rest(&v),
             Some("own") => self.own_model(&v),
             Some("try") => self.try_settings(&v),
-            _ => Err(No { code: 400, why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults or try".into(), nearest: None }),
+            Some("health") => self.show_health(&v),
+            Some("mend") => self.mend(&v),
+            Some("logs") => self.last_logs(),
+            _ => Err(No {
+                code: 400,
+                why: "\"do\": show, fits, check, save, load, unload, models, remove, own, defaults, try, health, mend or logs".into(),
+                nearest: None,
+            }),
         };
         match answer {
             Ok(v) => respond(s, 200, "application/json", &v.to_string()),
@@ -799,22 +810,24 @@ impl Server {
             let thinks_not =
                 r.key == "no_think" && info.as_ref().and_then(|i| i["capabilities"].as_array()).is_some_and(|c| !c.iter().any(|c| c == "thinking"));
             let held = match &from {
-                Origin::Start(Source::Env(var)) => Some(format!("Set by the variable {var}: it cannot be changed here.")),
-                Origin::Start(_) => Some(format!("Set by --{flag} when Glyd was started: it cannot be changed here.")),
-                Origin::Name => Some("It is part of the model's name. The same model at another level is another line of the list of models.".to_string()),
-                _ if thinks_not => Some("This model does not think.".to_string()),
-                _ if undrafted => Some("The model does not draft while its chat memory is compressed.".to_string()),
+                Origin::Start(Source::Env(var)) => Some(format!("Set by the environment variable {var}, so it can't be changed here.")),
+                Origin::Start(_) => Some(format!("Set with --{flag} when Glyd was started, so it can't be changed here.")),
+                Origin::Name => Some("It's part of the model's name. To change it, pick the same model at another quality in the list of models.".to_string()),
+                _ if thinks_not => Some("This model doesn't think.".to_string()),
+                _ if undrafted => Some("Guess ahead is off while chat memory is compressed.".to_string()),
                 // (one that is on may be turned off)
-                _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("It cannot be turned on: {why}.")),
-                _ if models.place.is_none() => Some("Glyd was started without a settings file (--config none): nothing can be kept.".to_string()),
-                _ if copies(spec.as_ref()) && r.of_the_model() => Some("Several copies of this model run (replicas in the file): change it there.".to_string()),
+                _ if r.key == "kv" && !packs => packed.as_ref().and_then(|p| p.as_ref().err()).map(|why| format!("It can't be turned on: {why}.")),
+                _ if models.place.is_none() => Some("Glyd was started without a settings file (--config none), so nothing can be saved.".to_string()),
+                _ if copies(spec.as_ref()) && r.of_the_model() => {
+                    Some("Several copies of this model are running (replicas in the settings file). Change it there.".to_string())
+                }
                 _ => None,
             };
             let source = match &from {
                 Origin::Default => "default",
                 Origin::File(None) if r.own => "Set in your settings file, for all models",
                 Origin::File(_) => "Set in your settings file",
-                Origin::Start(Source::Env(_)) => "Set by a variable",
+                Origin::Start(Source::Env(_)) => "Set by an environment variable",
                 Origin::Start(_) => "Set when Glyd was started",
                 Origin::Name => "Part of the model's name",
                 Origin::Pinned => "Set with glyd service pin",
@@ -823,7 +836,7 @@ impl Server {
             let words = r.words_of();
             let text = match packed.as_ref().filter(|_| r.key == "kv") {
                 Some(Ok(saves)) => format!("{} {saves}", r.text),
-                Some(Err(why)) if packs => format!("{} It does nothing now: {why}.", r.text),
+                Some(Err(why)) if packs => format!("{} It has no effect right now: {why}.", r.text),
                 _ => r.text.to_string(),
             };
             Some(json!({
@@ -845,11 +858,11 @@ impl Server {
             "all": "All settings",
             // (`trying`: on a Mac it was not tried yet; several copies of a model share one section of the file)
             "try": spec.as_ref().filter(|s| models.place.is_some() && !copies(Some(s)) && !cfg!(target_os = "macos")).map(|_| json!({
-                "title": "Find the best for this computer", "label": "Try them",
-                "text": "Glyd tries the model with other settings, times each, and asks before it changes any. It takes a few minutes, and the model answers nobody meanwhile.",
+                "title": "Find the best settings for this computer", "label": "Start",
+                "text": "Glyd tries the model with different settings, times each one, and asks before it changes anything. It takes a few minutes, and the model can't answer during that time.",
             })),
-            "back": models.place.as_ref().map(|_| "All back to the default"),
-            "last": file.map(|f| format!("They are kept in {f}. A few more, for a data centre's server, are set there or with a command: glyd config page lists them.")),
+            "back": models.place.as_ref().map(|_| "Reset all to default"),
+            "last": file.map(|f| format!("Saved in {f}. A few more settings, for servers in a data center, are changed in that file or with a command. Run glyd config page to see them.")),
         }))
     }
 
@@ -875,17 +888,17 @@ impl Server {
         let agent = self.models().agent;
         let off = self.plan_of(&plain).filter(|v| v["level"] == on["level"] && planned(v, agent).is_ok_and(|n| n >= context));
         let Some(off) = off else {
-            return Some(Ok(format!("It makes room here for a chat length of {} tokens.", grouped(&context.to_string()))));
+            return Some(Ok(format!("With it, this computer has room for a chat length of {} tokens.", grouped(&context.to_string()))));
         };
         let (plain, packed) = (off["kv_bytes"].as_f64()?, on["kv_bytes"].as_f64()?);
         let saved = plain - packed;
         // (chats that fill the graphics card do so either way: more of them are there at once)
         let full = on["gpu_total_bytes"].as_f64().zip(on["free_bytes"].as_f64()).is_some_and(|(all, free)| all >= 0.98 * free);
         Some(Ok(match saved >= 0.05 * plain {
-            true if saved < 0.095e9 => "It saves less than 0.1 GB with this model as it is set.".into(),
-            true => format!("It saves about {:.1} GB with this model as it is set.", saved / 1e9),
-            false if full => "The graphics card is as full with it, and holds more of the chats at once.".into(),
-            false => "It saves less than 5% with this model as it is set.".into(),
+            true if saved < 0.095e9 => "It saves less than 0.1 GB with this model's current settings.".into(),
+            true => format!("It saves about {:.1} GB with this model's current settings.", saved / 1e9),
+            false if full => "The graphics card stays just as full, but holds more chats at once.".into(),
+            false => "It saves less than 5% with this model's current settings.".into(),
         }))
     }
 
@@ -895,8 +908,8 @@ impl Server {
         let spec = self.spec_now(&models, v["model"].as_str().unwrap_or(""))?;
         let longest = self.longest(&spec);
         let words = longest.map(|(n, whole)| match whole {
-            true => format!("Up to {} fit on this computer, which is all this model can read.", grouped(&n.to_string())),
-            false => format!("Up to {} fit on this computer.", grouped(&n.to_string())),
+            true => format!("This computer has room for up to {}, which is the most this model can read.", grouped(&n.to_string())),
+            false => format!("This computer has room for up to {}.", grouped(&n.to_string())),
         });
         Ok(json!({"object": "glyd.settings.fits", "context": {"most": longest.map(|l| l.0), "words": words}}))
     }
@@ -921,7 +934,7 @@ impl Server {
         let mut more = String::new();
         if let ("kv", Some("lossless")) = (row.key, value) {
             match self.packed(new) {
-                Some(Err(why)) => return Err(format!("Chat memory cannot be compressed: {why}.").into()),
+                Some(Err(why)) => return Err(format!("Chat memory can't be compressed: {why}.").into()),
                 Some(Ok(saves)) => more = format!(" {saves}"),
                 None => {}
             }
@@ -932,7 +945,7 @@ impl Server {
             // (past what the model reads there is no plan at all)
             if let (true, Some(n), Some((most, whole))) = (of_context, asked, self.longest(old)) {
                 if n > most {
-                    return Err(self.too_long(n, most, if whole { "this model reads no more at once" } else { "there is not enough memory for it" }));
+                    return Err(self.too_long(n, most, if whole { "this model can't read more than that at once" } else { "there isn't enough memory" }));
                 }
             }
             return Ok(more);
@@ -940,7 +953,7 @@ impl Server {
         let got = planned(&v, self.models().agent);
         let want = context_of(new);
         match (got, want) {
-            (Ok(n), Some(w)) if n < w && of_context => Err(self.too_long(w, n, "there is not enough memory for it")),
+            (Ok(n), Some(w)) if n < w && of_context => Err(self.too_long(w, n, "there isn't enough memory")),
             (Err(why), _) if of_context => match self.longest(old) {
                 Some((most, _)) => Err(self.too_long(want.unwrap_or(0), most, &why)),
                 None => Err(why.into()),
@@ -948,13 +961,12 @@ impl Server {
             (Ok(n), w) if w.is_none_or(|w| n >= w) => {
                 let before = self.plan_of(old).and_then(|v| planned(&v, self.models().agent).ok()).filter(|_| w.is_none());
                 Ok(before.filter(|b| *b != n).map_or(more.clone(), |b| {
-                    format!("{more} The chat length is then {} tokens, and {} as it is now.", grouped(&n.to_string()), grouped(&b.to_string()))
+                    format!("{more} The chat length would then be {} tokens. It's {} now.", grouped(&n.to_string()), grouped(&b.to_string()))
                 }))
             }
             (got, _) => {
-                let why = got
-                    .err()
-                    .unwrap_or_else(|| format!("no room is left for the chat length of {} tokens that is set", grouped(&want.unwrap_or(0).to_string())));
+                let why =
+                    got.err().unwrap_or_else(|| format!("there's no room left for your chat length of {} tokens", grouped(&want.unwrap_or(0).to_string())));
                 let mut nearest = None;
                 if let ("users", Some(n)) = (row.key, asked) {
                     let mut ok = |n: usize| {
@@ -965,7 +977,7 @@ impl Server {
                     };
                     nearest = ok(1).then(|| between(1, n, 1, 6, &mut ok).to_string());
                 }
-                let most = nearest.as_ref().map_or(String::new(), |n| format!(" The most that fit are {n}."));
+                let most = nearest.as_ref().map_or(String::new(), |n| format!(" The most that fits is {n}."));
                 Err(No { code: 422, why: format!("{}: {why}.{most}", said(row, value)), nearest })
             }
         }
@@ -977,13 +989,13 @@ impl Server {
         let window = has.or_else(|| self.plan_of(spec).and_then(|v| planned(&v, self.models().agent).ok()));
         let Some((window, most)) = window.map(|w| (w, crate::code::most_room(w))).filter(|(_, most)| n > *most) else { return Ok(()) };
         let [n, w, m] = [n, window, most].map(|n| grouped(&n.to_string()));
-        let why = format!("An answer of {n} tokens leaves too little of the chat length of {w} for the conversation. The most that does is {m}.");
+        let why = format!("An answer of {n} tokens would leave too little of the chat length of {w} for the rest of the chat. The most you can set is {m}.");
         Err(No { code: 422, why, nearest: Some(most.to_string()) })
     }
 
     fn too_long(&self, asked: usize, most: usize, why: &str) -> No {
         let (a, m) = (grouped(&asked.to_string()), grouped(&most.to_string()));
-        No { code: 422, why: format!("A chat length of {a} tokens does not fit: {why}. The longest that fits is {m}."), nearest: Some(most.to_string()) }
+        No { code: 422, why: format!("A chat length of {a} tokens doesn't fit: {why}. The longest that fits is {m}."), nearest: Some(most.to_string()) }
     }
 
     /// The change that `v` asks for, looked at: nothing is written yet.
@@ -993,18 +1005,18 @@ impl Server {
         let row = ROWS
             .iter()
             .find(|r| v["key"].as_str() == Some(r.key) && (!r.own || !name.is_empty()) && part.is_none_or(|p| r.part() == p) && r.kind().is_some())
-            .ok_or_else(|| No { code: 404, why: "this is no setting that a screen changes: glyd config set changes the others".into(), nearest: None })?;
+            .ok_or_else(|| No { code: 404, why: "This setting can't be changed here. Use glyd config set instead.".into(), nearest: None })?;
         let models = self.models();
         let old = self.spec_named(&models, name)?;
         let (_, from) = stands(&models, name, row, old.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
         let fixed = match &from {
-            Origin::Start(_) => Some("it was set when Glyd was started, and holds until Glyd is started without it"),
-            Origin::Name => Some("it is part of the model's name"),
-            _ if copies(old.as_ref()) && row.of_the_model() => Some("several copies of this model run: change it in the file"),
+            Origin::Start(_) => Some("it was set when Glyd was started, and stays until Glyd is started without it"),
+            Origin::Name => Some("it's part of the model's name"),
+            _ if copies(old.as_ref()) && row.of_the_model() => Some("several copies of this model are running, so change it in the settings file"),
             _ => None,
         };
         if let Some(why) = fixed {
-            return Err(No { code: 409, why: format!("{} cannot be changed here: {why}.", row.title), nearest: None });
+            return Err(No { code: 409, why: format!("{} can't be changed here: {why}.", row.title), nearest: None });
         }
         let place = models.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let value = match &v["value"] {
@@ -1032,7 +1044,7 @@ impl Server {
             if spec.arg != old.arg || spec.own.flags != old.own.flags {
                 more = self.fits(row, value.as_deref(), old, &spec)?;
                 if self.pool.status(&old.arg) == "loading" {
-                    return Err(No { code: 409, why: format!("{name} is being loaded: change it once it is there."), nearest: None });
+                    return Err(No { code: 409, why: format!("{name} is still loading. Change this once it's ready."), nearest: None });
                 }
                 again = self.pool.is_loaded(&old.arg).then(|| old.arg.clone());
                 next = spec.arg;
@@ -1052,29 +1064,29 @@ impl Server {
         let Some(key) = &c.again else {
             let words = format!("{asks}{}{}", c.holds(), c.more);
             let label = match c.opens {
-                Some(o) if o == c.row.asks => "Turn it on",
-                Some(_) => "Take it away",
+                Some(o) if o == c.row.asks => "Turn on",
+                Some(_) => "Remove it",
                 None => "Save",
             };
             return json!({"ask": !asks.is_empty() || !c.more.is_empty(), "again": false, "words": words, "ways": [{"when": "after", "label": label}]});
         };
         // (a time that was measured here, or none)
         let took = self.pool.last_load(&c.next).map_or(String::new(), |t| format!(" That took {} last time.", seconds(t)));
-        let mut words = format!("{asks}To change this, {name} has to load again.{took}{}", c.more);
+        let mut words = format!("{asks}To change this, {name} has to reload.{took}{}", c.more);
         if took.is_empty() && c.next != *key {
-            words += " The first time at a level takes longer: the weights are made ready for it.";
+            words += " The first time at a new quality takes longer, because the model has to be prepared for it.";
         }
         let busy = self.pool.in_flight(key);
         if busy > 0 {
-            words += &format!(" It is writing {} now.", if busy == 1 { "a reply".to_string() } else { format!("{busy} replies") });
+            words += &format!(" It's writing {} right now.", if busy == 1 { "an answer".to_string() } else { format!("{busy} answers") });
         }
         let others = self.windows.get().map_or(0, |w| w.others());
         if others > 0 {
             let open = if others == 1 { "Another window of Glyd Code is open".to_string() } else { format!("{others} other windows of Glyd Code are open") };
-            words += &format!(" {open}: where it works on this model, it waits until the model is back.");
+            words += &format!(" {open}. If it uses this model, it waits until the model is back.");
         }
-        let after = json!({"when": "after", "label": if busy > 0 { "Save and reload after the reply" } else { "Save and reload" }});
-        let now = json!({"when": "now", "label": "Save and reload now: what is being written stops"});
+        let after = json!({"when": "after", "label": if busy > 0 { "Save and reload after this answer" } else { "Save and reload" }});
+        let now = json!({"when": "now", "label": "Save and reload now, and stop this answer"});
         json!({"ask": true, "again": true, "words": words, "ways": if busy > 0 { vec![after, now] } else { vec![after] }})
     }
 
@@ -1097,19 +1109,19 @@ impl Server {
             })
             .collect();
         if set.is_empty() {
-            return Ok(json!({"object": "glyd.settings.back", "none": true, "words": "Everything is at its default already."}));
+            return Ok(json!({"object": "glyd.settings.back", "none": true, "words": "Everything is already at its default."}));
         }
         if v["yes"] != true {
             let titles: Vec<&str> = set.iter().map(|(r, _)| r.title).collect();
-            let whose = if spec.is_some() { format!("{name} and those for all models") } else { "all models".into() };
+            let whose = if spec.is_some() { format!("{name} and for all models") } else { "all models".into() };
             let mut words = String::new();
             if !titles.is_empty() {
-                words += &format!("These settings of {whose} go back to their defaults: {}. A model that is loaded loads again.", titles.join(", "));
+                words += &format!("These settings for {whose} go back to their defaults: {}. Models that are loaded will reload.", titles.join(", "));
             }
             if let Some(h) = &by_hand {
-                words += &format!(" Your settings file has Glyd listen at {h}, for other computers too: that, and what guards it, stays as it is.");
+                words += &format!(" Your settings file opens Glyd to other computers at {h}. That, and what protects it, stays as it is.");
             }
-            return Ok(json!({"object": "glyd.settings.back", "words": words, "label": "All back to the default"}));
+            return Ok(json!({"object": "glyd.settings.back", "words": words, "label": "Reset all to default"}));
         }
         let old = match std::fs::read_to_string(&place) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1129,7 +1141,7 @@ impl Server {
         let then = self.spec_named(&new, name)?;
         let key = spec.as_ref().filter(|o| then.as_ref().is_some_and(|n| n.arg != o.arg || n.own.flags != o.own.flags)).map(|o| o.arg.clone());
         if key.as_ref().is_some_and(|k| self.pool.status(k) == "loading") {
-            return Err(No::new(409, "The model is being loaded: do this once it is there."));
+            return Err(No::new(409, "The model is still loading. Try again once it's ready."));
         }
         file.write(crate::config::By::Asked)?;
         let new = Arc::new(new);
@@ -1139,7 +1151,7 @@ impl Server {
         self.pool.take_settings(&|key| new.own(key, &ident), again.as_deref().map(|k| (k, Moment::After)));
         self.pool.events.emit("settings", "back", name, json!({}));
         Ok(
-            json!({"object": "glyd.settings.saved", "file": held.then(|| file.texts().1), "again": again.is_some(), "words": "All settings are at their defaults."}),
+            json!({"object": "glyd.settings.saved", "file": held.then(|| file.texts().1), "again": again.is_some(), "words": "All settings are back to their defaults."}),
         )
     }
 
@@ -1174,7 +1186,7 @@ impl Server {
         let place = old.place.clone().ok_or_else(|| "Glyd was started without a settings file (--config none)".to_string())?;
         let mut words = words.to_string();
         if !held && std::fs::read_to_string(&place).is_ok_and(|now| now != wrote) {
-            words.push_str(" Another program changed the file meanwhile: that part holds once Glyd is started again.");
+            words.push_str(" Another app changed the file in the meantime. That part takes effect once Glyd is restarted.");
         }
         let mut new = old.with_file(crate::config::File::parse(wrote, &place)?);
         if new.agent {
@@ -1220,7 +1232,7 @@ fn known(v: &Value, models: &Models, text: &str) -> Result<bool, No> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let held = v["of"].as_str().is_some_and(|of| models.place.as_deref().is_some_and(|p| real(p) == real(Path::new(of))));
     if held && v["known"] != crate::own_settings::sum_of(text) {
-        return Err(No::new(409, "The settings file has a change that you have not answered for: say first whether to keep it."));
+        return Err(No::new(409, "Your settings file has a change you haven't decided on yet. Choose whether to keep it first."));
     }
     Ok(held)
 }
@@ -1246,9 +1258,9 @@ fn with_flag(spec: &Spec, name: &str, value: Option<&str>) -> Spec {
 /// `value` of `row` at the head of a sentence.
 fn said(row: &Row, value: Option<&str>) -> String {
     match (row.key, value) {
-        ("users", Some(n)) => format!("{n} requests at once do not fit this computer"),
-        (_, Some(v)) => format!("{}, {}, does not fit this computer", row.title, row.say(v)),
-        (_, None) => format!("{} does not fit this computer with its default", row.title),
+        ("users", Some(n)) => format!("this computer doesn't have room for {n} requests at once"),
+        (_, Some(v)) => format!("{}, {}, doesn't fit on this computer", row.title, row.say(v)),
+        (_, None) => format!("{} doesn't fit on this computer at its default", row.title),
     }
 }
 
@@ -1379,7 +1391,7 @@ mod tests {
         assert!(!kept.text().contains("host"));
         let (_, v) = ask(addr, json!({"do": "defaults", "model": "a/x"}));
         let words = v["words"].as_str().unwrap();
-        assert!(words.contains("How freely it writes") && words.contains("Models at once"), "{words}");
+        assert!(words.contains("Creativity") && words.contains("Models loaded at once"), "{words}");
         assert!(kept.text().contains("max_loaded = 3"));
         let (code, v) = ask(addr, json!({"do": "defaults", "model": "a/x", "yes": true}));
         assert_eq!(code, 200, "{v}");
@@ -1431,7 +1443,7 @@ mod tests {
                 "Smallest (hummingbird, 2 to 3 bits)"
             ]
         );
-        assert_eq!([of("keep_alive").say("never"), of("keep_alive").say("5m")], ["Until memory is needed", "5m"]);
+        assert_eq!([of("keep_alive").say("never"), of("keep_alive").say("5m")], ["Until the memory is needed", "5m"]);
         // (an amount has its unit, and one that is none is said so)
         let said: Vec<String> = [
             ("max_body_bytes", "16777216"),
@@ -1447,17 +1459,17 @@ mod tests {
         assert_eq!(said, ["16 MiB", "1,000 bytes", "none", "1 second", "never", "16 GiB"]);
         let usual = ["sleep_idle_seconds", "max_queue", "max_image_fetch_size", "no_models_autoload", "tool_strict", "responses_store"]
             .map(|k| default_words(of(k), true));
-        assert_eq!(usual, ["never", "none", "64 MiB", "On", "Where a tool is asked for by name", "none"]);
+        assert_eq!(usual, ["never", "none", "64 MiB", "On", "When a specific tool is requested", "none"]);
         // (a folder that is not there is not taken)
         let here = std::env::temp_dir().display().to_string();
         assert_eq!(of("model_folders").read(&here), Ok(here.clone()));
         for gone in [format!("{here}, /no/such/folder"), "make".into()] {
-            assert!(of("model_folders").read(&gone).unwrap_err().contains("there is no folder"), "{gone}");
+            assert!(of("model_folders").read(&gone).unwrap_err().contains("there's no folder"), "{gone}");
         }
         assert_eq!([seconds(0.4), seconds(1.2), seconds(14.2), seconds(200.0)], ["less than a second", "a second", "14 seconds", "3 minutes"]);
     }
 
-    /// A change of the context: looked at, kept in the model's own section with the rest of the file as it was, and there when the model is loaded again.
+    /// A change of the context: looked at, kept in set by the model section with the rest of the file as it was, and there when the model is loaded again.
     #[test]
     fn a_context_is_kept_and_holds_when_the_model_is_loaded_again() {
         let kept = Kept::new("# mine\n[global]\nkeep_alive = \"10m\"  # a while\n");
@@ -1475,13 +1487,13 @@ mod tests {
         assert_eq!(row(&shown, "memory", "keep_alive")["changed"], true);
         assert_eq!(
             ask(addr, json!({"do": "fits", "model": "a/x"})).1["context"]["words"],
-            "Up to 65,536 fit on this computer, which is all this model can read."
+            "This computer has room for up to 65,536, which is the most this model can read."
         );
 
         let change = |go: &str| ask(addr, json!({"do": go, "model": "a/x", "key": "context", "part": "model.own", "value": "32768"}));
         let (code, asked) = change("check");
         assert_eq!((code, &asked["ask"], &asked["again"], asked["ways"].as_array().unwrap().len()), (200, &json!(true), &json!(true), 1), "{asked}");
-        assert!(asked["words"].as_str().unwrap().starts_with("To change this, a/x has to load again. That took less than a second last time."), "{asked}");
+        assert!(asked["words"].as_str().unwrap().starts_with("To change this, a/x has to reload. That took less than a second last time."), "{asked}");
         assert!(!kept.text().contains("32768"), "a look writes nothing");
         let (code, saved) = change("save");
         assert_eq!((code, &saved["again"]), (200, &json!(true)), "{saved}");
@@ -1504,7 +1516,7 @@ mod tests {
         let check = |key: &str, value: &str| ask(addr, json!({"do": "save", "model": "a/x", "key": key, "value": value}));
         let (code, v) = check("context", "50000");
         assert_eq!((code, &v["error"]["nearest"]), (422, &json!("40000")), "{v}");
-        assert_eq!(why(&v), "A chat length of 50,000 tokens does not fit: there is not enough memory for it. The longest that fits is 40,000.");
+        assert_eq!(why(&v), "A chat length of 50,000 tokens doesn't fit: there isn't enough memory. The longest that fits is 40,000.");
         // past what the model reads
         let (code, v) = check("context", "100000");
         assert_eq!((code, &v["error"]["nearest"]), (422, &json!("40000")), "{v}");
@@ -1514,7 +1526,7 @@ mod tests {
         assert_eq!((code, &v["error"]["nearest"]), (422, &json!("4")), "{v}");
         assert_eq!(
             why(&v),
-            "9 requests at once do not fit this computer: no room is left for the chat length of 10,000 tokens that is set. The most that fit are 4."
+            "this computer doesn't have room for 9 requests at once: there's no room left for your chat length of 10,000 tokens. The most that fits is 4."
         );
         assert_eq!(check("users", "4").0, 200);
         assert_eq!(kept.text(), "[model.\"a/x\"]\ncontext = 10000\nusers = 4\n");
@@ -1545,18 +1557,18 @@ mod tests {
         // one request at a time: nothing is saved, and it cannot be turned on
         let r = shown("kv");
         let why_not = "with a chat length of 8,192 tokens and one request at a time it saves no memory.";
-        assert_eq!((&r["shown"], &r["held"]), (&json!("Off"), &json!(format!("It cannot be turned on: {why_not}"))), "{r}");
+        assert_eq!((&r["shown"], &r["held"]), (&json!("Off"), &json!(format!("It can't be turned on: {why_not}"))), "{r}");
         let (code, v) = set("kv", "lossless");
-        assert_eq!((code, why(&v).to_string(), kept.text().as_str()), (422, format!("Chat memory cannot be compressed: {why_not}"), ""));
+        assert_eq!((code, why(&v).to_string(), kept.text().as_str()), (422, format!("Chat memory can't be compressed: {why_not}"), ""));
         // two: next to nothing, said, and it may be turned on all the same
         assert_eq!(set("users", "2").0, 200);
         let r = shown("kv");
-        assert!(r["held"].is_null() && r["text"].as_str().unwrap().ends_with("It saves less than 5% with this model as it is set."), "{r}");
+        assert!(r["held"].is_null() && r["text"].as_str().unwrap().ends_with("It saves less than 5% with this model's current settings."), "{r}");
         // four: what the plans say
         assert_eq!((set("users", "4").0, set("context", "32768").0), (200, 200));
         let r = shown("kv");
         assert_eq!(r["held"], Value::Null, "{r}");
-        assert!(r["text"].as_str().unwrap().ends_with("It saves about 0.3 GB with this model as it is set."), "{r}");
+        assert!(r["text"].as_str().unwrap().ends_with("It saves about 0.3 GB with this model's current settings."), "{r}");
         assert_eq!(shown("no_draft")["held"], Value::Null);
         let (code, v) = ask(addr, json!({"do": "check", "model": "a/x", "key": "kv", "value": "lossless"}));
         assert!(code == 200 && v["words"].as_str().unwrap().contains("It saves about 0.3 GB"), "{v}");
@@ -1564,16 +1576,16 @@ mod tests {
         assert!(kept.text().contains("[global]\nkv = \"lossless\"\n"), "for all models: {}", kept.text());
         assert_eq!(
             (shown("kv")["shown"].clone(), shown("no_draft")["held"].clone()),
-            (json!("On"), json!("The model does not draft while its chat memory is compressed."))
+            (json!("On"), json!("Guess ahead is off while chat memory is compressed."))
         );
-        // back to one request: it is on, is not used, and can be turned off
+        // back to one request: it is on, isn't used, and can be turned off
         assert_eq!(set("users", "1").0, 200);
         let r = shown("kv");
-        assert!(r["held"].is_null() && r["text"].as_str().unwrap().contains("It does nothing now: with a chat length of"), "{r}");
+        assert!(r["held"].is_null() && r["text"].as_str().unwrap().contains("It has no effect right now: with a chat length of"), "{r}");
         assert_eq!((shown("no_draft")["held"].clone(), set("kv", "bf16").0), (Value::Null, 200));
     }
 
-    /// What Glyd was started with goes over the file: it is shown as held there, and is not changed.
+    /// What Glyd was started with goes over the file: it is shown as held there, and isn't changed.
     #[test]
     fn a_value_from_the_start_is_held() {
         let kept = Kept::new("[model.\"a/x\"]\nusers = 3\n");
@@ -1583,9 +1595,9 @@ mod tests {
         };
         let (addr, _sv) = live_with(&Fakes::new(), None, None, true, held);
         let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
-        assert_eq!(row(&shown, "people.own", "users")["held"], "Set by the variable GLYD_USERS: it cannot be changed here.");
+        assert_eq!(row(&shown, "people.own", "users")["held"], "Set by the environment variable GLYD_USERS, so it can't be changed here.");
         assert_eq!(row(&shown, "people.own", "users")["shown"], "8");
-        assert_eq!(row(&shown, "model.own", "context")["held"], "Set by --context when Glyd was started: it cannot be changed here.");
+        assert_eq!(row(&shown, "model.own", "context")["held"], "Set with --context when Glyd was started, so it can't be changed here.");
         for (key, value) in [("users", json!("2")), ("context", json!("8192")), ("users", Value::Null)] {
             let (code, v) = ask(addr, json!({"do": "save", "model": "a/x", "key": key, "value": value}));
             assert_eq!(code, 409, "{v}");
@@ -1593,7 +1605,7 @@ mod tests {
         assert_eq!(kept.text(), "[model.\"a/x\"]\nusers = 3\n");
         // a level in the model's name is the name's
         let named = ask(addr, json!({"do": "show", "model": "a/x:penguin"})).1;
-        assert!(row(&named, "model.own", "level")["held"].as_str().unwrap().starts_with("It is part of the model's name."));
+        assert!(row(&named, "model.own", "level")["held"].as_str().unwrap().starts_with("It's part of the model's name."));
     }
 
     /// The account's own program on this computer alone: no API key's holder, no page of another origin, no other key's signature; and only the settings of the screen.
@@ -1627,7 +1639,7 @@ mod tests {
         let set = |v: &str, when: &str| ask(addr, json!({"do": "save", "model": "a/x", "key": "context", "value": v, "when": when})).1;
         let reply = sv.pool.acquire(&spec).unwrap();
         let asked = ask(addr, json!({"do": "check", "model": "a/x", "key": "context", "value": "2048"})).1;
-        assert!(asked["words"].as_str().unwrap().ends_with("It is writing a reply now."), "{asked}");
+        assert!(asked["words"].as_str().unwrap().ends_with("It's writing an answer right now."), "{asked}");
         assert_eq!(asked["ways"].as_array().unwrap().iter().map(|w| w["when"].as_str().unwrap()).collect::<Vec<_>>(), ["after", "now"]);
         set("2048", "after");
         assert!(sv.pool.is_loaded("a/x"));
@@ -1716,7 +1728,7 @@ mod tests {
         assert!(why(&v).contains("too little of the chat length"), "{v}");
         let (code, v) = set(json!(most.to_string()));
         assert_eq!((code, &v["again"]), (200, &json!(false)), "{v}");
-        assert!(v["words"].as_str().unwrap().contains("does not load again") && sv.pool.is_loaded(&spec.arg), "{v}");
+        assert!(v["words"].as_str().unwrap().contains("doesn't reload") && sv.pool.is_loaded(&spec.arg), "{v}");
         assert_eq!((listed(), kept.text()), (json!(most), format!("[global]\nreply_room = {most}\n")));
         let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
         assert_eq!(row(&shown, "answers", "reply_room")["shown"], format!("{} tokens", grouped(&most.to_string())));
@@ -1734,11 +1746,11 @@ mod tests {
         let (addr, sv) = live_with(&Fakes::new(), Some(Duration::from_secs(300)), None, true, kept.models());
         let told = |v: Value| ask(addr, v);
         let (code, v) = told(json!({"do": "try", "model": "a/x"}));
-        assert!(code == 409 && why(&v).contains("nothing is being tried"), "{v}");
+        assert!(code == 409 && why(&v).contains("Nothing is being tried"), "{v}");
         let spec = sv.spec_now(&sv.models(), "a/x").unwrap();
         let reply = sv.pool.acquire(&spec).unwrap();
         let (code, v) = told(json!({"do": "try", "model": "a/x", "begin": true}));
-        assert!(code == 409 && why(&v).contains("at work"), "{v}");
+        assert!(code == 409 && why(&v).contains("is busy"), "{v}");
         sv.pool.release(reply);
         // (`more`: what another program puts into the file meanwhile)
         let stand_in = |more: &str| {
@@ -1754,7 +1766,7 @@ mod tests {
         assert!(stand_in("").is_some());
         let of = kept.file().display().to_string();
         let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": "another"}));
-        assert!(code == 409 && why(&v).contains("not answered for"), "{v}");
+        assert!(code == 409 && why(&v).contains("haven't decided on"), "{v}");
         assert!(kept.text().contains("true"));
         let known = crate::own_settings::sum_of(&kept.text());
         let (code, v) = told(json!({"do": "try", "model": "a/x", "answer": "1", "of": of, "known": known}));
@@ -1797,7 +1809,7 @@ mod tests {
         assert_eq!(models.with_file(said).keep_alive(), Some(Duration::from_secs(600)));
         let (addr, _sv) = live_with(&Fakes::new(), None, None, true, models);
         let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
-        assert_eq!([&row(&shown, "people.own", "users")["shown"], &row(&shown, "memory.own", "keep_alive")["shown"]], ["2", "Until memory is needed"]);
+        assert_eq!([&row(&shown, "people.own", "users")["shown"], &row(&shown, "memory.own", "keep_alive")["shown"]], ["2", "Until the memory is needed"]);
         // with no model of Glyd's in use, there is what is for all of them
         let shown = ask(addr, json!({"do": "show", "model": ""})).1;
         assert_eq!(

@@ -34,8 +34,8 @@ export function DialogGlydLoad(props: { at: Where; listed: boolean; window: numb
   createEffect(on(known, (known) => known && props.onReady()))
 
   return (
-    <DialogLayout header={<DialogHeader title={trouble() ? "Not loaded" : "Loading"} />}>
-      <Show when={trouble()} fallback={<Spinner>{`Glyd loads ${props.at.model} into memory, ${seconds()} s`}</Spinner>}>
+    <DialogLayout header={<DialogHeader title={trouble() ? "Couldn't load it" : "Loading"} />}>
+      <Show when={trouble()} fallback={<Spinner>{`Loading ${props.at.model}, ${seconds()} s`}</Spinner>}>
         {(why) => (
           <box>
             <text fg={theme.text.base}>{props.at.model}</text>
@@ -43,7 +43,7 @@ export function DialogGlydLoad(props: { at: Where; listed: boolean; window: numb
           </box>
         )}
       </Show>
-      <text fg={theme.text.muted}>esc: stay with the model from before</text>
+      <text fg={theme.text.muted}>esc: keep using the previous model</text>
     </DialogLayout>
   )
 }
