@@ -8,11 +8,12 @@ every earlier format.
 
 ## v0.49.0 — 2026-12-31
 
+- What you set for a model in Glyd Code holds when the model loads again: chat length, people at once, thinking, guessing ahead, compressed chat memory, how long it stays. For a model that was downloaded ready-made the choice was kept in the settings file since 0.48.0, but taken only once Glyd was started again. One model has one set of settings now, by whatever name it is called, and a model of your own has those of the one it is made from.
 - `glyd code` asks about a first model as soon as the one it offers is known to run well here, as `glyd` does. `m` shows the others, which are looked at meanwhile.
 - Where the Hugging Face Hub takes no more requests from a connection for a while, does not answer, or cannot be reached, `glyd` and `glyd code` offer what they know by then, or say what is wrong and when to try again. Before, they said that no model fits, or to check the network, or waited.
 - A model that is downloaded after the first question of `glyd` is the one that the Hub has at that moment. Before, it could be as it was up to ten minutes earlier.
 - While Glyd Code has the terminal, `glyd` writes nothing across its screen: opening the list of models drew "looking at how ... runs here" over it. What `glyd` says meanwhile is in its log.
-- Glyd Code says what to do where a project's instructions (`AGENTS.md`) are too long for the chat: pick a longer chat length, with the longest that this computer holds, or shorten the file. Until now it ended in words about a "compaction request".
+- Glyd Code says what to do where a project's instructions (`AGENTS.md`) are too long for the chat: pick a longer chat length or shorten the file. Until now it ended in words about a "compaction request".
 - Glyd's settings on Glyd Code's page are there after a reload, in a second tab and in a tab that is opened again. The browser answered with a copy of the page that it had kept, from which Glyd takes no settings. It keeps none now, and a browser that has one from an earlier version lets it go the next time the page is opened.
 - A chat at the terminal no longer has a line of the engine's start behind its prompt, for models that keep a state for each guess (LFM3).
 - A model's first download that was stopped goes on: `glyd code` started again downloads the rest. Until now it took the part for the whole model, and each start ended in an error until `glyd pull` was run. `glyd ls` lists such a model apart, with what the download goes on from and the command for the rest, which names the file where one GGUF file of several was chosen. It is in no list that a model is chosen from.

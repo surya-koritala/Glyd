@@ -27,7 +27,7 @@ test("instructions that are longer than the chat: what they are, and the one thi
 })
 
 test("where Glyd does not say what fits, or not in time, the way is said without a number", async () => {
-  const plain = "This project's instructions are too long for this chat. Pick a longer chat length: /glyd, Chat length."
+  const plain = "This project's instructions are too long for this chat. Pick a longer chat length if there is one (/glyd, Chat length), or shorten CLAUDE.md."
   expect(await words(full, async () => ({ trouble: "no" }), false)).toBe(plain)
   expect(await words(full, async () => Promise.reject(new Error("gone")), false)).toBe(plain)
   expect(await words(full, () => new Promise(() => {}), false, 20)).toBe(plain)
