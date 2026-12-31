@@ -3,7 +3,10 @@
 //!
 //! They are known by the test's own folder, which each of them has as its home (or as its settings', where a test is about an account with no home), and never by a name: a person's own Glyd may run beside them. A second copy of the test program
 //! (`as_the_guard`) waits for the test's end at a pipe that only the test holds, and ends them then. Where that copy was killed too, the next start of a program of tests does it.
-//! On Linux, where /proc says what home a program has; elsewhere the tests end what they started themselves.
+//!
+//! This is Linux's, where /proc says what home a program has. What is left on Windows and a Mac: a test that fails there ends the programs that it holds itself, by their `Drop`; one that is
+//! killed ends nothing, and no next start looks for what stayed. No test starts a background service there that outlives it (`code_service` is Linux's alone); a `glyd serve` or a service that
+//! a test holds would stay where the test is killed.
 #![allow(dead_code)]
 
 use std::path::Path;

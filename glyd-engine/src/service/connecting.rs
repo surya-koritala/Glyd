@@ -81,7 +81,8 @@ fn shown(l: &Look, servers: &[There], model: Option<&str>) -> Value {
         Stands::Connected => {
             let to = l.to.as_ref().map_or("Glyd", |t| t.1.as_str());
             let here = l.to.as_ref().and_then(|(base, _)| servers.iter().find(|s| s.found.base() == *base));
-            let other = model.filter(|m| *m != to && here.is_some_and(|s| s.with(m).is_some())).filter(|_| l.lines.is_none());
+            let another = |m: &&str| crate::config::ident(m) != crate::config::ident(to);
+            let other = model.filter(another).filter(|m| here.is_some_and(|s| s.with(m).is_some())).filter(|_| l.lines.is_none());
             let mut all = vec![does("works", "Test")];
             all.extend(other.map(|_| does("switch", "Use this chat's model")));
             all.push(does("disconnect", "Disconnect"));

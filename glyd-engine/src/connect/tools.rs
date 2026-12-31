@@ -139,10 +139,16 @@ pub struct There {
 }
 
 impl There {
-    /// The server with `name` as its model. None: it has no such model.
+    /// The server with `name` as its model. None: it has no such model. (A model has several names: its short one, its repo's, that of a ready-made download of it. The server takes each, and
+    /// `config::ident` says which of them are one.)
     pub fn with(&self, name: &str) -> Option<Found> {
-        let m = self.models.iter().find(|m| m.name == name)?;
-        Some(Found { model: m.name.clone(), window: m.window, ..self.found.clone() })
+        self.with_by(name, &crate::config::ident)
+    }
+
+    fn with_by(&self, name: &str, ident: crate::config::Ident) -> Option<Found> {
+        let same = || self.models.iter().find(|m| ident(&m.name) == ident(name));
+        let m = self.models.iter().find(|m| m.name == name).or_else(same)?;
+        Some(Found { model: name.to_string(), window: m.window, ..self.found.clone() })
     }
 
     /// Asks the background service for the context of each model that is loaded: its list has none. (Of a model that is not loaded it is not asked: it would load it.)
@@ -445,6 +451,22 @@ mod tests {
     }
 
     /// Lines that a person wrote under a name of their own count as theirs do: the server's address and a model of it are in the file.
+    /// A model by another of its names is the same one, and stays under the name that the tool has; at another level it is another model.
+    #[test]
+    fn a_model_is_known_by_each_of_its_names() {
+        let s = there(8001, &[("short:7b:wren", Some(65_536)), ("org/m", None)]);
+        let ident = |name: &str| match name {
+            "short:7b:wren" | "glyd/Long-7B-wren" | "org/Long-7B:wren" => ("org/Long-7B".to_string(), Some("wren".to_string())),
+            "org/Long-7B:kestrel" => ("org/Long-7B".to_string(), Some("kestrel".to_string())),
+            other => (other.to_string(), None),
+        };
+        let of = |name: &str| s.with_by(name, &ident).map(|f| (f.model, f.window));
+        for name in ["short:7b:wren", "glyd/Long-7B-wren", "org/Long-7B:wren"] {
+            assert_eq!(of(name), Some((name.to_string(), Some(65_536))));
+        }
+        assert_eq!((of("org/Long-7B:kestrel"), of("org/other"), of("org/m")), (None, None, Some(("org/m".to_string(), None))));
+    }
+
     #[test]
     fn lines_put_in_by_hand_are_seen() {
         let s = there(8001, &[("org/m", Some(65_536))]);
