@@ -1,2 +1,0 @@
-- `model_folders` in the config file (`glyd config set model_folders /data/models`) names folders of your own with models in them: `glyd ls` lists what is there beside the models of Ollama, LM Studio and llama.cpp, and nothing in them is changed.
-- `glyd run`, `glyd serve` and `glyd fit` take a model in LM Studio's, llama.cpp's or your own folders by the name of its file or folder. A Hub name that LM Studio has here already says so before it is downloaded.

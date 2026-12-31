@@ -161,6 +161,18 @@ mod tests {
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
     }
 
+    /// Returns once no request is there and no sequence runs or waits, by the figures that the benchmark looks at. A reply is with its client a moment before the
+    /// scheduler's round that ended it writes them, and a benchmark asked for in that moment is refused.
+    fn idle(rt: &crate::runtime::context::Context) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let since = std::time::Instant::now();
+        let left = || (rt.users.load(Relaxed), rt.sched[5].load(Relaxed), rt.sched[6].load(Relaxed));
+        while left() != (0, 0, 0) {
+            assert!(since.elapsed().as_secs() < 20, "requests, sequences that run and that wait: {:?}", left());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// The rounds: one sequence then the scheduler's most, at a short and a longer prompt, each within the context.
     #[test]
     fn the_rounds_are_one_row_and_the_most_at_two_lengths() {
@@ -273,6 +285,7 @@ mod tests {
             asked.elapsed()
         };
         let alone = ask(" w4 w5 w6");
+        idle(&rt);
         let t = std::time::Instant::now();
         let bench = std::thread::spawn(move || post(addr, "", true));
         std::thread::sleep(std::time::Duration::from_millis(150));
