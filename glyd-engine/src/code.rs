@@ -1616,7 +1616,7 @@ fn moved(asker: &Asker, port: u16, own: &std::sync::Mutex<Option<Own>>) -> Resul
     let held = on_the_background(asker, to)?;
     let windows = asker.ask(Role::Service, port, service::WINDOW, None, ANSWER)?;
     if windows["joined"].as_u64() > Some(0) {
-        return Err("another window of Glyd Code works on it. The next window you open uses the background service".into());
+        return Err("more than one of its windows is open. Once you've closed them all, it uses the background service too".into());
     }
     let list = asker.ask(Role::Service, port, "/v1/models", None, ANSWER)?;
     let loaded = list["data"].as_array().into_iter().flatten().find(|m| m["status"] == "loaded").and_then(|m| m["id"].as_str()).map(str::to_string);

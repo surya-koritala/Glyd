@@ -190,8 +190,14 @@ fn runs(words: &[&str]) -> Does {
     Does::Runs(words.iter().map(|w| w.to_string()).collect())
 }
 
-/// What turning on the background service means for the window that does it, whose model took `secs` to load the last time (0: it is not known).
-fn goes_over(secs: f64) -> String {
+/// What turning on the background service means for the model of the window that does it. `moves`: it can go over to that one. `others`: the windows that share its service. `secs`: how long
+/// the model took to load the last time (0: it is not known).
+fn own_copy(moves: bool, others: usize, secs: f64) -> String {
+    match (moves, others) {
+        (true, 0) => {}
+        (false, 0) => return "This window keeps its own copy of the model until you close it.".into(),
+        _ => return "More than one window of Glyd Code is open, so they keep the copy of the model that they share. Once you've closed them all, Glyd Code uses it too.".into(),
+    }
     let about = match secs {
         s if s <= 0.0 => String::new(),
         s if s < 100.0 => format!(", which takes about {} seconds", ((s / 5.0).ceil() * 5.0).max(5.0)),
@@ -641,8 +647,9 @@ impl Server {
         let turns_on = v["mend"] == "start" || v["mend"] == "login" && v["on"] == true && said["shown"]["installed"] != true;
         if self.models().agent && said["ask"] == true && turns_on {
             let secs = self.pool.loaded_keys().iter().filter_map(|k| self.pool.last_load(k)).fold(0.0, f64::max);
+            let others = self.windows.get().map_or(0, |w| w.others());
             if let Some(l) = said["words"].as_array_mut() {
-                l.push(goes_over(secs).into());
+                l.push(own_copy(v["moves"] == true, others, secs).into());
             }
         }
         Ok(said)
@@ -664,10 +671,12 @@ mod tests {
 
     #[test]
     fn a_window_is_told_that_its_model_loads_once_more() {
-        assert!(goes_over(0.0).ends_with("loads once more for that."));
-        assert!(
-            goes_over(2.1).ends_with("about 5 seconds.") && goes_over(31.0).ends_with("about 35 seconds.") && goes_over(130.0).ends_with("about 3 minutes.")
-        );
+        let goes = |secs: f64| own_copy(true, 0, secs);
+        assert!(goes(0.0).ends_with("loads once more for that."));
+        assert!(goes(2.1).ends_with("about 5 seconds.") && goes(31.0).ends_with("about 35 seconds.") && goes(130.0).ends_with("about 3 minutes."));
+        // (one that does not go over is promised nothing of the kind)
+        assert!(own_copy(false, 0, 9.0).contains("keeps its own copy") && own_copy(true, 1, 9.0).contains("Once you've closed them all"));
+        assert_eq!(own_copy(false, 1, 9.0), own_copy(true, 1, 9.0));
     }
 
     #[test]

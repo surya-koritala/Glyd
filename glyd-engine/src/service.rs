@@ -4738,6 +4738,11 @@ impl Behind {
         Arc::new(Behind { port: port.into(), again: Some(again), turn: Mutex::default(), held, own, gate: Gate::default(), pulls: 0.into() })
     }
 
+    /// Whether this window is on a service of its own that it can go over from.
+    fn can_go(&self) -> bool {
+        self.own.as_ref().is_some_and(|(own, _)| *own == self.port())
+    }
+
     /// Over to the background service, which the person turned on from this window: the answers that are being written end where they began, and what is asked meanwhile waits. None: the
     /// window is not on a service of its own. Err: why it stays there.
     fn over(&self) -> Option<Result<(), String>> {
@@ -4904,6 +4909,8 @@ impl Towards {
         if let Some(o) = v.as_object_mut() {
             o.insert("known".into(), kept.known_sum().into());
             o.insert("of".into(), kept.path().display().to_string().into());
+            // (what a person is told before they turn the background service on: whether this window goes over to it)
+            o.insert("moves".into(), self.behind.can_go().into());
         }
         // (until its answer is here, and the change with it known; no longer than the program waits for it)
         // (a choice of what `glyd tune` found is written by that, as long as it takes; a look at how far it is changes nothing)
@@ -11410,7 +11417,7 @@ mod way_tests {
             assert_eq!(over.join().unwrap(), Some(Ok(())));
             assert!(second.join().unwrap().ends_with("the new one"));
         });
-        assert_eq!((behind.port(), behind.over(), moves.load(Ordering::SeqCst)), (new, None, 1));
+        assert_eq!((behind.port(), behind.can_go(), behind.over(), moves.load(Ordering::SeqCst)), (new, false, None, 1));
         assert_eq!(asked.lock().unwrap().iter().filter(|a| a.starts_with(WINDOW)).count(), 1);
     }
 
@@ -11422,6 +11429,7 @@ mod way_tests {
         serves(l, "the old one", Instant::now());
         let behind = Behind::own(port, Box::new(|| Err("no room for it there".into())), Box::new(|| panic!("another one was started")));
         let way = Way::to(behind.clone(), Role::Service, "mine", None, None, None).unwrap();
+        assert!(behind.can_go() && !Behind::at(port).can_go());
         assert_eq!(behind.over(), Some(Err("no room for it there".into())));
         assert!(text_of(ask(&way, &way.key, b"words")).ends_with("the old one"));
         let one = Counted::of(&behind.pulls);

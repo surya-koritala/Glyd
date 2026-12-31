@@ -153,7 +153,7 @@ impl Connecting {
             Some((s, f)) => Some((s, v["model"].as_str().filter(|_| v["switch"] == true).and_then(|m| s.with(m)).unwrap_or_else(|| f.clone()))),
             None => goal(&servers, v["model"].as_str()),
         };
-        let Some((s, f)) = to else { return self.first(sv, t) };
+        let Some((s, f)) = to else { return self.first(sv, t, v) };
         // (a service gives an app more of a chat than a question gets, once the model is loaded for it; the memory may be another a moment later, and the yes is to the lines that were shown)
         let said = v["yes"]["context"].as_u64().map(|n| n as usize).filter(|_| s.service);
         let gives = said.or_else(|| s.service.then(|| (self.around.window)(sv, s, &f.model, false)).flatten());
@@ -192,8 +192,12 @@ impl Connecting {
 
     /// Where no Glyd runs that a tool could be connected to: the background service is turned on first, by the mend of Health that does it (`mend`, as the screen sends it on), and
     /// the same request is then answered with the lines of the file.
-    fn first(&self, sv: &Server, t: &Tool) -> Result<Value, No> {
-        let way = |mend: Value| Some(sv.mend(&mend).ok().filter(|a| a["ask"] == true).map(|a| (mend, a))).flatten();
+    fn first(&self, sv: &Server, t: &Tool, v: &Value) -> Result<Value, No> {
+        let way = |mend: Value| {
+            let mut asked = mend.clone();
+            asked["moves"] = v["moves"].clone();
+            Some(sv.mend(&asked).ok().filter(|a| a["ask"] == true).map(|a| (mend, a))).flatten()
+        };
         // (set up already, and not running: it is started)
         let found = way(json!({"do": "mend", "mend": "start"})).or_else(|| way(json!({"do": "mend", "mend": "login", "on": true})));
         let Some((mut mend, a)) = found else {
