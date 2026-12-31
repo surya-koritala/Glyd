@@ -420,6 +420,9 @@ pub fn another<S: Socket>(s: &S) -> std::io::Result<S> {
     Ok(own)
 }
 
+#[cfg(windows)]
+pub use win::Job;
+
 /// The number `l` has in a program that `spawn_holding` started with it.
 pub fn number_of(l: &std::net::TcpListener) -> u64 {
     #[cfg(unix)]
@@ -851,6 +854,145 @@ pub mod win {
         // SAFETY: as above.
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         out
+    }
+
+    /// A program and all that come from it, held together (a job object of Windows; it may be inside of another).
+    pub struct Job(*mut c_void);
+
+    /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobLimits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        least_working_set: usize,
+        most_working_set: usize,
+        most_processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    /// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobCounts {
+        times: [i64; 4],
+        page_faults: u32,
+        all: u32,
+        running: u32,
+        ended_by_a_limit: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, bytes: u32) -> i32;
+        fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, bytes: u32, wrote: *mut u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn DuplicateHandle(from: *mut c_void, handle: *mut c_void, to: *mut c_void, made: *mut *mut c_void, access: u32, inherit: i32, options: u32) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process: *mut c_void) -> i32;
+    }
+
+    impl Job {
+        /// An empty one. What is in it ends with the last process that has it (`give`), until `let_go`. A program that asks for it at its start leaves it.
+        pub fn new() -> std::io::Result<Job> {
+            const ENDS_WITH_ITS_LAST_HANDLE: u32 = 0x2000;
+            // SAFETY: no name and no attributes; a handle of this process's own, or none.
+            let job = Job(unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) });
+            match job.0.is_null() {
+                true => Err(std::io::Error::last_os_error()),
+                false => job.limit(ENDS_WITH_ITS_LAST_HANDLE).map(|()| job),
+            }
+        }
+
+        fn limit(&self, flags: u32) -> std::io::Result<()> {
+            const MAY_BE_LEFT: u32 = 0x800;
+            const EXTENDED_LIMITS: i32 = 9;
+            let l = JobLimits { flags: flags | MAY_BE_LEFT, ..Default::default() };
+            // SAFETY: a handle of this process's own, and a struct of the size said, which is read.
+            match unsafe { SetInformationJobObject(self.0, EXTENDED_LIMITS, (&raw const l).cast(), std::mem::size_of_val(&l) as u32) } {
+                0 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        }
+
+        /// What is in it outlives the processes that have it.
+        pub fn let_go(&self) {
+            let _ = self.limit(0);
+        }
+
+        /// The one that this process was given by the number `n`.
+        pub fn given(n: u64) -> Job {
+            Job(n as usize as *mut c_void)
+        }
+
+        /// It is `process`'s too: its number there.
+        pub fn give(&self, process: &std::process::Child) -> std::io::Result<u64> {
+            use std::os::windows::io::AsRawHandle;
+            const AS_THIS_ONE: u32 = 2;
+            let mut there = std::ptr::null_mut();
+            // SAFETY: handles of this process's own, open here; the number that is written is of the other process.
+            let r = unsafe { DuplicateHandle(GetCurrentProcess(), self.0, process.as_raw_handle().cast(), &mut there, 0, 0, AS_THIS_ONE) };
+            if r == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(there as usize as u64)
+            }
+        }
+
+        /// `c` started in it. (One that cannot be held so runs all the same.)
+        pub fn start(&self, c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+            use std::os::windows::{io::AsRawHandle, process::CommandExt};
+            const SUSPENDED: u32 = 4;
+            let mut child = c.creation_flags(SUSPENDED).spawn()?;
+            let process = child.as_raw_handle().cast();
+            // (nothing of it has run until it is in the job, so nothing that it starts is outside)
+            // SAFETY: handles of this process's own, open here.
+            let r = unsafe {
+                AssignProcessToJobObject(self.0, process);
+                NtResumeProcess(process)
+            };
+            if r < 0 {
+                let _ = child.kill();
+                return Err(std::io::Error::other(format!("Windows did not let it run: {r:#x}")));
+            }
+            Ok(child)
+        }
+
+        /// How many run in it.
+        pub fn running(&self) -> u32 {
+            const COUNTS: i32 = 1;
+            let mut c = JobCounts::default();
+            // SAFETY: a handle of this process's own, and a struct of the size said, which is written.
+            let r = unsafe { QueryInformationJobObject(self.0, COUNTS, (&raw mut c).cast(), std::mem::size_of_val(&c) as u32, std::ptr::null_mut()) };
+            if r == 0 {
+                0
+            } else {
+                c.running
+            }
+        }
+
+        /// All of them ended, at once.
+        pub fn end(&self) {
+            // SAFETY: a handle of this process's own.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: a handle of this process's own, which nothing else closes.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 
     /// The file marked sparse (FSCTL_SET_SPARSE); a refusal leaves it as it was, only slower to fill out of order.

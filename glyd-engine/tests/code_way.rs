@@ -144,15 +144,20 @@ impl Home {
         std::fs::create_dir_all(home.join("bin")).unwrap();
         std::fs::create_dir_all(home.join("project")).unwrap();
         std::fs::write(home.join("state/glyd/service.secret"), secret(name)).unwrap();
+        #[cfg(windows)]
+        handles::kept_here();
         // (as npm's: a script that starts the program and waits for it)
         let itself = std::env::current_exe().unwrap();
         let (file, script) = if cfg!(windows) {
             let script = "@echo off\r\nif \"%1\"==\"--version\" (echo SAYS& exit /b 0)\r\nif \"%1\"==\"models\" (echo glyd/model& exit /b 0)\r\n\
-                          if \"%1\"==\"session\" (echo []& exit /b 0)\r\nset \"AS_OPENCODE=HOME\"\r\n\"ITSELF\" as_opencode --exact --nocapture\r\nexit /b 0\r\n";
+                          if \"%1\"==\"session\" (echo []& exit /b 0)\r\nset \"AS_OPENCODE=HOME\"\r\n\
+                          if exist \"HOME\\leaves\" (start \"\" /b \"ITSELF\" as_opencode --exact --nocapture& exit /b 0)\r\n\
+                          \"ITSELF\" as_opencode --exact --nocapture\r\nexit /b 0\r\n";
             ("bin/opencode.cmd", script)
         } else {
             let script = "#!/bin/sh\ncase \"$1\" in --version) echo 'SAYS'; exit;; models) echo glyd/model; exit;; session) echo '[]'; exit;; esac\n\
-                          AS_OPENCODE='HOME' 'ITSELF' as_opencode --exact --nocapture\nexit 0\n";
+                          export AS_OPENCODE='HOME'\nif [ -e 'HOME/leaves' ]; then 'ITSELF' as_opencode --exact --nocapture & exit 0; fi\n\
+                          'ITSELF' as_opencode --exact --nocapture\nexit 0\n";
             ("bin/opencode", script)
         };
         let script = script.replace("SAYS", if ours { "Glyd Code 9.9.9" } else { "opencode v2.6.7" });
@@ -221,14 +226,21 @@ fn processes() -> Vec<(u32, u32)> {
     #[cfg(windows)]
     let mut c = Command::new("powershell.exe");
     #[cfg(windows)]
-    c.args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) R\" }"]);
+    c.args([
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) R $(if ($_.CreationDate) { $_.CreationDate.Ticks } else { 0 })\" }",
+    ]);
     let said = c.stdin(Stdio::null()).output().unwrap();
     assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
     let of = |l: &str| {
         let f: Vec<&str> = l.split_whitespace().collect();
-        (!f[2].starts_with('Z')).then(|| (f[0].parse().unwrap(), f[1].parse().unwrap()))
+        (!f[2].starts_with('Z')).then(|| (f[0].parse().unwrap(), f[1].parse().unwrap(), f.get(3).map_or(0, |t| t.parse().unwrap())))
     };
-    String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.trim().is_empty()).filter_map(of).collect()
+    let all: Vec<(u32, u32, u64)> = String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.trim().is_empty()).filter_map(of).collect();
+    // (Windows gives a number again, and says it still of what came from the one that had it before: one that is younger is not where a process comes from)
+    let from = |n: u32, born: u64| all.iter().find(|p| p.0 == n && p.2 <= born).map_or(0, |p| p.0);
+    all.iter().map(|&(n, of, born)| (n, from(of, born))).collect()
 }
 
 /// Every process that comes from `first`.
@@ -242,46 +254,51 @@ fn all_from(first: u32) -> Vec<u32> {
     of.split_off(1)
 }
 
-/// The addresses of the internet sockets that this process has, whoever made them: each of its handles is asked, in a thread of its own. On Windows a pipe that is being read does not answer
-/// until it has something, and nor may any later call for a socket in the same process: this is the last thing that one does.
+/// The numbers of this process's handles, and Windows' marks of one: whether what is started gets it too.
+#[cfg(windows)]
+mod handles {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetHandleInformation(h: usize, marks: *mut u32) -> i32;
+        fn SetHandleInformation(h: usize, of: u32, marks: u32) -> i32;
+    }
+
+    pub fn all() -> Vec<usize> {
+        // SAFETY: a number that is no handle of this process is refused; a word of this process's own is written.
+        (1..16384).map(|n| n * 4).filter(|h| unsafe { GetHandleInformation(*h, &mut 0) } != 0).collect()
+    }
+
+    /// What this process was given by those that started it (a shell's pipes) goes no further: one that somebody reads does not answer who asks it whether it is a socket.
+    pub fn kept_here() {
+        for h in all() {
+            // SAFETY: a mark of a handle of this process's own is taken off; std gives a program its standard handles as copies.
+            unsafe { SetHandleInformation(h, 1, 0) };
+        }
+    }
+}
+
+/// The addresses of the internet sockets that this process has, whoever made them.
 fn sockets() -> Vec<String> {
+    let mut found = Vec::new();
     #[cfg(windows)]
-    let (all, named) = {
+    let all = handles::all();
+    #[cfg(unix)]
+    let all = 0..256;
+    for n in all {
+        #[cfg(windows)]
         #[link(name = "ws2_32")]
         extern "system" {
             fn getsockname(s: usize, name: *mut u8, len: *mut i32) -> i32;
         }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetHandleInformation(h: usize, flags: *mut u32) -> i32;
-        }
-        // SAFETY: a number that is no handle of this process is refused, and one that is no socket; the buffers are of the lengths said.
-        let here = |h: &usize| unsafe { GetHandleInformation(*h, &mut 0) != 0 };
-        let named = |h: usize, a: &mut [u8; 128]| unsafe { getsockname(h, a.as_mut_ptr(), &mut 128) == 0 };
-        ((1..16384).map(|n| n * 4).filter(here).collect::<Vec<usize>>(), named)
-    };
-    #[cfg(unix)]
-    let (all, named) = {
+        #[cfg(unix)]
         extern "C" {
             fn getsockname(s: i32, name: *mut u8, len: *mut u32) -> i32;
         }
+        let mut a = [0u8; 128];
         // SAFETY: a number that is no socket of this process is refused; the buffer is of the length said.
-        let named = |fd: usize, a: &mut [u8; 128]| unsafe { getsockname(fd as i32, a.as_mut_ptr(), &mut 128) == 0 };
-        ((0..256).collect::<Vec<usize>>(), named)
-    };
-    let (tell, told) = std::sync::mpsc::channel();
-    for n in all {
-        let tell = tell.clone();
-        std::thread::spawn(move || {
-            let mut a = [0u8; 128];
-            let _ = tell.send(named(n, &mut a).then_some(a));
-        });
-    }
-    drop(tell);
-    let until = Instant::now() + Duration::from_secs(2);
-    let mut found = Vec::new();
-    while let Ok(a) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        let Some(a) = a else { continue };
+        if unsafe { getsockname(n, a.as_mut_ptr(), &mut 128) } != 0 {
+            continue;
+        }
         let port = u16::from_be_bytes([a[2], a[3]]);
         // (the family: two bytes, on a Mac the second alone. 2 is IPv4, and IPv6 has a number of each system's own)
         match if cfg!(target_os = "macos") { a[1] } else { a[0] } {
@@ -291,6 +308,12 @@ fn sockets() -> Vec<String> {
         }
     }
     found
+}
+
+/// One test at a time: they share the ports where `glyd code` looks for a server, and each of them asks what it finds there who it is.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// OpenCode's stand-in (this very program, started by the script of `Home`): it asks the address it was given twice, the second time when it is told to, and then
@@ -355,6 +378,7 @@ fn as_what_opencode_starts() {
 
 #[test]
 fn a_program_that_takes_the_port_of_a_server_that_has_ended_gets_nothing() {
+    let _one = alone();
     let mut server = Program::server("taken");
     let home = Home::code("taken");
     let one = home.file("one");
@@ -374,6 +398,7 @@ fn a_program_that_takes_the_port_of_a_server_that_has_ended_gets_nothing() {
 
 #[test]
 fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() {
+    let _one = alone();
     let _server = Program::server("killed");
     let mut home = Home::code("killed");
     let address = home.file("address");
@@ -392,8 +417,17 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     home.1.kill().unwrap();
     home.1.wait().unwrap();
     let (killed, mut tries) = (Instant::now(), 0);
-    while matches!(held.read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
-        assert!(TcpListener::bind(&address).is_err(), "another program can have {address} while OpenCode runs");
+    let mut runs = || matches!(held.read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    while runs() {
+        if TcpListener::bind(&address).is_ok() {
+            // (Windows counts a process out as it runs no more, and closes what it held a moment after that)
+            let free = Instant::now();
+            while runs() {
+                assert!(cfg!(windows) && free.elapsed() < Duration::from_millis(500), "another program can have {address} while OpenCode runs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            break;
+        }
         assert!(killed.elapsed() < Duration::from_secs(30), "OpenCode did not end with glyd code");
         tries += 1;
         std::thread::sleep(Duration::from_millis(5));
@@ -411,8 +445,7 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
     for l in later.lines() {
         assert!(l.split(' ').next().unwrap().parse::<u64>().unwrap() < 2_000, "a request waited: {l}");
     }
-    // soon after the kill nothing of what it started runs, and the port is free. (On Windows the last to end waits for the system's `taskkill`, which may take long
-    // on a computer that has just started)
+    // soon after the kill nothing of what it started runs, and the port is free. (On Windows the look at the processes itself may take long on a computer that has just started)
     let most = Duration::from_secs(if cfg!(windows) { 60 } else { 10 });
     loop {
         let left: Vec<u32> = processes().into_iter().map(|(n, _)| n).filter(|n| started.contains(n)).collect();
@@ -429,6 +462,7 @@ fn what_glyd_code_opened_ends_with_it_and_its_port_is_nobody_elses_until_then() 
 /// The address is kept by `glyd code` and its guard: the program that is opened gives what it starts no listener and no connection, as it is given none.
 #[test]
 fn what_glyd_code_opens_is_given_no_socket() {
+    let _one = alone();
     let _server = Program::server("sockets");
     let home = Home::with("sockets", &["code", "--", "run", "x"], false, &|home| std::fs::write(home.join("look"), "").unwrap());
     let said = home.file("sockets");
@@ -438,9 +472,58 @@ fn what_glyd_code_opens_is_given_no_socket() {
     assert!(home.file("one").contains("of the model"), "and it is answered there");
 }
 
+/// Where the program that is opened is a script, and that one ends while what it started goes on, the address is nobody else's for as long as that one runs, and it is told there that
+/// `glyd code` has ended.
+#[test]
+fn the_address_is_kept_for_what_a_script_left_running() {
+    let _one = alone();
+    let _server = Program::server("left");
+    let mut home = Home::with("left", &["code", "--", "run", "x"], false, &|home| std::fs::write(home.join("leaves"), "").unwrap());
+    let address = home.file("address");
+    home.said();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(TcpListener::bind(&address).is_err(), "another program can have {address} while OpenCode runs");
+    std::fs::write(home.0.join("go"), "now\n").unwrap();
+    let two = home.file("two");
+    assert!(two.contains("502 Bad Gateway") && two.contains("glyd code has ended"), "{two}");
+    assert!(TcpListener::bind(&address).is_err());
+    // it ends too, and then the port is free
+    std::fs::write(home.0.join("stay"), "0\n").unwrap();
+    let ended = Instant::now();
+    while TcpListener::bind(&address).is_err() {
+        assert!(ended.elapsed() < Duration::from_secs(30), "{address} is still held");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `glyd code` that is asked to end ends all of what it opened, also where that is a script, which ends before what it started (here one that is deaf to the same request).
+#[cfg(unix)]
+#[test]
+fn what_a_script_left_running_ends_where_glyd_code_is_asked_to_end() {
+    let _one = alone();
+    let _server = Program::server("asked");
+    let mut home = Home::code("asked");
+    let address = home.file("address");
+    home.file("one");
+    let started = all_from(home.1.id());
+    assert!(started.len() >= 3, "{started:?}");
+    assert!(Command::new("kill").arg(home.1.id().to_string()).status().unwrap().success());
+    home.said();
+    let ended = Instant::now();
+    while processes().iter().any(|(n, _)| started.contains(n)) || TcpListener::bind(&address).is_err() {
+        assert!(
+            ended.elapsed() < Duration::from_secs(20),
+            "of {started:?} there runs still: {:?}",
+            processes().iter().filter(|(n, _)| started.contains(n)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A model is a path only where it is written as one, as in ./NAME: with the name given, and with none, where it is the one of the last time.
 #[test]
 fn a_name_is_the_model_by_that_name_and_a_path_the_folder() {
+    let _one = alone();
     let mut wrong = Vec::new();
     for (i, ours) in [false, true].into_iter().enumerate() {
         for (n, words, kept, read, other) in [
@@ -465,6 +548,7 @@ fn a_name_is_the_model_by_that_name_and_a_path_the_folder() {
 /// The same where a server runs the model by that name: it is the one that answers, and its name is what is kept for the next time.
 #[test]
 fn a_servers_model_is_kept_by_its_name() {
+    let _one = alone();
     for (n, words) in [("given", &["code", "org/model", "--", "run", "x"][..]), ("none", &["code", "--", "run", "x"][..])] {
         let name = format!("kept{n}");
         let _server = Program::server(&name);

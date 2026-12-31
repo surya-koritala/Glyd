@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+mod kin;
 mod more;
 mod named;
 pub(crate) mod tool_servers;
@@ -1811,7 +1812,10 @@ fn apart(c: &mut Command) {
 /// What ends OpenCode when this process is gone and has not seen it end: a `glyd code` that waits on a pipe this one holds. It alone is given the listener of the
 /// address OpenCode knows (`service::Way`), so that the port is nobody else's while OpenCode runs, and until nothing of OpenCode runs any more it answers there
 /// that `glyd code` has ended. OpenCode, and what it starts, are given none of this process's handles.
-struct Guard(Child);
+struct Guard {
+    process: Child,
+    kin: kin::Kin,
+}
 
 impl Guard {
     fn stand(held: &std::net::TcpListener) -> Result<Guard, String> {
@@ -1823,44 +1827,64 @@ impl Guard {
         c.args(["--exact", "code::tests::the_guard_of_the_other_tests"]);
         c.env(GUARD, crate::os::number_of(held).to_string()).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         apart(&mut c);
-        crate::os::spawn_holding(&mut c, held).map(Guard).map_err(|e| format!("a part of glyd code did not start: {e}"))
+        let process = crate::os::spawn_holding(&mut c, held).map_err(|e| format!("a part of glyd code did not start: {e}"))?;
+        Ok(Guard { process, kin: kin::Kin::new(held.local_addr().map_or(0, |a| a.port())) })
     }
 
-    /// `opencode` is the one.
-    fn watch(&mut self, opencode: &Child) {
-        let _ = self.0.stdin.as_mut().map(|i| writeln!(i, "{}", opencode.id()));
+    /// OpenCode, started by `c`: this is the one.
+    fn open(&mut self, name: &str, c: &mut Command) -> Result<Child, String> {
+        let opencode = self.kin.start(c).map_err(|e| format!("{name} did not start: {e}"))?;
+        let kin = self.kin.tell(&self.process);
+        let _ = self.process.stdin.as_mut().map(|i| writeln!(i, "{} {kin}", opencode.id()));
+        Ok(opencode)
     }
 
-    /// OpenCode has ended.
-    fn done(mut self) {
-        let _ = self.0.stdin.take().map(|mut i| writeln!(i, "ended"));
-        let _ = self.0.wait();
+    /// OpenCode has ended: by itself, or as this process `asked` it to. Then what is left of it is ended too: the guard is told nothing.
+    fn done(mut self, asked: bool) {
+        let mut pipe = self.process.stdin.take();
+        if !asked {
+            self.kin.let_go();
+            let _ = pipe.as_mut().map(|i| writeln!(i, "ended"));
+        }
+        drop(pipe);
+        // (it ends at once, or stays for as long as something of OpenCode's runs)
+        let until = Instant::now() + Duration::from_millis(300);
+        while matches!(self.process.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
-/// In the process that `Guard` started, which has the listener `held`: what it is told is OpenCode's number, and then that it has ended. A pipe that closes on the
-/// first alone was held by a process that is gone.
+/// In the process that `Guard` started, which has the listener `held`: what it is told is OpenCode's number and what came from it is known by (`kin`), and then that it has ended. A pipe that
+/// closes on the first alone was held by a process that is gone.
 fn guard(held: std::net::TcpListener) -> i32 {
+    let port = held.local_addr().map_or(0, |a| a.port());
     let mut said = String::new();
     let _ = std::io::stdin().read_to_string(&mut said);
     let mut lines = said.lines();
-    if let (Some(Ok(opencode)), None) = (lines.next().map(str::parse::<u32>), lines.next()) {
-        std::thread::spawn(move || service::answer_all(&held, 502, "glyd code has ended, and the model's address with it: start glyd code again"));
-        end_all(opencode);
+    let told = lines.next().and_then(|l| l.split_once(' ')).and_then(|(n, kin)| Some((n.parse::<u32>().ok()?, kin::Kin::told(kin.parse().ok()?, port))));
+    let (Some((opencode, kin)), ended) = (told, lines.next().is_some()) else { return 0 };
+    if ended && kin.left().is_empty() {
+        return 0;
     }
+    std::thread::spawn(move || service::answer_all(&held, 502, "glyd code has ended, and the model's address with it: start glyd code again"));
+    if !ended {
+        kin.end(opencode);
+    }
+    kin.wait();
     0
 }
 
-/// `first` and every process that comes from it, ended: asked to, as OpenCode then gives the terminal back, and killed where one has not in five seconds.
+/// The processes `first` and every one that comes from them, ended: asked to, as OpenCode then gives the terminal back, and killed where one has not in five seconds.
 #[cfg(unix)]
-fn end_all(first: u32) {
+fn end_all(first: &[u32]) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     let (mut asked, mut patience) = (Vec::new(), Instant::now() + Duration::from_secs(5));
     loop {
         let here = processes();
-        let mut of = vec![first];
+        let mut of = first.to_vec();
         let mut at = 0;
         while let Some(&p) = of.get(at) {
             of.extend(here.iter().filter(|(_, from)| *from == p).map(|(n, _)| *n));
@@ -1889,9 +1913,10 @@ fn end_all(first: u32) {
 
 /// On Windows its own `taskkill` ends a process with all that come from it.
 #[cfg(not(unix))]
-fn end_all(first: u32) {
+fn end_all(first: &[u32]) {
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
-    let _ = Command::new(system.join("taskkill.exe")).args(["/PID", &first.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).status();
+    let first = first.iter().flat_map(|n| ["/PID".to_string(), n.to_string()]);
+    let _ = Command::new(system.join("taskkill.exe")).args(first).args(["/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).status();
 }
 
 /// The processes that run, each with the one it comes from. (One that has ended and is not yet asked for its exit code runs no more.)
@@ -1924,10 +1949,10 @@ fn processes() -> Vec<(u32, u32)> {
 /// stand across the screen.
 fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, String> {
     let mut guard = held.map(Guard::stand).transpose()?;
-    let mut child = c.spawn().map_err(|e| format!("{name} did not start: {e}"))?;
-    if let Some(g) = &mut guard {
-        g.watch(&child);
-    }
+    let mut child = match &mut guard {
+        Some(g) => g.open(name, &mut c)?,
+        None => c.spawn().map_err(|e| format!("{name} did not start: {e}"))?,
+    };
     // (after the start: the program itself has the terminal)
     let aside = log.and_then(|at| crate::os::Aside::to(at).ok());
     let mut told = false;
@@ -1935,7 +1960,7 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
         match child.try_wait() {
             Ok(Some(status)) => {
                 if let Some(g) = guard {
-                    g.done();
+                    g.done(told);
                 }
                 drop(aside);
                 // (a program that was killed has not given the terminal back: the screen it had, the mouse, the cursor)
@@ -1975,8 +2000,7 @@ impl Page {
         let password = service::random_hex(16);
         c.args(["serve", "--hostname", "127.0.0.1", "--port", "0"]).args(words).env("OPENCODE_PASSWORD", &password).stdin(Stdio::null()).stdout(Stdio::piped());
         let mut guard = Guard::stand(held)?;
-        let mut child = c.spawn().map_err(|e| format!("{name} did not start: {e}"))?;
-        guard.watch(&child);
+        let mut child = guard.open(name, &mut c)?;
         let out = child.stdout.take().expect("the output is a pipe");
         let mut page = Page { name, child, port: 0, password, guard: Some(guard) };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2024,6 +2048,7 @@ impl Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        let runs = matches!(self.child.try_wait(), Ok(None));
         let _ = service::ask_to_end(&self.child);
         let until = Instant::now() + Duration::from_secs(5);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
@@ -2032,7 +2057,7 @@ impl Drop for Page {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(g) = self.guard.take() {
-            g.done();
+            g.done(runs);
         }
     }
 }
@@ -2897,7 +2922,7 @@ mod tests {
         let mut one = Command::new("/bin/sleep").arg("50").spawn().unwrap();
         let here = |p: u32| processes().iter().any(|(n, _)| *n == p);
         assert!(all.iter().all(|p| here(*p)) && here(one.id()), "{all:?}");
-        end_all(first.id());
+        end_all(&[first.id()]);
         assert!(!all.iter().any(|p| here(*p)), "{all:?} of {:?}", processes());
         // (and nothing else)
         assert!(here(one.id()));
@@ -3741,6 +3766,24 @@ mod tests {
             let t0 = Instant::now();
             drop(page);
             assert!(t0.elapsed() < Duration::from_secs(4), "it ends when it is asked to");
+            // (one that a script started, and that goes on where the script is asked to end, is ended too)
+            let runs = format!("'{}' --exact code::kin::tests::one_that_runs > /dev/null", std::env::current_exe().unwrap().display());
+            let p = f.program("script", &format!("echo 'server listening on http://127.0.0.1:4097'; {runs} & echo $! > {}/server; wait", f.0.display()));
+            let mut c = Command::new(&p);
+            c.env("GLYD_KIN_RUNS", format!("http://{}/v1", held.local_addr().unwrap()));
+            let page = Page::start("OpenCode", c, &[], &held).map_err(why).unwrap();
+            while !f.0.join("server").metadata().is_ok_and(|m| m.len() > 1) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let server: u32 = f.read("server").trim().parse().unwrap();
+            let here = || processes().iter().any(|(n, _)| *n == server);
+            assert!(here());
+            drop(page);
+            let ended = Instant::now();
+            while here() {
+                assert!(ended.elapsed() < Duration::from_secs(20), "the server that the script started still runs");
+                std::thread::sleep(Duration::from_millis(20));
+            }
             let mute = f.program("mute", "exit 1");
             assert!(why(Page::start("Glyd Code", Command::new(&mute), &[], &held).err().unwrap()).contains("did not say where it listens"));
         }
