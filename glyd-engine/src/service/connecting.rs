@@ -102,9 +102,15 @@ fn shown(l: &Look, servers: &[There], model: Option<&str>) -> Value {
         _ => "missing",
     };
     json!({
-        "name": l.tool.name, "title": title, "what": l.tool.what, "group": group, "at": l.at, "connected": l.stands == Stands::Connected, "update": matches!(l.stands, Stands::Update(_)),
+        "name": l.tool.name, "title": title, "what": begun(l.tool.what), "group": group, "at": l.at, "connected": l.stands == Stands::Connected, "update": matches!(l.stands, Stands::Update(_)),
         "words": words, "does": buttons, "file": l.file, "lines": l.lines, "start": l.start.as_ref().filter(|_| l.stands == Stands::Connected),
     })
+}
+
+/// `s` as a line of its own begins.
+fn begun(s: &str) -> String {
+    let mut all = s.chars();
+    all.next().into_iter().flat_map(char::to_uppercase).chain(all).collect()
 }
 
 /// An answer that asks: what will happen, the button, the lines of the file, and what the yes has to carry.
@@ -393,6 +399,7 @@ mod tests {
         std::fs::create_dir_all(p.file().parent().unwrap()).unwrap();
         std::fs::write(p.file(), OLD).unwrap();
         let q = p.tool("qwen-code");
+        assert_eq!(q["what"], "A coding agent");
         assert_eq!((&q["group"], &q["words"], &q["does"]), (&json!("here"), &json!("Not connected."), &json!([{"do": "connect", "label": "Connect"}])));
         // asked: the lines, and not a byte is written
         let a = p.well(json!({"do": "connect", "tool": "qwen-code"}));
