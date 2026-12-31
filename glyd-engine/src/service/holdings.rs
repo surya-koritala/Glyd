@@ -5,6 +5,11 @@ use super::*;
 use crate::config::ident;
 use serde_json::{json, Value};
 
+/// What a model takes, as the list says it: of one whose download was stopped, what has come.
+fn taken(l: &crate::models::Local) -> String {
+    format!("{}{}", size(l.bytes), if l.whole { "" } else { " so far" })
+}
+
 /// Bytes as a disk's are given.
 fn size(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
@@ -29,7 +34,7 @@ impl Server {
             .map(|l| {
                 let id = local_id(l);
                 let (status, pinned) = state(&id);
-                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": size(l.bytes), "status": status, "pinned": pinned})
+                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": taken(l), "status": status, "pinned": pinned})
             })
             .collect();
         data.extend(self.variants().iter().map(|v| {
@@ -106,6 +111,15 @@ impl Server {
 mod tests {
     use super::super::tests::{live_with, Fakes};
     use super::*;
+
+    /// A part of a model is on the list of what this computer has, as what has come of it, and on none of those that a model is chosen from.
+    #[test]
+    fn a_part_of_a_model_takes_its_room_and_is_not_chosen() {
+        let part = |whole| crate::models::Local { repo: "a/x".into(), bytes: 1_200_000_000, level: "penguin".into(), name: None, license: None, whole };
+        assert_eq!([part(false), part(true)].map(|l| taken(&l)), ["1.2 GB so far", "1.2 GB"]);
+        assert_eq!(listed(&[part(false)], &[], &|_| None), Vec::<String>::new());
+        assert_eq!(listed(&[part(true)], &[], &|_| None), ["a/x"]);
+    }
 
     #[test]
     fn a_model_is_removed_at_the_persons_yes_alone_and_one_of_their_own_is_made() {

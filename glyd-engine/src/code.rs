@@ -1527,6 +1527,12 @@ fn log_for(model: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("code-{}-{}-{}.log", short.trim_matches('-'), service::now_secs(), std::process::id())))
 }
 
+/// The name a service has for `model`, where the Hub's cache `cache` has all of it.
+fn listed_in(cache: &Path, model: &str, manifest: &crate::models::Manifest) -> Option<String> {
+    let here = crate::models::scan(cache, manifest);
+    service::spec_of(model, manifest, &here).ok().map(|s| listed_as(&s, manifest, &here).unwrap_or_else(|| model.to_string()))
+}
+
 /// The name a service has for the model that the person names `model`, which is downloaded first where it is not here. None: a service does not take it by its name
 /// (a variant made with `glyd create`).
 fn fetched(model: &str) -> Result<Option<String>, Stop> {
@@ -1539,10 +1545,8 @@ fn fetched(model: &str) -> Result<Option<String>, Stop> {
     let mut named = Args::from(vec!["serve".to_string(), model.to_string()]);
     crate::models::resolve_args(&mut named)?;
     let model = named.pos[1].clone();
-    let listed = || {
-        let here = crate::models::scan(&crate::hub::hub_cache(), &manifest);
-        service::spec_of(&model, &manifest, &here).ok().map(|s| listed_as(&s, &manifest, &here).unwrap_or_else(|| model.clone()))
-    };
+    let listed = || listed_in(&crate::hub::hub_cache(), &model, &manifest);
+    // (a part of it, which a download that was stopped left, is not it: `glyd pull` goes on from there)
     if let Some(name) = listed() {
         return Ok(Some(name));
     }
@@ -3121,6 +3125,48 @@ mod tests {
         let calls = ["a/reads-pages", "b/unread", "c/codes", "d/not-here"].map(|r| which::files_of(&cache, r).is_some_and(|d| calls_tools_in(&d)));
         std::fs::remove_dir_all(&cache).unwrap();
         assert_eq!(calls, [false, false, true, false]);
+    }
+
+    /// A download that was stopped, at its start, in the middle or with one shard to go, leaves no model that Glyd Code opens or that a list has: the next `glyd code` downloads the
+    /// rest. (Seen in 0.48.0: each start after a stopped download ended in an error of the model's server.)
+    #[test]
+    fn a_download_that_was_stopped_is_gone_on_with() {
+        let cache = std::env::temp_dir().join(format!("glyd-code-part-{}-{}", std::process::id(), service::random_hex(4)));
+        let manifest = crate::models::Manifest::load();
+        let dir = cache.join("models--org--m");
+        let put = |file: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), text).unwrap();
+        };
+        // (as `glyd code` goes on, as it and `glyd` look for a model with none named, and what `ls` and a service's lists go by)
+        let is_here = || {
+            let named = listed_in(&cache, "org/m", &manifest).is_some();
+            let agent = which::Whose::Agent.here(&cache) == ["org/m"];
+            let chat = which::Whose::Chat.here(&cache) == ["org/m"];
+            let listed = crate::models::scan(&cache, &manifest).iter().any(|l| l.repo == "org/m" && l.whole);
+            assert!(named == agent && agent == chat && chat == listed, "{named} {agent} {chat} {listed}: one answer everywhere");
+            listed
+        };
+        put("snapshots/c1/chat_template.jinja", include_str!("../tests/fixtures/chat_glm53_tools.jinja"));
+        put("snapshots/c1/config.json", "{}");
+        put("snapshots/c1/tokenizer.json", "{}");
+        assert!(!is_here(), "stopped at its start");
+        put(
+            "snapshots/c1/model.safetensors.index.json",
+            r#"{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}"#,
+        );
+        put("snapshots/c1/model-00001-of-00002.safetensors", "x");
+        put("blobs/w.incomplete", "x");
+        assert!(!is_here(), "in the middle");
+        // (another program writes the name of the revision first)
+        put("refs/main", "c1");
+        assert!(!is_here(), "one shard to go");
+        let why = service::spec_of("org/m", &manifest, &crate::models::scan(&cache, &manifest)).unwrap_err();
+        assert_eq!(why, (404, "org/m isn't fully downloaded. To download the rest: glyd pull org/m".to_string()));
+        std::fs::remove_file(dir.join("blobs/w.incomplete")).unwrap();
+        put("snapshots/c1/model-00002-of-00002.safetensors", "x");
+        assert!(is_here(), "all of it");
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 
     #[test]

@@ -481,8 +481,9 @@ fn offline_nothing_connects_and_a_model_that_is_not_here_is_refused_with_what_to
     std::fs::remove_file(snapshot.join("config.json")).unwrap();
     for args in [vec!["pull", REPO, "--offline"], vec!["fit", REPO, "--machine", "rtx4090", "--offline"]] {
         let (ok, printed) = glyd(&d, &args, &reachable);
-        assert!(!ok && printed.contains("config.json, and nothing is downloaded offline (--offline)"), "{args:?}: {printed}");
-        assert!(printed.contains(&format!("glyd pull {REPO}, which fetches what is missing")) && !printed.contains("not a model on"), "{args:?}: {printed}");
+        assert!(!ok && printed.contains(&format!("{REPO} isn't fully downloaded: ")) && printed.contains("config.json is missing in"), "{args:?}: {printed}");
+        let rest = format!("To download the rest: glyd pull {REPO} (--offline keeps this command off the network)");
+        assert!(printed.contains(&rest) && !printed.contains("not a model on"), "{args:?}: {printed}");
     }
     assert_eq!(h.connections.load(Ordering::SeqCst), asked, "offline, something connected");
     // (and that command fetches it)

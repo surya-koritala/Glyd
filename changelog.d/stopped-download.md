@@ -1,0 +1,1 @@
+- A model's first download that was stopped goes on: `glyd code` started again downloads the rest. Until now it took the part for the whole model, and each start ended in an error until `glyd pull` was run. `glyd ls` lists such a model apart, with what has come of it and the command that downloads the rest, and no list to choose a model from has it.
