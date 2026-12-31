@@ -177,7 +177,7 @@ rounded to the nearest bf16. What that means:
   repo of GGUF files as `gguf` with its files' quantizations.
 - A lossy level rounds the file's values a second time, so the replies are further from the file's own; it packs the model at the first start, once, which can take minutes. With one
   Q4_K_M file that was measured, the likeliest next word was that of the file unpacked to 16 bits at 99 of 100 places or more with the file as it is, at 93 at kestrel, 80 at linnet and 77 at wren.
-  So `FILE.gguf:kestrel` is the faster form to take, except on an NVIDIA L4 for a file of Q4_K and Q6_K blocks (a Q4_K_M), which is the faster one as it is.
+  So `FILE.gguf:kestrel` is the faster form to take, except on an NVIDIA L4 or RTX A6000 for a file of Q4_K and Q6_K blocks (a Q4_K_M), which is the faster one as it is.
 - With no `--context`, a file that runs as it is gets the longest context of up to 32,768 tokens that fits every user. Where that is less than 16,384 tokens, Glyd takes a level that has them whole on the
   GPU, if that level is known to stay close to the file. The start and `glyd fit` then say which `--context` runs the file as it is. Else the file runs as it is, and `glyd fit` says which level has more room.
   An n-gram table in the computer's memory is the file's size, its rows

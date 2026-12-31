@@ -31,8 +31,8 @@ const GGUF: u32 = crate::fold::GGUF_TAG;
 const GGUF_ON: [((i32, i32), i32, usize, bool); 2] = [
     // (an L4, 300 GB/s for 58 processors: at every shape read, from 512 rows; Q4_K_M of two models whole)
     ((8, 9), 58, 0, true),
-    // (an RTX A6000, 768 GB/s for 84: level at 1,024 rows, slower at 512)
-    ((8, 6), 84, 2560, false),
+    // (an RTX A6000, 768 GB/s for 84: level at 1,024 rows, slower at 512; Q4_K_M of one model whole)
+    ((8, 6), 84, 2560, true),
 ];
 
 /// The most rows of one launch of those, and up to which they are the engine's: at 1 to 16 rows they were the faster ones on the L4, 1.6 to 2.8 times on matrices of 2,560 rows and more; from 17, where they read the blocks a
@@ -1124,9 +1124,9 @@ mod tests {
     fn the_products_of_few_rows_are_these_where_they_were_measured_faster() {
         // (a GGUF file's blocks: on the class that a whole model was read on, and, where asked, from the rows that were the faster ones on another)
         assert_eq!([false, true].map(|asked| gguf_from((8, 9), 58, asked)), [Some(0); 2]);
-        assert_eq!([false, true].map(|asked| gguf_from((8, 6), 84, asked)), [None, Some(2560)]);
+        assert_eq!([false, true].map(|asked| gguf_from((8, 6), 84, asked)), [Some(2560); 2]);
         assert_eq!([((8, 9), 80), ((8, 6), 82), ((9, 0), 58)].map(|(cc, sms)| gguf_from(cc, sms, true)), [None; 3]);
-        assert_eq!([((8, 9), 58), ((8, 9), 128), ((8, 6), 84), ((8, 9), 0)].map(|(cc, sms)| gguf_here(cc, sms)), [true, false, false, false]);
+        assert_eq!([((8, 9), 58), ((8, 6), 84), ((8, 9), 128), ((8, 9), 0)].map(|(cc, sms)| gguf_here(cc, sms)), [true, true, false, false]);
         let of = |rows, cols, sms| [INT4H, INT4, INT5, INT6].map(|l| faster(l, rows, cols, sms));
         for sms in [58, 80, 142] {
             assert_eq!([1984, 2560, 3840, 30720].map(|r| of(r, 4096, sms)), [[false; 4], [true; 4], [true; 4], [true; 4]]);
