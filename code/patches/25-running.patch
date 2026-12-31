@@ -1,0 +1,34 @@
+The command that the agent waits for, its time and a key that stops it, at the foot of a conversation in the terminal (component/glyd-running.tsx).
+
+diff --git a/packages/tui/src/config/keybind.ts b/packages/tui/src/config/keybind.ts
+index cd4267f..175192e 100644
+--- a/packages/tui/src/config/keybind.ts
++++ b/packages/tui/src/config/keybind.ts
+@@ -129,6 +129,7 @@ export const Definitions = {
+   "session.unshare": keybind("none", "Deprecated: session sharing was removed"),
+   "session.interrupt": keybind("escape", "Interrupt current session"),
+   "session.background": keybind("ctrl+b", "Background blocking session tools"),
++  "session.command.stop": keybind("<leader>k", "Stop the command that the agent waits for"),
+   "session.compact": keybind("<leader>c", "Compact the session"),
+   "session.aside": keybind("none", "Ask a side question"),
+   "session.cd": keybind("none", "Change working directory"),
+diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
+index f175fcb..cbf3a2b 100644
+--- a/packages/tui/src/routes/session/index.tsx
++++ b/packages/tui/src/routes/session/index.tsx
+@@ -137,6 +137,7 @@ import { TextBoundary } from "@opencode/util/text-boundary"
+ import { useSessionTabs, type ScrollAnchor } from "../../context/session-tabs"
+ import { createSingleFlight } from "../../util/single-flight"
+ import { createDelayedPresence } from "../../util/delayed-presence"
++import { GlydRunning } from "../../component/glyd-running"
+ import { SessionLocationMissing } from "./location-missing"
+ import { isRecord } from "../../util/record"
+ import { parseTodos } from "../../util/todo"
+@@ -2126,6 +2127,7 @@ export function Session(props: {
+                     />
+                   )}
+                 </For>
++                <GlydRunning sessionID={currentSessionID()} />
+                 <BackgroundToolHint messages={messages()} />
+                 <Show when={session()?.revert?.messageID}>
+                   <RevertMessage

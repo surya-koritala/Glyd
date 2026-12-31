@@ -11,7 +11,7 @@ type Node = { readonly args: readonly any[] }
 const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && Array.isArray((value as any).args)
 
 let begin: (ctx: unknown) => void = () => {}
-const drawing = new Set(["init.js", "settings.js", "health.js", "tools.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
+const drawing = new Set(["init.js", "running.js", "settings.js", "health.js", "tools.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
 mock.module("@opencode/ui", () => Object.fromEntries([...drawing].map((name) => [name, (...args: unknown[]) => ({ args })])))
 mock.module("@opencode/plugin", () => ({ defineWindow: (start: typeof begin) => (begin = start) }))
 
@@ -100,6 +100,10 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   let typed = 0
   const asked = new Set<string>()
   const copied = new Set<string>()
+  // (the commands of the server's list: what the agent waits for, a quick one, a person's own, one of another conversation, and two that go on in the background)
+  const ran = (id: string, seconds: number, metadata: object) => ({ id, status: "running", command: `cd /w && node ${id}.js`, metadata: { sessionID: "s", callID: id, ...metadata }, time: { started: Date.now() - seconds * 1000 } })
+  let shells = [ran("quick", 0, {}), ran("own", 900, { callID: undefined }), ran("other", 900, { sessionID: "o" }), ran("server", 900, { background: true }), ran("moved", 900, {}), ran("long", 130, {})]
+  const lines: string[] = []
   const pages: any[] = []
   const slots: any[] = []
   const speeds: unknown[] = []
@@ -116,6 +120,15 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
     Server: {
       Connected: signal(),
       OnEvent: signal,
+      EncodeUri: encodeURIComponent,
+      RequestAsync: async (method: string, path: string) => {
+        if (method === "DELETE") {
+          lines.push(path)
+          shells = shells.filter((one) => !path.startsWith(`/api/shell/${one.id}?`))
+          return { ok: true, status: 204 }
+        }
+        return { ok: true, status: 200, json: { data: path.startsWith("/api/shell?") ? shells : [{ kind: "shell", shellID: "moved" }] } }
+      },
       RpcAsync: async (id: string, method: string, input: unknown) => {
         if (id === "glyd") return { ok: true, json: { output: method === "models" ? [{ id: "m", level: "wren", here: true, state: "ready", window: 65_536, held: 4e9, cards: 1, card: 5e10 }] : { now: 42.4, last: 40 } } }
         asked.add(method)
@@ -124,7 +137,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
         return { ok: true, json: { output: refused ? { trouble: "no" } : { said: answers[method]!(input) } } }
       },
     },
-    Sessions: { Routed: () => ({ busy: true, providerId: "glyd" }), RoutedChanged: signal() },
+    Sessions: { Routed: () => ({ id: "s", directory: "/w", busy: true, providerId: "glyd" }), RoutedChanged: signal() },
     Composer: { Model: () => ({ providerId: "glyd", modelId: "m", variant: "thinking" }), PickerChanged: signal(), TextChanged: signal(), SetText: nothing, Focus: nothing, SetModel: nothing },
     Models: { List: () => ["m", "helper"].map((modelId) => ({ providerId: "glyd", modelId, name: `${modelId}, small` })) },
     Dialog: {
@@ -174,6 +187,15 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   }
   expect(first).toContain("glyd-first")
   expect(first).toContain("glyd-held-list")
+  // the command that is waited for stands above the message box, with its time, and is stopped alone; the quick one is the next, and says nothing yet
+  const above = () => JSON.stringify(slots.find((slot) => slot.id === "state").render({}, {}) ?? null)
+  for (let at = 0; at < 400 && !above().includes("node long.js"); at++) await Bun.sleep(5)
+  expect(above()).toContain("Running node long.js")
+  expect(above()).toMatch(/"2:1\d"/)
+  await presses(slots.find((slot) => slot.id === "state").render({}, {})).find(([key]) => key === "running-stop")![1]()
+  for (let at = 0; at < 400 && above().includes("node long.js"); at++) await Bun.sleep(5)
+  expect(above()).not.toContain("Running")
+  expect(lines).toEqual(["/api/shell/long?location%5Bdirectory%5D=%2Fw"])
   let pressed = 0
   for (mode of ["yes", "no", "refused"])
     for (let round = 0; round < 4; round++)

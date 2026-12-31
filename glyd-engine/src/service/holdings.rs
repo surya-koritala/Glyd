@@ -37,7 +37,7 @@ impl Server {
             .map(|l| {
                 let id = local_id(l);
                 let (status, pinned) = state(&id);
-                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": taken(l), "status": status, "pinned": pinned})
+                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": taken(l), "part": l.part.is_some(), "status": status, "pinned": pinned})
             })
             .collect();
         data.extend(self.variants().iter().map(|v| {

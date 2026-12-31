@@ -525,8 +525,9 @@ exports.add = (ctx, current, moved, plain) => {
         const model = current();
         return [
             ui.settingsRow(
-                { key: "first-model", id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text") },
-                ui.button({ key: "first-model-choose", text: model == null ? I18n.T("first.none") : plain(model), variant: "neutral", size: "small", onPress: () => task.spawn(choose) }),
+                // (its name is among the words: a long one in the button would leave them no room)
+                { key: "first-model", id: "glyd-model", title: I18n.T("first.model"), description: model == null ? I18n.T("first.model.text") : I18n.T("first.model.now", { model: plain(model), text: I18n.T("first.model.text") }) },
+                ui.button({ key: "first-model-choose", text: I18n.T(model == null ? "first.none" : "first.model.change"), label: `${I18n.T("first.model")}: ${I18n.T(model == null ? "first.none" : "first.model.change")}`, variant: "neutral", size: "small", onPress: () => task.spawn(choose) }),
             ),
         ];
     };
@@ -653,6 +654,10 @@ exports.add = (ctx, current, moved, plain) => {
     async function look() {
         while (!ended) {
             await task.wait(LOOK);
+            // (a model that was here in part may be whole by now: a download that another window or a terminal has gone on with says nothing here)
+            if (held != null && held.data.some((one) => one.part)) {
+                await holds();
+            }
             const change = Dialog.AnyOpen() ? null : (await ask("file", {})).said;
             if (ended || !change || !change.changed || change.sum === shown || Dialog.AnyOpen()) {
                 continue;
@@ -703,7 +708,7 @@ exports.add = (ctx, current, moved, plain) => {
 
     ctx.AddCommand({
         id: "models",
-        title: I18n.T("more.command"),
+        title: I18n.T("more.do"),
         slash: { name: "download" },
         run: () => {
             offered = null;
