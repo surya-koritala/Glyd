@@ -1033,7 +1033,8 @@ mod tests {
         // (one whose bytes are not the pack's, then one nobody answers at)
         let (gave, origin) = read(&[(bad.port, key())]);
         assert!(gave[0] > 0 && origin >= 1, "{gave:?}, {origin}");
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // (port 1: the system gives it to no server that asks for any port. One that was free a moment ago may be the next server's here, which then answers as the one that is gone)
+        let gone = 1;
         let (gave, origin) = read(&[(gone, key()), (one.port, key())]);
         assert!(gave[0] == 0 && gave[1] > 0 && origin >= 1, "{gave:?}, {origin}");
 
