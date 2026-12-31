@@ -2568,6 +2568,8 @@ pub struct Dyn {
     rounds_n: [u64; 3],
     /// The drafter as the start names it, and the most tokens it guesses a round (`say_drafter`).
     drafter_said: Option<(String, usize)>,
+    /// Whether the start has said what the guesses in the steps' rows take: a chat of one user makes its step ready again once its prompt is on the screen.
+    guesses_said: bool,
     pub layout: Layout,
     ropes: Vec<(Buf, Buf)>,
     /// Each ring's bytes into kc and into vc (a ring of keys alone has no room in vc), and the positions it holds.
@@ -4285,6 +4287,7 @@ impl Dyn {
             draft,
             lookup: None,
             drafter_said: None,
+            guesses_said: false,
             rounds_n: [0; 3],
             layout,
             ropes,

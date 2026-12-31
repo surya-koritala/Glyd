@@ -3801,8 +3801,9 @@ impl Dyn {
             self.reserve_draw_rooms()?;
             self.capture_rows()?;
             self.capture_pieces()?;
-            if let Some(note) = self.guess_note() {
+            if let Some(note) = self.guess_note().filter(|_| !self.guesses_said) {
                 eprintln!("Guessed tokens in the steps' rows: {note}");
+                self.guesses_said = true;
             }
             return Ok(Some(users));
         }
