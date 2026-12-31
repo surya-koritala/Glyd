@@ -5,9 +5,12 @@ use super::*;
 use crate::config::ident;
 use serde_json::{json, Value};
 
-/// What a model takes, as the list says it: of one whose download was stopped, what has come.
+/// What a model takes, as the list says it: of one whose download was stopped, what the download goes on from.
 fn taken(l: &crate::models::Local) -> String {
-    format!("{}{}", size(l.bytes), if l.whole { "" } else { " so far" })
+    match &l.part {
+        None => size(l.bytes),
+        Some(p) => p.kept.map_or("not fully downloaded".to_string(), |k| format!("{} so far", size(k))),
+    }
 }
 
 /// Bytes as a disk's are given.
@@ -115,10 +118,11 @@ mod tests {
     /// A part of a model is on the list of what this computer has, as what has come of it, and on none of those that a model is chosen from.
     #[test]
     fn a_part_of_a_model_takes_its_room_and_is_not_chosen() {
-        let part = |whole| crate::models::Local { repo: "a/x".into(), bytes: 1_200_000_000, level: "penguin".into(), name: None, license: None, whole };
-        assert_eq!([part(false), part(true)].map(|l| taken(&l)), ["1.2 GB so far", "1.2 GB"]);
-        assert_eq!(listed(&[part(false)], &[], &|_| None), Vec::<String>::new());
-        assert_eq!(listed(&[part(true)], &[], &|_| None), ["a/x"]);
+        let model = |part| crate::models::Local { repo: "a/x".into(), bytes: 1_200_000_000, level: "penguin".into(), name: None, license: None, part };
+        let of = |kept| model(Some(crate::models::Part { kept, rest: None }));
+        assert_eq!([of(Some(960_000_000)), of(None), model(None)].map(|l| taken(&l)), ["960 MB so far", "not fully downloaded", "1.2 GB"]);
+        assert_eq!(listed(&[of(None)], &[], &|_| None), Vec::<String>::new());
+        assert_eq!(listed(&[model(None)], &[], &|_| None), ["a/x"]);
     }
 
     #[test]

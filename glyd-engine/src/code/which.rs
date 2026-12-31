@@ -78,7 +78,7 @@ impl Whose {
         let mut out: Vec<String> = Vec::new();
         for l in crate::models::scan(cache, &Manifest::load()) {
             let id = crate::service::local_id(&l);
-            if l.whole && !out.contains(&id) && files_of(cache, &l.repo).is_some_and(|dir| self.can(&dir)) {
+            if l.part.is_none() && !out.contains(&id) && files_of(cache, &l.repo).is_some_and(|dir| self.can(&dir)) {
                 out.push(id);
             }
         }

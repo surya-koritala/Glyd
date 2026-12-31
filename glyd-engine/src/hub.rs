@@ -435,6 +435,45 @@ fn cut_off_in(snap: &Path) -> Option<String> {
     (of_a_model && !there("config.json") && !there("adapter_config.json")).then(|| "config.json".to_string())
 }
 
+/// The end of the name of the file beside a download that says which file of the repo it is.
+const NOTE: &str = "of";
+
+/// What `glyd pull` takes for the rest of `repo`, whose download was stopped (`name`: the model's own): the name, with the quantization where one GGUF file of several was chosen.
+/// None where the folder does not say which file it was: the name alone would download another one.
+pub fn rest_of(cache: &Path, repo: &str, name: &str) -> Option<String> {
+    let folder = repo_folder(cache, repo);
+    let under = |d: &Path| -> Vec<PathBuf> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect() };
+    let parts: Vec<PathBuf> = under(&folder.join("blobs")).into_iter().filter(|p| p.extension().is_some_and(|x| x == "incomplete")).collect();
+    let coming: Vec<String> = parts.iter().filter_map(|p| std::fs::read_to_string(p.with_extension(NOTE)).ok()).collect();
+    let here = under(&folder.join("snapshots")).into_iter().flat_map(|s| under(&s)).flat_map(|p| if p.is_dir() { under(&p) } else { vec![p] });
+    let here: Vec<String> = here.filter_map(|p| Some(p.file_name()?.to_str()?.to_string())).collect();
+    let models = |of: &[String]| -> Vec<String> { of.iter().filter(|n| n.ends_with(".gguf") && !crate::gguf::beside_a_model(n)).cloned().collect() };
+    let ggufs = Some(models(&coming)).filter(|m| !m.is_empty()).unwrap_or_else(|| models(&here));
+    if let Some(first) = ggufs.first() {
+        let tag = crate::gguf::tag_of(first, repo)?;
+        return ggufs.iter().all(|n| crate::gguf::tag_of(n, repo).as_ref() == Some(&tag)).then(|| format!("{repo}:{tag}"));
+    }
+    let of_a_model = |n: &String| n == "config.json" || n.ends_with(".safetensors") || n.ends_with(".safetensors.index.json");
+    (parts.is_empty() || coming.iter().chain(&here).any(of_a_model)).then(|| name.to_string())
+}
+
+/// The bytes of `repo` that a download goes on from: its whole files, and of one that is coming the ranges that are noted beside it. None: a part that another program left, of
+/// which this does not know what is kept.
+pub fn kept(cache: &Path, repo: &str) -> Option<u64> {
+    let blobs = std::fs::read_dir(repo_folder(cache, repo).join("blobs")).into_iter().flatten().flatten().map(|f| f.path());
+    blobs
+        .filter(|p| p.extension().is_none_or(|x| x != "ranges" && x != NOTE))
+        .map(|p| {
+            let all = p.metadata().ok()?.len();
+            if p.extension().is_none_or(|x| x != "incomplete") {
+                return Some(all);
+            }
+            let ranges = p.with_extension("ranges").metadata().ok().map(|m| m.len() / 4 * RANGE);
+            ranges.or(p.with_extension(NOTE).exists().then_some(0)).map(|r| r.min(all))
+        })
+        .sum()
+}
+
 /// Whether there is a file of weights, of whatever kind, in the snapshot or in a folder of it.
 fn has_weights(snap: &Path) -> bool {
     const KINDS: [&str; 10] = ["safetensors", "gguf", "bin", "pt", "pth", "ckpt", "onnx", "npz", "h5", "msgpack"];
@@ -488,6 +527,9 @@ pub fn offline_refusal(model: &str) -> (String, String) {
     offline_refusal_in(&hub_cache(), model, crate::net::offline().unwrap_or("HF_HUB_OFFLINE"))
 }
 
+/// The way to the rest of a download where `rest_of` does not know the command.
+pub const AGAIN: &str = "run the command that began it again";
+
 /// `offline_refusal` with the Hub's cache `cache`, offline by `by`.
 fn offline_refusal_in(cache: &Path, model: &str, by: &str) -> (String, String) {
     let folder = repo_folder(cache, model);
@@ -498,7 +540,8 @@ fn offline_refusal_in(cache: &Path, model: &str, by: &str) -> (String, String) {
         return (
             format!("{model} isn't fully downloaded: {gone} is missing in {}", folder.display()),
             format!(
-                "To download the rest: glyd pull {model}{kept_off}. Or run it on another computer and copy the folder {name} from its Hub cache into {} here",
+                "To download the rest: {}{kept_off}. Or run it on another computer and copy the folder {name} from its Hub cache into {} here",
+                rest_of(cache, model, model).map_or(AGAIN.to_string(), |n| format!("glyd pull {n}")),
                 cache.display()
             ),
         );
@@ -986,6 +1029,7 @@ impl Hub {
         }
         let part = blobs.join(format!("{}.incomplete", e.blob));
         let map_path = blobs.join(format!("{}.ranges", e.blob));
+        let note = blobs.join(format!("{}.{NOTE}", e.blob));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1009,6 +1053,8 @@ impl Hub {
             file.set_len(e.size).map_err(other)?;
             let _ = std::fs::remove_file(&map_path);
         }
+        // (which file it is: the blob's name is a hash, and of a repo's GGUF files somebody chose one: `rest_of`)
+        let _ = std::fs::write(&note, &e.path);
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
         self.is_here(done, have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum());
         // (what packs here hold of it, then of each range the parts they do not: `parts`)
@@ -1066,6 +1112,7 @@ impl Hub {
             if &got != want {
                 let _ = std::fs::remove_file(&part);
                 let _ = std::fs::remove_file(&map_path);
+                let _ = std::fs::remove_file(&note);
                 return Err(other(format!(
                     "{}: the download does not match the Hub's checksum (SHA-256 {got}, wanted {want}); it will be fetched again on the next run",
                     e.path
@@ -1074,6 +1121,7 @@ impl Hub {
         }
         std::fs::rename(&part, &blob).map_err(other)?;
         let _ = std::fs::remove_file(&map_path);
+        let _ = std::fs::remove_file(&note);
         Ok(blob)
     }
 
@@ -2360,12 +2408,15 @@ pub(crate) mod tests {
         let blobs = dir.join("models--org--model").join("blobs");
         let kept = std::fs::metadata(blobs.join(format!("{}.ranges", big.blob))).unwrap().len() as usize / 4;
         assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && kept == 3, "{kept} ranges kept");
+        let note = blobs.join(format!("{}.{NOTE}", big.blob));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "model.safetensors", "which file it is");
         // the next download (not told to stop) asks for the ranges that are not kept, and the file is whole
         stop.store(false, Ordering::SeqCst);
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
         assert_eq!((ranges(), hub.here()), (100 - kept, kept as u64 * 1024));
+        assert!(!note.exists());
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);
@@ -2639,6 +2690,59 @@ pub(crate) mod tests {
         std::fs::remove_file(repo_folder(&d, "org/m").join("snapshots/c1/m.gguf")).unwrap();
         put("org/m", &[MAIN]);
         assert!(!unnamed(&d, "org/m"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The command for the rest of a download names the file that somebody chose, and is left out where the folder does not say which it was: a repo's name alone takes the file that
+    /// Glyd would choose, from nothing. And what is said to be here is what the download goes on from.
+    #[test]
+    fn the_rest_of_a_download_is_the_file_that_was_chosen() {
+        let d = std::env::temp_dir().join(format!("glyd-hub-rest-{}", std::process::id()));
+        let rest = |repo: &str, files: &[(&str, &str)]| {
+            let _ = std::fs::remove_dir_all(&d);
+            for (at, text) in files {
+                let at = repo_folder(&d, repo).join(at);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, text).unwrap();
+            }
+            rest_of(&d, repo, "the-name:1b")
+        };
+        let of = |file: &'static str| [("blobs/a.incomplete", "xx"), ("blobs/a.of", file)];
+        for (file, takes) in [
+            ("m-Q4_K_M.gguf", Some("org/m-GGUF:Q4_K_M")),
+            ("m-UD-Q4_K_XL.gguf", Some("org/m-GGUF:UD-Q4_K_XL")),
+            ("Q8_0/M-Q8_0-00002-of-00003.gguf", Some("org/m-GGUF:Q8_0")),
+            ("another-name.q5_k_m.gguf", Some("org/m-GGUF:q5_k_m")),
+            ("m.gguf", None),
+            ("mmproj-f16.gguf", None),
+            ("config.json", Some("the-name:1b")),
+            ("model-00001-of-00002.safetensors", Some("the-name:1b")),
+        ] {
+            assert_eq!(rest("org/m-GGUF", &of(file)).as_deref(), takes, "{file}");
+        }
+        // (the picture reader is coming, and the model is here)
+        assert_eq!(rest("org/m", &[of("mmproj-f16.gguf").as_slice(), &[("snapshots/c1/m-Q4_K_M.gguf", "x")]].concat()).as_deref(), Some("org/m:Q4_K_M"));
+        // (two files at once, of which either may have been chosen; and a part from before there was a note)
+        assert_eq!(rest("org/m", &[of("m-Q4_K_M.gguf").as_slice(), &[("blobs/b.incomplete", "x"), ("blobs/b.of", "m-Q8_0.gguf")]].concat()), None);
+        assert_eq!(rest("org/m", &[("blobs/a.incomplete", "xx"), ("blobs/a.ranges", "")]), None);
+        assert_eq!(rest("org/m", &[("blobs/a.incomplete", "xx"), ("snapshots/c1/config.json", "{}")]).as_deref(), Some("the-name:1b"));
+        // (nothing is here by halves: a note whose download is no more says nothing)
+        assert_eq!(rest("org/m", &[("blobs/a.of", "m-Q4_K_M.gguf"), ("refs/main", "c1")]).as_deref(), Some("the-name:1b"));
+
+        // each of the files is the one that its name takes among all of the repo's
+        let names = ["m-Q4_K_M.gguf", "m-UD-Q4_K_M.gguf", "m-Q8_0.gguf"];
+        for n in names {
+            let tag = crate::gguf::tag_of(n, "org/m-GGUF").unwrap();
+            assert_eq!(names.iter().find(|o| crate::gguf::is_of(o, &tag)), Some(&n), "{tag}");
+        }
+
+        // what is kept: whole files, and whole ranges of one that is coming; of another program's part nobody knows
+        rest("org/m", &[("blobs/a", "12345"), ("blobs/b.incomplete", "123456789"), ("blobs/b.of", "m.gguf")]);
+        assert_eq!(kept(&d, "org/m"), Some(5));
+        std::fs::write(repo_folder(&d, "org/m").join("blobs/b.ranges"), [0; 4]).unwrap();
+        assert_eq!(kept(&d, "org/m"), Some(5 + 9));
+        rest("org/m", &[("blobs/a", "12345"), ("blobs/b.incomplete", "123456789")]);
+        assert_eq!(kept(&d, "org/m"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

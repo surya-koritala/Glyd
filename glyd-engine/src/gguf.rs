@@ -1530,6 +1530,19 @@ pub fn quant_of(file: &str) -> Option<String> {
     low.char_indices().filter(|(_, c)| matches!(c, '-' | '.' | '_')).map(|(i, _)| &low[i + 1..]).find(|q| is_quant(q)).map(str::to_string)
 }
 
+/// The name by which `glyd pull REPO:NAME` takes the GGUF file `file` of `repo`: what follows the model's own name in the file's (`UD-Q4_K_XL`), else its quantization. None for a file
+/// whose name ends with none.
+pub(crate) fn tag_of(file: &str, repo: &str) -> Option<String> {
+    let q = quant_of(file)?;
+    let stem = base(file);
+    let stem = split_of(stem).map_or(stem.strip_suffix(".gguf").unwrap_or(stem), |(prefix, _, _)| prefix);
+    let model = base(repo);
+    let model = ["-GGUF", "-gguf", ".GGUF", "_GGUF"].iter().find_map(|x| model.strip_suffix(x)).unwrap_or(model);
+    let after = stem.get(model.len()..).filter(|_| stem.get(..model.len()).is_some_and(|b| b.eq_ignore_ascii_case(model)));
+    let long = after.and_then(|a| a.strip_prefix(['-', '.', '_'])).filter(|a| is_of(file, a) && split_quant(&format!("{repo}:{a}")).1.is_some());
+    long.or(stem.get(stem.len() - q.len()..)).map(str::to_string)
+}
+
 /// Whether the GGUF file `file` is the one asked for by `want` (any case): its quantization (`Q3_K_XXS`), or that with the words before it in the file's name
 /// (`UD-IQ3_XXS`, `GSQ-RCO-Q3_K_XXS`).
 pub(crate) fn is_of(file: &str, want: &str) -> bool {

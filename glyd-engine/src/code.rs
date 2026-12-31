@@ -3167,7 +3167,7 @@ mod tests {
             let named = listed_in(&cache, "org/m", &manifest).is_some();
             let agent = which::Whose::Agent.here(&cache) == ["org/m"];
             let chat = which::Whose::Chat.here(&cache) == ["org/m"];
-            let listed = crate::models::scan(&cache, &manifest).iter().any(|l| l.repo == "org/m" && l.whole);
+            let listed = crate::models::scan(&cache, &manifest).iter().any(|l| l.repo == "org/m" && l.part.is_none());
             assert!(named == agent && agent == chat && chat == listed, "{named} {agent} {chat} {listed}: one answer everywhere");
             listed
         };
