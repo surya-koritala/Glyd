@@ -10,6 +10,7 @@ import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { where } from "../util/glyd"
 import { answer, changed, defaults, fits, look, over, save, show, tried, trying, type Changed, type Row, type Settings, type Try, type Way } from "../util/glyd-settings"
+import { DialogGlydHealth } from "./dialog-glyd-health"
 import { DialogGlydLoad } from "./dialog-glyd-load"
 import { DialogGlydModels } from "./dialog-glyd-models"
 import { DialogGlydWays } from "./dialog-glyd-ways"
@@ -75,6 +76,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
       ...(now.try ? [{ title: now.try.title, value: "try", category: "Glyd", searchText: `${now.try.title}. ${now.try.text} best fastest speed tune`, footer: "open", detail: now.try.text }] : []),
       { title: "Model", value: "model", category: "Glyd", searchText: "Model. Which model answers. The list ends with more that this computer runs, to download. download more get choose", footer: model.shown() || "none chosen", detail: "Which model answers. The list ends with more that this computer runs, to download." },
       { title: "Your models", value: "models", category: "Glyd", searchText: "Your models. What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own. remove delete disk size load unload keep find hugging face own variant adapter", footer: "open", detail: "What is on this computer and what it takes; load, keep or remove one, find one by its name, or make your own." },
+      { title: "Health", value: "health", category: "Glyd", searchText: "Health. Whether everything that Glyd needs is fine here; a newer Glyd, start at login, records. doctor check problem broken driver update upgrade version autostart log", footer: "open", detail: "Whether everything that Glyd needs is fine here; a newer Glyd, start at login, records." },
       ...first.flatMap((part) => part.rows.map((row) => one(row, "Glyd"))),
       { title: "Show token speed", value: "speed", category: "Glyd", searchText: "Show token speed. How fast an answer is written: beside it while it comes, and under it once it is done. tokens per second tok/s", footer: config.data.session.tps ? "On" : "Off", detail: "How fast an answer is written: beside it while it comes, and under it once it is done." },
       ...(looked() === ""
@@ -113,6 +115,7 @@ export function DialogGlydSettings(props: { current?: string; group?: string }) 
     if (value === "model") return dialog.replace(() => <DialogModel />)
     if (value === "models")
       return dialog.replace(() => <DialogGlydModels at={where(data.location.provider.list(location.ref)?.find((item) => item.id === "glyd")?.settings, "")} back={() => <DialogGlydSettings current="models" />} />)
+    if (value === "health") return dialog.replace(() => <DialogGlydHealth back={() => <DialogGlydSettings current="health" />} />)
     if (value === "defaults") return void back()
     if (value === "speed")
       return void config

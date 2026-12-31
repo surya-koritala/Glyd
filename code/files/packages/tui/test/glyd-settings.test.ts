@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { answer, changed, fits, look, over, save, show, tried, trying, type Row, defaults } from "../src/util/glyd-settings"
+import { answer, changed, fits, health, look, mend, over, records, save, show, tried, trying, type Row, defaults } from "../src/util/glyd-settings"
 
 const row = (more: Partial<Row> = {}): Row => ({
   key: "context",
@@ -71,4 +71,28 @@ test("everything goes back at the person's yes alone", async () => {
   expect(await defaults("m", false, ask)).toMatchObject({ words: "well" })
   await defaults("m", true, ask)
   expect(asked).toEqual([{ do: "defaults", model: "m" }, { do: "defaults", model: "m", yes: true }])
+})
+
+test("health is what Glyd says, and a mend carries what was shown", async () => {
+  const asked: unknown[] = []
+  const state = { title: "Everything is fine", wrong: [], downloads: [] }
+  expect(await health(true, async (body) => (asked.push(body), { said: state }))).toEqual(state as never)
+  await health(false, async (body) => (asked.push(body), { said: state }))
+  const ask = async (body: unknown) => (asked.push(body), { said: { mend: "login", running: false, ask: true, words: ["on"], shown: { on: true } } })
+  await mend("login", { on: true }, undefined, ask)
+  await mend("login", { on: true }, { on: true, port: 1 }, ask)
+  await mend(undefined, {}, undefined, ask)
+  // (what a mend is about never says another word of the route)
+  await mend("downloads", { do: "save", files: ["a"] }, undefined, ask)
+  expect(asked).toEqual([
+    { do: "health", begin: true },
+    { do: "health" },
+    { do: "mend", mend: "login", on: true },
+    { do: "mend", mend: "login", on: true, yes: { on: true, port: 1 } },
+    { do: "mend" },
+    { do: "mend", mend: "downloads", files: ["a"] },
+  ])
+  // (a Glyd that knows none of it)
+  for (const old of [await health(true, async () => ({ said: { object: "error" } })), await records(async () => ({ said: {} })), await mend("look", {}, undefined, async () => ({ said: {} }))])
+    expect(old).toHaveProperty("trouble")
 })
