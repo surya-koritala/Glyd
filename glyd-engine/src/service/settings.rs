@@ -692,7 +692,7 @@ impl Change {
 
 /// What a plan (`glyd fit --json`) says of a model that is to be loaded: its context, or why it would not load as it is asked. `agent`: by the service that
 /// `glyd code` starts, which takes some of the steps that another waits for a yes to.
-fn planned(v: &Value, agent: bool) -> Result<usize, String> {
+pub(super) fn planned(v: &Value, agent: bool) -> Result<usize, String> {
     let d = &v["degrade"];
     if !d.is_null() && d["loads"] != true {
         return Err(d["refusal"].as_str().unwrap_or("the model does not fit with it").to_string());

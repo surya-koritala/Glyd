@@ -1,7 +1,10 @@
 # Connecting tools
 
-`glyd connect [TOOL]` finds the server that runs here (ports 8000 to 8020, then Ollama's 11434, or `--port N`) and prints
-what each tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
+`glyd connect` lists the tools it knows: those that are on this computer first, and which of them are connected to a Glyd server that runs (ports 8000 to 8020, then Ollama's
+11434, or `--port N`). A tool that was set up for a server as it is no longer, on another port, with another model or another context, needs an update, and the list says why.
+`--json` gives the list to a program.
+
+`glyd connect TOOL` prints what one tool needs, with the real port and model. It changes nothing and never prints a key. Start a server first
 (`glyd serve MODEL`). `glyd connect TOOL --write` puts it into the tool's own file ([below](#written-into-the-tools-file)), and `glyd connect TOOL --check` says whether the tool will work.
 
 | Tool | What it is given | `glyd connect` |
@@ -38,9 +41,12 @@ shows what changes, writes it, and says how to start the tool. It does so for `c
   Glyd's.
 - **YAML files are not edited.** `continue` and `hermes` are written where there is no file yet. Where there is one, `glyd connect TOOL` prints the lines to add.
 - **The file as it was** is kept beside it as `NAME.before-glyd`.
+- **Taking it back.** `glyd connect codex --disconnect` gives the file back as it was, byte for byte, or removes it where there was none. Where you have changed the file since, only
+  Glyd's lines go, what you wrote stays, and the file as it was until then is kept beside it.
 - **No key is written,** only the name of the variable that has it, `GLYD_API_KEY`, which has to be set where the tool is started. With a
   key, the files of Continue and Hermes Agent are yours to write: the key would have to stand in them.
-- **After another model** is served, run it again: the file has the model's name and its context.
+- **After another model** is served, run it again: the file has the model's name and its context. `glyd connect` says when one is behind.
+- **From a terminal of your own.** In a shell of Glyd Code's agent `--write` and `--disconnect` are refused: the files of your tools are yours to change.
 
 Where the server's context is short for an agent, `glyd connect` says so, with the command that starts it with more.
 

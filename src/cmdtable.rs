@@ -248,7 +248,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "render", "service"]),
     Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "render", "service"]),
-    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench", "tune"]),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench", "tune", "connect"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "render", "service"]),
@@ -905,8 +905,8 @@ pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "connect",
         args: "[TOOL]",
-        summary: "what to give a program so that it talks to the server on this computer",
-        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
+        summary: "the programs that can use the models of this computer, and what each needs for it",
+        detail: "Alone it lists the tools it knows: which are on this computer, and which of them are connected to a Glyd server that runs. With a TOOL it prints the lines to paste, for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, \
                  Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With --write they go into the tool's own file: what changes is shown, your other \
                  settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With --check the server is asked what the tool will ask it. A server with \
                  --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
@@ -915,6 +915,7 @@ pub const CMDS: &[Cmd] = &[
         own: &[
             Flag::new("check", "", "ask whether TOOL will work (the tools of --write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it"),
             Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
+            Flag::new("disconnect", "", "take Glyd out of TOOL's settings file again: the file is given back as it was before --write, and where you have changed it since, only Glyd's lines go"),
             Flag::new("write", "", "put the lines into TOOL's own settings file (codex, opencode, kilo, pi, qwen-code, goose, continue, hermes)"),
         ],
     },

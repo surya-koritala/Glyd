@@ -2,7 +2,8 @@
 //! tool's own file names this server, that the context has room for an agent, and one tool call, sent the way the tool sends its own (streamed, to the route it uses).
 //! Each is one line, and one that is not right ends with what mends it. Nothing is written, and the key goes to a server that refused to answer without it, where `find_with` would send it, and nowhere else.
 
-use super::{ask, files, find_keyed, get, is_loopback, one_line, plain_name, Found, TlsClient, AGENT_WINDOW, DEFAULT_PORT, KEY_REFUSAL, OLLAMA_PORT};
+use super::tools::{self, Stands, TOOLS};
+use super::{ask, at_port, files, get, is_loopback, one_line, ports, Found, TlsClient, AGENT_WINDOW, DEFAULT_PORT, KEY_REFUSAL, OLLAMA_PORT};
 use serde_json::{json, Value};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
@@ -32,6 +33,20 @@ impl Line {
         Line { what, good: Some(false), says: says.into(), mend: mend.into() }
     }
 
+    /// The line for a person at a screen, who types no command.
+    fn plain(&self, title: &str) -> String {
+        match self.what {
+            "server" => format!("Glyd does not answer, so {title} has no model to talk to."),
+            "key" => format!("Glyd asks for a key here that this window does not have, so {title} cannot be checked."),
+            "model" => "Glyd names no model that can be written into a file.".into(),
+            "file" => format!("{title} is not set up for this Glyd and this model as they are now. Connect it first."),
+            "context" => {
+                format!("The chat length of this model is short for {title}, which needs {AGENT_WINDOW} tokens or more. Set a longer one under Chat length.")
+            }
+            _ => format!("The model did not use the tool that {title} gives it: {}. Another model may be better at it.", one_line(&self.says)),
+        }
+    }
+
     /// The line as it is printed. What is said may be the server's own words: they are made one line here (`one_line`), whoever wrote them.
     fn text(&self) -> String {
         let mark = match self.good {
@@ -59,22 +74,33 @@ pub fn say(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Op
     wrong.min(1)
 }
 
+/// What `say` would print, as the one line a screen has for it (`words`): the first thing that is wrong, for a person who types no command, or that nothing is.
+pub fn one(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, home: &Path) -> Value {
+    let title = TOOLS.iter().find(|t| t.name == tool).map_or(tool, |t| t.title);
+    let mut all = Vec::new();
+    run(tool, host, port, key, tls, home, &mut |l| all.push(l));
+    let wrong = all.iter().find(|l| l.good == Some(false));
+    let words = wrong.map_or(format!("{title} works with this model: asked the way {title} asks, it used the tool it was given."), |l| l.plain(title));
+    json!({"object": "glyd.connect.check", "tool": tool, "good": wrong.is_none(), "words": words, "lines": all.iter().map(Line::text).collect::<Vec<_>>()})
+}
+
 fn run(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, home: &Path, tell: &mut dyn FnMut(Line)) {
     let mut withheld = Vec::new();
-    let Some((mut f, has_key)) = find_keyed(host, port, key, tls, &mut withheld) else { return not_found(host, port, key, tls, &withheld, tell) };
-    tell(Line::good("server", format!("{} answers", f.base())));
+    let Some(mut there) = ports(port).into_iter().find_map(|p| at_port(host, p, key, tls, &mut withheld)) else {
+        return not_found(host, port, key, tls, &withheld, tell);
+    };
+    let has_key = there.keyed;
+    tell(Line::good("server", format!("{} answers", there.found.base())));
     tell(Line::good("key", if has_key { "the server takes the one in GLYD_API_KEY" } else { "the server asks for none" }));
-    let server = Server { f: &f, key: key.filter(|_| has_key), tls: tls.map(|t| t.1) };
-    let names = server.names();
-    // (the model that the tool's file names, of the several that the service has)
+    there.ask_windows(key, tls);
     let old = files::path_of(tool, home).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    if let Some(n) = names.iter().filter(|n| old.contains(n.as_str())).max_by_key(|n| n.len()) {
-        f.model = n.clone();
-    }
+    let (stands, named) = tools::stands(tool, &old, std::slice::from_ref(&there));
+    // (the model that the tool's file names, of the several that the service has)
+    let f = named.map_or(there.found, |(_, f)| f);
     if f.model.is_empty() {
         return tell(Line::wrong("model", "the server names no model that a tool's file can hold", "glyd serve MODEL --served-model-name NAME"));
     }
-    tell(file_line(tool, &f, has_key, &old, home));
+    tell(file_line(tool, &f, has_key, &old, stands, home));
     tell(match f.window {
         Some(w) if w >= AGENT_WINDOW => Line::good("context", format!("{w} tokens, of the {AGENT_WINDOW} an agent needs at least")),
         Some(w) => Line::wrong(
@@ -138,10 +164,10 @@ fn at(f: &Found) -> Option<SocketAddr> {
 }
 
 /// The server that was found, with the key where it refused to answer without it (`find_keyed`).
-struct Server<'a> {
-    f: &'a Found,
-    key: Option<&'a str>,
-    tls: Option<&'a TlsClient>,
+pub(super) struct Server<'a> {
+    pub(super) f: &'a Found,
+    pub(super) key: Option<&'a str>,
+    pub(super) tls: Option<&'a TlsClient>,
 }
 
 impl Server<'_> {
@@ -165,12 +191,11 @@ impl Server<'_> {
         self.send(path, Some(&body.to_string()), REPLY)
     }
 
-    /// The models the server lists, by names that a tool's file can hold.
-    fn names(&self) -> Vec<String> {
-        let Ok((200, text)) = self.send("/v1/models", None, Duration::from_secs(5)) else { return Vec::new() };
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let ids = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str());
-        ids.filter(|n| plain_name(n)).map(str::to_string).collect()
+    /// The context of `model`, which the server has loaded, as it describes itself.
+    pub(super) fn window(&self, model: &str) -> Option<usize> {
+        let (status, text) = self.send(&format!("/v1/glyd/info?model={}", crate::code::in_a_query(model)), None, Duration::from_secs(5)).ok()?;
+        let v: Value = serde_json::from_str(&text).ok().filter(|_| status == 200)?;
+        v["limits"]["context_tokens"].as_u64().map(|n| n as usize).filter(|n| *n > 0)
     }
 }
 
@@ -191,21 +216,18 @@ fn unchunked(text: &str) -> String {
 }
 
 /// The tool's own file: that it names this server, its model and its context as they are now.
-fn file_line(tool: &str, f: &Found, key: bool, old: &str, home: &Path) -> Line {
-    let write = format!("glyd connect {tool} --write");
+fn file_line(tool: &str, f: &Found, key: bool, old: &str, stands: Stands, home: &Path) -> Line {
     let Some(path) = files::path_of(tool, home).map(|p| crate::os::tilde(&p)) else { return Line::wrong("file", "no home folder is known here", "set HOME") };
-    if old.is_empty() {
-        return Line::wrong("file", format!("{path} is not there"), write);
-    }
-    let names_it = old.contains(&f.base()) && old.contains(&f.model);
-    let bare = |s: &str| s.split_whitespace().collect::<String>();
-    match files::plan(tool, f, key, home) {
-        Ok(p) if bare(&p.text) == bare(old) => Line::good("file", format!("{path} names this server and {}", f.model)),
-        Ok(_) if names_it => Line::wrong("file", format!("{path} names this server, with settings that are not the server's now"), write),
-        Ok(_) => Line::wrong("file", format!("{path} does not name this server with {}", f.model), write),
-        // (a file that is the person's to write)
-        Err(_) if names_it => Line::good("file", format!("{path} names this server and {}", f.model)),
-        Err(_) => Line::wrong("file", format!("{path} does not name this server with {}", f.model), format!("add the lines that glyd connect {tool} prints")),
+    // (a file that is the person's to write gets the lines from them)
+    let mend = match files::plan(tool, f, key, home) {
+        Ok(_) => format!("glyd connect {tool} --write"),
+        Err(_) => format!("add the lines that glyd connect {tool} prints"),
+    };
+    match stands {
+        _ if old.is_empty() => Line::wrong("file", format!("{path} is not there"), mend),
+        Stands::Connected => Line::good("file", format!("{path} names this server and {}", f.model)),
+        Stands::Update(why) => Line::wrong("file", format!("{path}: {why}"), mend),
+        Stands::Not | Stands::Untold => Line::wrong("file", format!("{path} does not name this server with {}", f.model), mend),
     }
 }
 
@@ -383,12 +405,15 @@ mod tests {
         assert_eq!(goods(&l), [("server", yes), ("key", yes), ("file", Some(false)), ("context", yes), ("tool call", yes)], "{l:?}");
         assert!(l[2].text().ends_with("Mend: glyd connect qwen-code --write"), "{}", l[2].text());
         let f = Found { host: "127.0.0.1".into(), port, tls_ca: None, model: "org/m".into(), window: Some(65_536) };
-        files::write(&files::plan("qwen-code", &f, false, &home).unwrap()).unwrap();
+        files::write(&files::plan("qwen-code", &f, false, &home).unwrap(), "qwen-code", &home.join("state")).unwrap();
         let l = lines("qwen-code", port, &home);
         assert!(l.iter().all(|l| l.good == yes && l.mend.is_empty()), "{l:?}");
+        assert!(one("qwen-code", "127.0.0.1", Some(port), None, None, &home)["words"].as_str().unwrap().starts_with("Qwen Code works with this model"));
         // (another context than the one that was written)
         let (other, _) = server(Some(40_000), 200, CALL);
         assert_eq!(lines("qwen-code", other, &home)[2].good, Some(false));
+        let v = one("qwen-code", "127.0.0.1", Some(other), None, None, &home);
+        assert!(v["good"] == false && v["words"].as_str().unwrap().contains("is not set up for this Glyd") && v["lines"].as_array().unwrap().len() == 5, "{v}");
         let sent = sent.lock().unwrap();
         let post = sent.iter().find(|s| s.starts_with("POST ")).unwrap();
         assert!(post.starts_with("POST /v1/chat/completions ") && post.contains("\"stream\":true") && post.contains("\"tool_choice\":\"auto\""), "{post}");

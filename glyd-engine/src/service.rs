@@ -336,12 +336,12 @@ pub(crate) fn handover_key() -> Result<[u8; 32], String> {
 
 /// The account's secret as `glyd serve` reads it for a request that manages it (a test's server has one of its own).
 #[cfg(not(test))]
-fn account_secret() -> Option<String> {
+pub(crate) fn account_secret() -> Option<String> {
     read_secret()
 }
 
 #[cfg(test)]
-fn account_secret() -> Option<String> {
+pub(crate) fn account_secret() -> Option<String> {
     Some(tests::SECRET.to_string())
 }
 

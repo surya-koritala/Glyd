@@ -4,11 +4,12 @@
 //! key is ever in it, only the name of the variable that has one.
 
 use super::Found;
+use crate::backend::sha256_of as sum;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// The variable that has the server's key.
-const KEY: &str = "GLYD_API_KEY";
+pub(super) const KEY: &str = "GLYD_API_KEY";
 
 /// The name Glyd has in a tool's list of providers.
 const NAME: &str = "Glyd (this computer)";
@@ -21,6 +22,8 @@ pub const WRITES: &[&str] = &["codex", "opencode", "kilo", "pi", "qwen-code", "g
 pub struct Plan {
     /// The tool's file.
     pub path: PathBuf,
+    /// Its text as it is; none where there is no file.
+    pub old: Option<String>,
     /// Its text with Glyd in it.
     pub text: String,
     /// What starts the tool on Glyd's model.
@@ -153,6 +156,88 @@ pub fn text_of(tool: &str, old: &str, f: &Found, key: bool) -> Result<(String, S
     }
 }
 
+/// What a tool's file has of Glyd: the server's address, the model, and the context the tool takes it for.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub base: String,
+    pub model: String,
+    pub window: Option<usize>,
+}
+
+/// The entry that `text_of` put into `old`. None: there is none, or it is no longer one that can be read.
+pub fn entry(tool: &str, old: &str) -> Option<Entry> {
+    let words = |v: &Value| v.as_str().map(str::to_string);
+    let size = |v: &Value| v.as_u64().map(|n| n as usize);
+    let of = |base: Option<String>, model: Option<String>, window: Option<usize>| {
+        let base = base?;
+        let base = base.strip_suffix("/v1/chat/completions").or(base.strip_suffix("/v1")).unwrap_or(&base).to_string();
+        Some(Entry { base, model: model?, window })
+    };
+    // (providers that name their models as members of an object: Glyd's has one)
+    let first = |v: &Value| v.as_object().and_then(|o| o.iter().next().map(|(k, v)| (k.clone(), size(&v["limit"]["context"]))));
+    match tool {
+        "codex" => {
+            let v: Value = toml::from_str::<toml::Table>(old).ok().and_then(|t| serde_json::to_value(t).ok())?;
+            of(words(&v["model_providers"]["glyd"]["base_url"]), words(&v["model"]), size(&v["model_context_window"]))
+        }
+        "opencode" => {
+            let v = &read(old).ok()?["providers"]["glyd"];
+            let (model, window) = first(&v["models"])?;
+            of(words(&v["settings"]["baseURL"]), Some(model), window)
+        }
+        "kilo" => {
+            let v = &read(old).ok()?["provider"]["glyd"];
+            let (model, window) = first(&v["models"])?;
+            of(words(&v["options"]["baseURL"]), Some(model), window)
+        }
+        "pi" => {
+            let v = &read(old).ok()?["providers"]["glyd"];
+            of(words(&v["baseUrl"]), words(&v["models"][0]["id"]), size(&v["models"][0]["contextWindow"]))
+        }
+        "qwen-code" => {
+            let v = read(old).ok()?;
+            let one = v.pointer("/modelProviders/openai")?.as_array()?.iter().find(|x| x["name"] == NAME)?;
+            of(words(&one["baseUrl"]), words(&one["id"]), size(&one["generationConfig"]["contextWindowSize"]))
+        }
+        "goose" => {
+            let v = read(old).ok()?;
+            of(words(&v["base_url"]), words(&v["models"][0]["name"]), size(&v["models"][0]["context_limit"]))
+        }
+        "continue" | "hermes" if old.starts_with(OURS) => {
+            let after = |key: &str| old.lines().find_map(|l| l.trim_start().strip_prefix(key).map(|v| v.trim().to_string())).filter(|v| !v.is_empty());
+            let (base, model) = if tool == "hermes" { ("base_url:", "default:") } else { ("apiBase:", "model:") };
+            of(after(base), after(model), after("context_length:").and_then(|n| n.parse().ok()))
+        }
+        _ => None,
+    }
+}
+
+/// `old`, the file of `tool`, without what Glyd put into it. `None`: all of it is Glyd's, and it goes. Err: nothing of Glyd's is in it, or it cannot be taken out.
+pub fn without(tool: &str, old: &str) -> Result<Option<String>, String> {
+    let e = entry(tool, old).ok_or("nothing in it was put there by Glyd")?;
+    if ["codex", "goose", "continue", "hermes"].contains(&tool) {
+        return Ok(None);
+    }
+    let v = read(old)?;
+    let list = if tool == "kilo" { "provider" } else { "providers" };
+    let mut t = match tool {
+        "qwen-code" => cut(old, &[Key("modelProviders"), Key("openai"), With("name", NAME)])?,
+        _ => cut(old, &[Key(list), Key("glyd")])?,
+    };
+    // (the default model, where it is Glyd's)
+    if v["model"].as_str().is_some_and(|m| m.starts_with("glyd/")) {
+        t = cut(&t, &[Key("model")])?;
+    }
+    if tool == "qwen-code" && v.pointer("/model/name").is_some_and(|m| *m == e.model) {
+        t = cut(&t, &[Key("model"), Key("name")])?;
+        // (and the kind of sign-in that this model needed, where no other is left that does)
+        if read(&t)?.pointer("/modelProviders/openai").is_none() {
+            t = cut(&t, &[Key("security"), Key("auth"), Key("selectedType")])?;
+        }
+    }
+    Ok(Some(t))
+}
+
 /// The first words of a YAML file that is all Glyd's.
 const OURS: &str = "# Written by `glyd connect";
 
@@ -269,6 +354,16 @@ fn pretty(v: &Value, depth: usize) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default().replace('\n', &format!("\n{}", "  ".repeat(depth)))
 }
 
+/// Whether the part of an object or a list with this key, whose value begins at `s`, is the one that `step` means.
+fn is_at(b: &[u8], step: &Step, key: &str, s: usize) -> bool {
+    match step {
+        Key(name) => key == *name,
+        With(name, is) => {
+            inside(b, s).is_some_and(|o| o.parts.iter().any(|(n, s, e)| n == name && serde_json::from_slice::<Value>(&b[*s..*e]).ok() == Some(json!(is))))
+        }
+    }
+}
+
 /// `text` with `value` at `path`: what is there is replaced, what is not is added as the last of its place, and all the rest stays letter for letter. The result
 /// is read again and compared with the change made to the values themselves: a text that does not come out as that is not given back.
 fn put(text: &str, path: &[Step], value: &Value) -> Result<String, String> {
@@ -280,12 +375,7 @@ fn put(text: &str, path: &[Step], value: &Value) -> Result<String, String> {
     let (from, to, new) = loop {
         let b = out.as_bytes();
         let here = inside(b, at).ok_or_else(broken)?;
-        let found = here.parts.iter().find(|(key, s, _)| match path[k] {
-            Key(name) => key == name,
-            With(name, is) => {
-                inside(b, *s).is_some_and(|o| o.parts.iter().any(|(n, s, e)| n == name && serde_json::from_slice::<Value>(&b[*s..*e]).ok() == Some(json!(is))))
-            }
-        });
+        let found = here.parts.iter().find(|(key, s, _)| is_at(b, &path[k], key, *s));
         match found {
             Some((_, s, e)) if k + 1 == path.len() => break (*s, *e, pretty(value, k + 1)),
             Some((_, s, _)) => (at, k) = (*s, k + 1),
@@ -321,6 +411,79 @@ fn put(text: &str, path: &[Step], value: &Value) -> Result<String, String> {
     }
 }
 
+/// `text` without what is at `path`, and without the objects and lists around it that hold nothing then; all the rest stays letter for letter. Where nothing is there, `text`.
+/// The result is read again and compared, as `put`'s is.
+fn cut(text: &str, path: &[Step]) -> Result<String, String> {
+    let broken = || "it cannot be read as JSON: mend it first".to_string();
+    let mut want = read(text)?;
+    let depth = unset(&mut want, path);
+    if depth == 0 {
+        return Ok(text.to_string());
+    }
+    let mut out = text.to_string();
+    let b = text.as_bytes();
+    let mut at = next(text.trim_start_matches('\u{feff}').as_bytes(), 0) + if text.starts_with('\u{feff}') { 3 } else { 0 };
+    for (k, step) in path[..depth].iter().enumerate() {
+        let here = inside(b, at).ok_or_else(broken)?;
+        let i = here.parts.iter().position(|(key, s, _)| is_at(b, step, key, *s)).ok_or_else(broken)?;
+        let (_, s, e) = here.parts[i];
+        if k + 1 < depth {
+            at = s;
+            continue;
+        }
+        // (from its key: after the comma before it, or after the bracket)
+        let before = i.checked_sub(1).map(|j| here.parts[j].2);
+        let comma = before.map(|e| next(b, e));
+        let from = next(b, comma.map_or(at, |c| c) + 1);
+        let after = next(b, e);
+        let (mut from, mut to) = match (b[after] == b',', comma) {
+            (true, _) => (from, after + 1),
+            // (the last one: the comma before it goes too, where it is all there is between the two)
+            (false, Some(c)) if text[c + 1..from].trim().is_empty() => (c, e),
+            (false, _) => (from, e),
+        };
+        // (its line goes with it where nothing else is on it)
+        let line = text[..from].rfind('\n').map_or(0, |n| n + 1);
+        let end = text[to..].find('\n').map_or(text.len(), |n| to + n + 1);
+        if text[line..from].trim().is_empty() && text[to..end].trim().is_empty() && b[from] != b',' {
+            (from, to) = (line, end);
+        }
+        out.replace_range(from..to, "");
+    }
+    match read(&out) {
+        Ok(got) if got == want => Ok(out),
+        _ => Err("Glyd's lines cannot be taken out of it as it is written".into()),
+    }
+}
+
+/// `cut` on the values themselves: how much of `path` it is whose last step goes. 0: nothing is there.
+fn unset(v: &mut Value, path: &[Step]) -> usize {
+    let Some((step, rest)) = path.split_first() else { return 0 };
+    let below = |v: &mut Value| if rest.is_empty() { 0 } else { unset(v, rest) };
+    // (what is above goes too where it held nothing else)
+    let empty = |v: &Value| v.as_object().is_some_and(|o| o.is_empty()) || v.as_array().is_some_and(|l| l.is_empty());
+    match step {
+        Key(name) => {
+            let Some(one) = v.get_mut(*name) else { return 0 };
+            let n = below(one);
+            if !rest.is_empty() && !(n == 1 && empty(one)) {
+                return if n == 0 { 0 } else { n + 1 };
+            }
+            v.as_object_mut().and_then(|o| o.remove(*name));
+        }
+        With(name, is) => {
+            let Some(l) = v.as_array_mut() else { return 0 };
+            let Some(i) = l.iter().position(|x| x[*name] == *is) else { return 0 };
+            let n = below(&mut l[i]);
+            if !rest.is_empty() && !(n == 1 && empty(&l[i])) {
+                return if n == 0 { 0 } else { n + 1 };
+            }
+            l.remove(i);
+        }
+    }
+    1
+}
+
 /// `put` on the values themselves.
 fn set(v: &mut Value, path: &[Step], value: &Value) -> Result<(), String> {
     let Some(step) = path.first() else {
@@ -354,12 +517,13 @@ pub fn plan(tool: &str, f: &Found, key: bool, home: &Path) -> Result<Plan, Strin
     }
     let path = path_of(tool, home).ok_or_else(|| text_of(tool, "", f, key).err().unwrap_or_default())?;
     let old = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", crate::os::tilde(&path))),
     };
-    let (text, start) = text_of(tool, &old, f, key).map_err(|e| format!("{} is left as it is: {e}", crate::os::tilde(&path)))?;
-    Ok(Plan { path, text, start })
+    let new = text_of(tool, old.as_deref().unwrap_or(""), f, key);
+    let (text, start) = new.map_err(|e| format!("{} is left as it is: {e}", crate::os::tilde(&path)))?;
+    Ok(Plan { path, old, text, start })
 }
 
 /// The lines of `new` that `old` has not and those of `old` that `new` has not, marked `+` and `-`, between what the two begin and end with.
@@ -371,36 +535,171 @@ pub fn change(old: &str, new: &str) -> String {
     some("-", &a[head..a.len() - tail]) + &some("+", &b[head..b.len() - tail])
 }
 
-/// Writes `p`: the file as it was is copied beside it first (`NAME.before-glyd`, with a number where that is taken), and the new one takes its place in one step. The
-/// copy's path, where there was a file.
-pub fn write(p: &Plan) -> std::io::Result<Option<PathBuf>> {
-    // (a link stays one: what it leads to is changed)
-    let path = std::fs::canonicalize(&p.path).unwrap_or_else(|_| p.path.clone());
+/// The file that `path` is: what a link leads to is changed, and the link stays one.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A copy of `path` beside it (`NAME.before-glyd`, with a number where that is taken).
+fn copy_beside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let to = (1..).map(|n| path.with_file_name(if n == 1 { format!("{name}.before-glyd") } else { format!("{name}.before-glyd-{n}") })).find(|t| !t.exists());
+    let to = to.ok_or(std::io::ErrorKind::AlreadyExists)?;
+    std::fs::copy(path, &to)?;
+    Ok(to)
+}
+
+/// Puts `text` into `path` in one step.
+fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut kept = None;
-    if path.exists() {
-        let to = (1..).map(|n| dir.join(if n == 1 { format!("{name}.before-glyd") } else { format!("{name}.before-glyd-{n}") })).find(|t| !t.exists());
-        let to = to.ok_or(std::io::ErrorKind::AlreadyExists)?;
-        std::fs::copy(&path, &to)?;
-        kept = Some(to);
-    }
-    let new = dir.join(format!(".{name}.glyd-{}", std::process::id()));
+    let new = dir.join(format!(".{}.glyd-{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
     // (who may read it is settled before anything is in it)
     let put = || {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
-        if kept.is_some() {
-            std::fs::set_permissions(&new, std::fs::metadata(&path)?.permissions())?;
+        if let Ok(m) = std::fs::metadata(path) {
+            std::fs::set_permissions(&new, m.permissions())?;
         }
-        std::io::Write::write_all(&mut f, p.text.as_bytes())?;
-        std::fs::rename(&new, &path)
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        std::fs::rename(&new, path)
     };
-    let done = put();
-    if done.is_err() {
+    put().inspect_err(|_| {
         let _ = std::fs::remove_file(&new);
+    })
+}
+
+/// What Glyd did to a tool's file: what it was before, and what it was once Glyd had written it. It is kept among this account's own files (`state`), so that the file can be given
+/// back as it was.
+#[derive(Clone, Debug, PartialEq)]
+struct Done {
+    file: PathBuf,
+    wrote: String,
+    before: Before,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Before {
+    /// There was no file.
+    Nothing,
+    /// The copy that has it, and what is in that.
+    Copy(PathBuf, String),
+    /// A file that had something of Glyd's in it already: there is none without it.
+    Mixed,
+}
+
+fn list(state: &Path) -> Value {
+    std::fs::read(state.join("connected.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or(json!({}))
+}
+
+fn done(tool: &str, state: &Path) -> Option<Done> {
+    let v = &list(state)[tool];
+    let path = |v: &Value| v.as_str().map(PathBuf::from);
+    let before = match &v["before"] {
+        Value::Null => Before::Nothing,
+        Value::Object(o) => Before::Copy(path(o.get("file")?)?, o.get("sum")?.as_str()?.to_string()),
+        _ => Before::Mixed,
+    };
+    Some(Done { file: path(&v["file"])?, wrote: v["wrote"].as_str()?.to_string(), before })
+}
+
+fn note(tool: &str, state: &Path, d: Option<&Done>) -> std::io::Result<()> {
+    let mut v = list(state);
+    v[tool] = d.map_or(Value::Null, |d| {
+        let before = match &d.before {
+            Before::Nothing => Value::Null,
+            Before::Copy(p, sum) => json!({"file": p, "sum": sum}),
+            Before::Mixed => json!("mixed"),
+        };
+        json!({"file": d.file, "wrote": d.wrote, "before": before})
+    });
+    replace(&state.join("connected.json"), &format!("{v:#}\n"))
+}
+
+/// Writes `p` into the file of `tool`: the file as it was is copied beside it first, and the new one takes its place in one step. The copy's path, where there was a file. One that
+/// is still as Glyd left it is not copied again: the copy of before that is the person's. A file that is no longer what `p` was made from is left alone.
+pub fn write(p: &Plan, tool: &str, state: &Path) -> std::io::Result<Option<PathBuf>> {
+    let path = real(&p.path);
+    let old = match std::fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if old.as_deref() != p.old.as_deref().map(str::as_bytes) {
+        return Err(std::io::Error::other("it was changed in the meantime"));
     }
-    done.map(|_| kept)
+    let last = done(tool, state).filter(|d| d.file == path && old.as_deref().is_some_and(|b| sum(b) == d.wrote));
+    let before = match (last, &old) {
+        (Some(d), _) => d.before,
+        (None, None) => Before::Nothing,
+        (None, Some(b)) => {
+            let copy = copy_beside(&path)?;
+            match entry(tool, &String::from_utf8_lossy(b)) {
+                Some(_) => {
+                    replace(&path, &p.text)?;
+                    note(tool, state, Some(&Done { file: path, wrote: sum(p.text.as_bytes()), before: Before::Mixed }))?;
+                    return Ok(Some(copy));
+                }
+                None => Before::Copy(copy, sum(b)),
+            }
+        }
+    };
+    replace(&path, &p.text)?;
+    note(tool, state, Some(&Done { file: path, wrote: sum(p.text.as_bytes()), before: before.clone() }))?;
+    Ok(match before {
+        Before::Copy(p, _) => Some(p),
+        _ => None,
+    })
+}
+
+/// What taking Glyd out of a tool's file again does.
+#[derive(Debug, PartialEq)]
+pub struct Back {
+    pub path: PathBuf,
+    /// The file as it is, and as it is then: none, where it goes.
+    pub old: String,
+    pub new: Option<String>,
+    /// It is as Glyd left it, so it is given back as it was before that, letter for letter; else what the person has written since stays, and a copy is kept.
+    pub whole: bool,
+    copy: Option<PathBuf>,
+}
+
+/// `Back` for `tool` with its file as it is now. Err: why nothing can be taken out of it.
+pub fn back(tool: &str, home: &Path, state: &Path) -> Result<Back, String> {
+    let path = real(&path_of(tool, home).ok_or("Glyd writes no file for it")?);
+    let shown = crate::os::tilde_in(&path, home);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{shown} is not there")),
+        Err(e) => return Err(format!("{shown}: {e}")),
+    };
+    let old = String::from_utf8(bytes).map_err(|_| format!("{shown} is not text"))?;
+    match done(tool, state).filter(|d| d.file == path && d.wrote == sum(old.as_bytes())).map(|d| d.before) {
+        Some(Before::Nothing) => return Ok(Back { path, old, new: None, whole: true, copy: None }),
+        Some(Before::Copy(copy, is)) => {
+            if let Some(new) = std::fs::read(&copy).ok().filter(|b| sum(b) == is).and_then(|b| String::from_utf8(b).ok()) {
+                return Ok(Back { path, old, new: Some(new), whole: true, copy: Some(copy) });
+            }
+        }
+        _ => {}
+    }
+    let new = without(tool, &old).map_err(|why| format!("{shown} is left as it is: {why}"))?;
+    Ok(Back { path, old, new, whole: false, copy: None })
+}
+
+/// Does what `b` says, where the file is still the one it was made from. The copy of the file as it was until now, where the person had written in it.
+pub fn take_back(b: &Back, tool: &str, state: &Path) -> std::io::Result<Option<PathBuf>> {
+    if std::fs::read(&b.path)? != b.old.as_bytes() {
+        return Err(std::io::Error::other("it was changed in the meantime"));
+    }
+    let kept = if b.whole { None } else { Some(copy_beside(&b.path)?) };
+    match (&b.copy, &b.new) {
+        // (the very file that was kept)
+        (Some(copy), _) => std::fs::rename(copy, &b.path)?,
+        (None, Some(new)) => replace(&b.path, new)?,
+        (None, None) => std::fs::remove_file(&b.path)?,
+    }
+    note(tool, state, None)?;
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -511,13 +810,22 @@ mod tests {
     #[test]
     fn the_file_as_it_was_is_kept() {
         let d = Dir::new();
-        let p = Plan { path: d.0.join("sub").join("s.json"), text: "new\n".into(), start: String::new() };
+        let state = d.0.join("state");
+        let p = Plan { path: d.0.join("sub").join("s.json"), old: None, text: "new\n".into(), start: String::new() };
+        let write = |p: &Plan| {
+            write(&Plan { old: std::fs::read_to_string(&p.path).ok(), path: p.path.clone(), text: p.text.clone(), start: String::new() }, "pi", &state)
+        };
         assert_eq!(write(&p).unwrap(), None);
         std::fs::write(&p.path, "mine\n").unwrap();
         let first = write(&p).unwrap().unwrap();
         assert_eq!((std::fs::read_to_string(&first).unwrap(), std::fs::read_to_string(&p.path).unwrap()), ("mine\n".into(), "new\n".into()));
+        // (a plan of a file that was another then)
+        assert!(super::write(&p, "pi", &state).unwrap_err().to_string().contains("changed in the meantime"));
+        // (as Glyd left it, it is not kept again; with a word of the person's in it, it is)
+        assert_eq!(write(&p).unwrap().as_ref(), Some(&first));
+        std::fs::write(&p.path, "mine, later\n").unwrap();
         let second = write(&p).unwrap().unwrap();
-        assert!(first != second && std::fs::read_to_string(&first).unwrap() == "mine\n");
+        assert!(first != second && std::fs::read_to_string(&first).unwrap() == "mine\n" && std::fs::read_to_string(&second).unwrap() == "mine, later\n");
         assert_eq!(std::fs::read_dir(d.0.join("sub")).unwrap().count(), 3, "nothing else is left there");
         #[cfg(unix)]
         {
@@ -528,5 +836,107 @@ mod tests {
         }
         assert_eq!(change("a\nb\nc\n", "a\nx\nc\n"), "- b\n+ x\n");
         assert_eq!(change("a\n", "a\n"), "");
+    }
+
+    /// Files as people write them: with comments, commas after the last member, an order and an indent of their own, on one line, empty, or with nothing in them.
+    const OWN: &[&str] = &[
+        "",
+        "{}",
+        "{\n}\n",
+        "// mine\n{\n  \"theme\": \"dark\", /* the one */\n  // and this\n  \"tabs\": 4\n}\n",
+        "{\"theme\":\"dark\",\"list\":[1,2,]}",
+        "{\r\n\t\"theme\": \"dark\",\r\n}\r\n",
+        "{\n  \"model\": \"work/big\",\n  \"providers\": {\"work\": {\"a\": 1}},\n  \"provider\": {\"work\": {\"a\": 1}}\n}\n",
+        "{\n  \"modelProviders\": {\"openai\": [{\"name\": \"other\", \"id\": \"x\"}]},\n  \"security\": {\"auth\": {\"selectedType\": \"openai\"}}\n}\n",
+    ];
+
+    const JSON: &[&str] = &["opencode", "kilo", "pi", "qwen-code"];
+
+    /// What Glyd puts into a file goes out of it again, and what the person has in it stays as it was: the values, and each of their lines.
+    #[test]
+    fn glyds_entries_go_out_of_every_file() {
+        for tool in JSON {
+            for old in OWN {
+                let (with, _) = text_of(tool, old, &found(), false).unwrap();
+                let less = without(tool, &with).unwrap().unwrap();
+                assert_eq!(read(&less).unwrap(), read(old).unwrap(), "{tool}: {old:?}: {less}");
+                assert!(entry(tool, &less).is_none() && !less.to_lowercase().contains("glyd"), "{tool}: {less}");
+                for line in old.lines().filter(|l| l.contains("//") || l.contains("/*")) {
+                    assert!(less.contains(line.trim_end_matches(',')), "{tool}: {line}: {less}");
+                }
+                assert!(without(tool, old).is_err(), "{tool}: nothing of Glyd's is in {old:?}");
+            }
+            // with a word of the person's put in after it, and a default model that they have chosen since
+            let (with, _) = text_of(tool, "{\n  \"theme\": \"dark\"\n}\n", &found(), false).unwrap();
+            let later = put(&with, &[Key("later")], &json!(true)).unwrap();
+            let less = without(tool, &later).unwrap().unwrap();
+            assert_eq!(read(&less).unwrap(), json!({"theme": "dark", "later": true}), "{tool}: {less}");
+        }
+        let (with, _) = text_of("opencode", "", &found(), false).unwrap();
+        let mine = put(&with, &[Key("model")], &json!("work/big")).unwrap();
+        assert_eq!(read(&without("opencode", &mine).unwrap().unwrap()).unwrap(), json!({"model": "work/big"}));
+        // a file that is all Glyd's goes
+        for tool in ["codex", "goose", "continue", "hermes"] {
+            assert_eq!(without(tool, &text_of(tool, "", &found(), false).unwrap().0).unwrap(), None);
+        }
+        assert!(without("continue", "models: []\n").is_err());
+    }
+
+    /// Taking it back gives the person's file back byte for byte, after an update of Glyd's entry too, and leaves nothing beside it.
+    #[test]
+    fn a_file_is_given_back_byte_for_byte() {
+        let other = Found { model: "a/b".into(), window: Some(32_768), ..found() };
+        for old in OWN.iter().filter(|o| !o.is_empty()) {
+            let d = Dir::new();
+            let (home, state) = (d.0.join("home"), d.0.join("state"));
+            let path = path_of("qwen-code", &home).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, old).unwrap();
+            for f in [found(), other.clone()] {
+                write(&plan("qwen-code", &f, false, &home).unwrap(), "qwen-code", &state).unwrap();
+            }
+            assert_ne!(std::fs::read_to_string(&path).unwrap(), *old);
+            let b = back("qwen-code", &home, &state).unwrap();
+            assert!(b.whole && b.new.as_deref() == Some(*old), "{b:?}");
+            assert_eq!(take_back(&b, "qwen-code", &state).unwrap(), None);
+            assert_eq!(std::fs::read(&path).unwrap(), old.as_bytes());
+            assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing else is left there");
+            assert!(back("qwen-code", &home, &state).is_err());
+        }
+    }
+
+    /// A file that was not there goes again. One that the person has written in since keeps what they wrote, and a copy of it is made.
+    #[test]
+    fn what_the_person_wrote_since_stays() {
+        let d = Dir::new();
+        let (home, state) = (d.0.join("home"), d.0.join("state"));
+        let write = |tool: &str| write(&plan(tool, &found(), false, &home).unwrap(), tool, &state).unwrap();
+        for tool in ["qwen-code", "continue"] {
+            let path = path_of(tool, &home).unwrap();
+            assert!(back(tool, &home, &state).unwrap_err().ends_with("is not there"));
+            write(tool);
+            let b = back(tool, &home, &state).unwrap();
+            assert!(b.whole && b.new.is_none());
+            take_back(&b, tool, &state).unwrap();
+            assert!(!path.exists() && std::fs::read_dir(path.parent().unwrap()).unwrap().count() == 0);
+        }
+        let path = path_of("qwen-code", &home).unwrap();
+        std::fs::write(&path, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+        write("qwen-code");
+        let since = put(&std::fs::read_to_string(&path).unwrap(), &[Key("later")], &json!(true)).unwrap();
+        std::fs::write(&path, &since).unwrap();
+        // (and an update after that is of a file that has Glyd's entry already: no copy of it is one without)
+        write("qwen-code");
+        let b = back("qwen-code", &home, &state).unwrap();
+        assert!(!b.whole && read(b.new.as_deref().unwrap()).unwrap() == json!({"theme": "dark", "later": true}), "{b:?}");
+        let kept = take_back(&b, "qwen-code", &state).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), since);
+        assert_eq!(read(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({"theme": "dark", "later": true}));
+        // the copy of before that is gone or is another: Glyd's entries alone go
+        write("qwen-code");
+        let copy = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.path()).filter(|p| *p != path).collect::<Vec<_>>();
+        copy.iter().for_each(|p| std::fs::write(p, "{}").unwrap());
+        let b = back("qwen-code", &home, &state).unwrap();
+        assert!(!b.whole && read(b.new.as_deref().unwrap()).unwrap()["theme"] == "dark");
     }
 }

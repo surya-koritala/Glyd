@@ -566,7 +566,7 @@ starts the sampling and it stops a minute after the last, so a server no page wa
 ## Connecting tools
 
 The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 is busy and no port was asked for, the server takes the next free one up to 8020 and says which at its start).
-`glyd connect` finds the server that runs here (8000 to 8020, then Ollama's 11434, or `--port N`) and prints the lines each tool needs, with its real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
+`glyd connect` finds the servers that run here (8000 to 8020, then Ollama's 11434, or `--port N`) and lists the tools it knows, with those that are connected to one. `glyd connect TOOL` prints the lines that a tool needs, with the real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
 
 | tool | what it is given | `glyd connect` |
 | :--- | :--- | :--- |
