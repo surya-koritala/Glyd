@@ -104,7 +104,7 @@ and at kestrel, linnet and wren
 
 ## Supported model families
 
-Glyd supports model families, not individual models: any size or fine-tune of these families that fits the machine is taken, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors (packed integers, FP8, MXFP8, NVFP4, MXFP4, INT8), MLX (affine) and bitsandbytes checkpoints decoded the same way.
+Glyd supports model families, not individual models: any size or fine-tune of these families that fits the machine is taken, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 at about the file's own size on an NVIDIA GPU, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors (packed integers, FP8, MXFP8, NVFP4, MXFP4, INT8), MLX (affine) and bitsandbytes checkpoints decoded the same way.
 
 | Family | Levels |
 | :--- | :--- |

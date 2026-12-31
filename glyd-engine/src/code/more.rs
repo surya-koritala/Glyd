@@ -167,6 +167,8 @@ impl Downloads {
             packs: None,
             license: None,
             gated: false,
+            bytes: None,
+            parameters: None,
         });
         let words = |stop| match stop {
             Stop::Why(w) | Stop::Code(w, _) | Stop::Room(w, _) => w,

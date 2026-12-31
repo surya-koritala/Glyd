@@ -33,6 +33,16 @@ pub fn packed_name(source: &glyd_gpu::save::Source, layout: Layout) -> String {
     format!("{base}{rev}-{}", if layout == Layout::Compact { "a" } else { layout.name() })
 }
 
+/// `packed_name` with the parts' levels after the layout, where they are not the family's (`Parts::tag`: `-i4+attention.kestrel`).
+pub fn packed_name_by(source: &glyd_gpu::save::Source, layout: Layout, table: Option<crate::parts::Parts>) -> String {
+    packed_name(source, layout) + &table.map_or(String::new(), |t| t.tag())
+}
+
+/// The layout's name in the last word of a packed copy's name, without its parts' levels (`packed_name_by`).
+pub fn layout_word(word: &str) -> &str {
+    word.split('+').next().unwrap_or(word)
+}
+
 /// The new packed directory `tmp`, whole, put in the place of the old one `dir`, which is moved aside first and taken out last: a run stopped at any point
 /// leaves one of the two, the new in its place or the old where `put_back` finds it. One that cannot take the old one's place leaves it there.
 fn replace_old(dir: &Path, tmp: &Path) -> Result<()> {
@@ -406,6 +416,11 @@ pub fn packed_dir(source: &Source, layout: Layout) -> PathBuf {
     packed_root().join(packed_name(source, layout))
 }
 
+/// `packed_dir` of the copy whose parts are at the levels of `table`, where the plan has them at others than the family's (`LoadPlan::rest`): beside the other, for a run with less room.
+pub fn packed_dir_by(source: &Source, layout: Layout, table: Option<crate::parts::Parts>) -> PathBuf {
+    packed_root().join(packed_name_by(source, layout, table))
+}
+
 /// Whether `dir` holds a packed model of the layout of this glyd (one packed by glyd 0.27 and before is made again, once).
 pub fn is_packed(dir: &Path) -> bool {
     dir.join("engine.safetensors").exists() && crate::weights::earlier_format(dir).is_none()
@@ -434,18 +449,35 @@ fn cannot(e: impl std::fmt::Display) -> Refusal {
 /// A copy that is there and lacks tensors a save made now keeps (`lacking`: an earlier glyd's, of a model whose vision tower it did not read) is made again from
 /// the release's files, once, the reason said.
 pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::ModelConfig, layout: Layout, expect: u64, ui: &RefCell<Ui>) -> Done<PathBuf> {
-    pack_in(&packed_root(), source, model, config, layout, expect, ui)
+    pack_by(source, model, config, layout, None, expect, ui)
+}
+
+/// `pack` with the parts at the levels of `table` (`packed_dir_by`).
+pub fn pack_by(
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    table: Option<crate::parts::Parts>,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<PathBuf> {
+    pack_in_by(&packed_root(), source, model, config, layout, table, expect, ui)
 }
 
 /// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are, or holds rounded (`pack::lacks`), by
 /// name. None where there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could
 /// be made of them now.
 pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
-    let dir = root.join(packed_name(source, layout));
+    lacking_at(&root.join(packed_name(source, layout)), source, config, layout)
+}
+
+/// `lacking_in` of the copy in `dir`.
+pub fn lacking_at(dir: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Behind {
     if !dir.join("glyd.json").exists() {
         return Behind::default();
     }
-    crate::pack::lacks(source, Some(config), &dir, layout).unwrap_or_default()
+    crate::pack::lacks(source, Some(config), dir, layout).unwrap_or_default()
 }
 
 /// `lacking_in` the engine's cache.
@@ -527,6 +559,7 @@ fn text_alone_hint_in(root: &Path, dir: &Path) -> Option<String> {
     ))
 }
 
+#[cfg(all(test, feature = "dev"))]
 fn pack_in(
     root: &Path,
     source: &Source,
@@ -536,17 +569,31 @@ fn pack_in(
     expect: u64,
     ui: &RefCell<Ui>,
 ) -> Done<PathBuf> {
+    pack_in_by(root, source, model, config, layout, None, expect, ui)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_in_by(
+    root: &Path,
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    table: Option<crate::parts::Parts>,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<PathBuf> {
     let io = |r: std::io::Result<()>| {
         r.map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))
     };
     io(std::fs::create_dir_all(root))?;
-    let dir = root.join(packed_name(source, layout));
+    let dir = root.join(packed_name_by(source, layout, table));
     // (a packed copy of a format this glyd does not read is made again, once; a level's is a glyd-v7 directory, which a rename puts in its place whole: penguin's too, the
     // executor's, where the 12-bit layout and the compact one are glyd-v4 saves with the embedding beside them)
     // (and penguin of a row that saves no glyd-v7 one, the described layers': the tiered layout's glyd-v4 save, `saved`)
     let v7 = !matches!(layout, Layout::Twelve | Layout::Compact);
     let have = |d: &Path| if v7 { saved(d, layout) } else { is_packed(d) };
-    if have(&dir) && lacking_in(root, source, config, layout).is_empty() {
+    if have(&dir) && lacking_at(&dir, source, config, layout).is_empty() {
         // (a copy made before its license files were kept, or before they were downloaded, has them from now: #243)
         crate::license::keep(&source.dir, &dir);
         return Ok(dir);
@@ -563,7 +610,7 @@ fn pack_in(
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
     put_back(&dir);
-    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Behind::default() };
+    let lacking = if have(&dir) { lacking_at(&dir, source, config, layout) } else { Behind::default() };
     if have(&dir) && lacking.is_empty() {
         return Ok(dir);
     }
@@ -585,7 +632,7 @@ fn pack_in(
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}"), expect);
     let result = std::thread::scope(|s| {
-        let work = s.spawn(|| crate::pack::run_of(source, Some(config), None, &tmp, 16, layout, true));
+        let work = s.spawn(|| crate::pack::run_by_table(source, config, &tmp, 16, layout, table));
         while !work.is_finished() {
             bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1347,6 +1394,12 @@ mod tests {
             .collect();
         let want = ["mma", "mma12", "a", "i6", "i5", "i4", "i3"].map(|l| format!("Qwen--Qwen3-8B-b968826d-{l}"));
         assert_eq!(names, want);
+        // (a copy whose parts are at levels of their own is beside the other, of the same release and level)
+        let table = crate::parts::steps(crate::support::Family::Gemma4, Layout::Int4, true)[0];
+        let apart = packed_name_by(&s, Layout::Int4, Some(table));
+        assert_eq!(apart, "Qwen--Qwen3-8B-b968826d-i4+attention.kestrel+embedding.kestrel");
+        assert_eq!(packed_name_by(&s, Layout::Int4, None), packed_name(&s, Layout::Int4));
+        assert_eq!(crate::levels::layout_of(layout_word(apart.rsplit('-').next().unwrap())), Some(Layout::Int4));
     }
 
     /// A glyd-v7 repo is taken whole (its buffers are not weights); the same counts of an unknown 4-bit repo are still refused.

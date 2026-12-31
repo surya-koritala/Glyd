@@ -1768,6 +1768,7 @@ __device__ __forceinline__ void ask_l2(const void* a) {
 #include "vision.cu"  // its vision tower's (after the prompt attention's helpers)
 #include "tower.cu"  // a vision tower of described stages (after vision.cu, whose LayerNorm, bias and attention it runs too)
 #include "skinny.cu"  // the four-, five- and six-bit block layouts' products for a few rows (a decode step's and a verification's)
+#include "gguf_rows.cu"  // a GGUF file's blocks held as the file has them, for a few rows (after skinny.cu: how an output is put)
 #include "mix_parts.cu"  // the gated residuals' mix with its low-rank products cut over all processors (after skinny.cu and residual.cu: their steps, products and gates)
 #include "mix_many.cu"  // the same mix for a pass of many rows, its inject product in the launch of the up product (after mix_parts.cu: its tiles)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows

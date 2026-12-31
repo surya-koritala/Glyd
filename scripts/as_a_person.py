@@ -160,10 +160,13 @@ class Next(argparse.Action):
         namespace.said = said
 
 
-def run(command, said=(), size="100x30", seconds=600.0, env=None):
+def run(command, said=(), size="100x30", seconds=600.0, env=None, times=None):
     """`command` in a terminal of its own, with `said` as (--see or --type, text) in their order: its exit code (None where the seconds ran out), what it was sent,
-    and the text that was never shown, if one was not."""
+    and the text that was never shown, if one was not.
+    `times`: a list, which gets the seconds from the start to each --see as it was shown.
+    """
     cols, rows = (int(n) for n in size.split("x"))
+    began = time.monotonic()
     kept = dict(os.environ)
     if env is not None:
         os.environ.clear()
@@ -207,6 +210,8 @@ def run(command, said=(), size="100x30", seconds=600.0, env=None):
                 at = bare.find(re.sub(r"\s", "", value), seen)
                 if at >= 0:
                     seen = at + len(re.sub(r"\s", "", value))
+                    if times is not None:
+                        times.append(time.monotonic() - began)
                     break
                 left = end - time.monotonic()
                 if ended or left <= 0 or (term.wait(0) is not None and not new.wait(2)):

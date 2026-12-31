@@ -14,7 +14,7 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
 ```
 
 - Ollama's file is read where it is. Glyd never changes, moves or deletes it, and nothing is downloaded.
-- It is decoded as it is loaded, with no second copy of it on the disk, and it takes more GPU memory than the file
+- It has no second copy on the disk. Named with no level, it runs on an NVIDIA GPU as it is and takes about the file's size of the GPU's memory
   ([Quantized GGUF files](first-run.md#quantized-gguf-files) has the details). `glyd rm ollama:MODEL` takes out what Glyd keeps of it, and leaves Ollama's file.
 - The chat template and the sampling defaults are the ones in the model's file. Ollama's own template, system prompt and parameters for it are not read.
 - Gemma 4 E2B and E4B (`gemma4:latest` is E4B) run for text, on one NVIDIA GPU.
