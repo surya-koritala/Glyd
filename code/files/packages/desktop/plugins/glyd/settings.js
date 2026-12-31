@@ -64,7 +64,7 @@ exports.add = (ctx, current, moved, plain) => {
                 { id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text"), keywords: "glyd tokens per second tok/s" },
                 { id: "glyd-held", title: I18n.T("held.search"), description: I18n.T("held.search.text"), keywords: "glyd remove delete disk size load unload keep find hugging face own variant adapter lora" },
                 { id: "glyd-health", title: I18n.T("health.title"), description: I18n.T("health.text"), keywords: "glyd doctor check problem broken driver update upgrade version login autostart records log" },
-                { id: "glyd-apps", title: I18n.T("apps.title"), description: I18n.T("apps.text"), keywords: "glyd connect codex opencode continue cline kilo qwen goose claude aider webui ollama openai api tool" },
+                { id: "glyd-apps", title: I18n.T("apps.title"), description: I18n.T("apps.text"), keywords: "glyd connect codex continue cline kilo qwen goose claude aider webui ollama openai api tool" },
                 { id: "glyd-servers", title: I18n.T("servers.title"), description: I18n.T("servers.text"), keywords: "glyd mcp model context protocol tool server add connect" },
                 { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
         }

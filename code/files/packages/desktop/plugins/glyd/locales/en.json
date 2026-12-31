@@ -117,7 +117,7 @@
   "health.empty": "The log is empty.",
   "health.left": "{{count}} lines are left out because they may contain messages.",
   "apps.title": "Other apps",
-  "apps.text": "Use your models in Codex CLI, OpenCode, Continue, and other apps on this computer.",
+  "apps.text": "Use your models in Codex CLI, Continue, Goose, and other apps on this computer.",
   "apps.looks": "Looking for your apps",
   "apps.start": "Start it with: {{command}}",
   "apps.lines": "Show the lines",
