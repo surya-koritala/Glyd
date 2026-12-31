@@ -1,7 +1,9 @@
 import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
+import { useClipboard } from "../context/clipboard"
 import { useTheme } from "../context/theme"
+import { useToast } from "../ui/toast"
 import { mend, type Ask, type Trouble } from "../util/glyd-settings"
 import { apps, change, works, type App, type Apps, type Change, type Does, type Works } from "../util/glyd-tools"
 import { GlydLines } from "./dialog-glyd-lines"
@@ -12,6 +14,14 @@ import { Spinner } from "./spinner"
 const LOOK = 500
 
 const TITLE = "Connect your apps"
+const COPY = "Copy the command"
+
+/** Copies a text that a person needs elsewhere, as Glyd Code copies any other. */
+function useCopy() {
+  const clipboard = useClipboard()
+  const toast = useToast()
+  return (text: string) => void clipboard.write(text).then(() => toast.show({ message: "Copied to clipboard", variant: "info" }), toast.error)
+}
 
 function Wait(props: { title: string; words: string; goes?: boolean }) {
   const theme = useTheme().surface("dialog")
@@ -82,9 +92,11 @@ export function DialogGlydTools(props: { model: string; back: () => JSX.Element;
   )
 }
 
-/** One app: how it stands, and its buttons, or the lines to put in where Glyd has no button for it. */
+/** One app: how it stands, the command that starts it once it is connected, and its buttons, or the lines to put in where Glyd has no button for it. */
 function DialogGlydApp(props: { app: App; model: string; ask?: Ask; onEnd: () => void }) {
   const dialog = useDialog()
+  const copy = useCopy()
+  const lines = () => (props.app.does.length === 0 ? (props.app.lines?.trimEnd() ?? "") : "")
   const here = () => dialog.replace(() => <DialogGlydApp {...props} />)
   const run = (what: Does["do"]) =>
     dialog.replace(() =>
@@ -103,9 +115,13 @@ function DialogGlydApp(props: { app: App; model: string; ask?: Ask; onEnd: () =>
   return (
     <DialogGlydWays
       title={props.app.title}
-      body={() => <GlydLines words={words()} lines={props.app.does.length === 0 ? (props.app.lines?.trimEnd().split("\n") ?? []) : []} />}
-      ways={props.app.does.map((one) => ({ when: one.do, label: one.label }))}
-      onWay={(way) => run(way.when as Does["do"])}
+      body={() => <GlydLines words={words()} lines={lines() ? lines().split("\n") : []} />}
+      ways={[
+        ...(props.app.start ? [{ when: "start", label: COPY }] : []),
+        ...(lines() ? [{ when: "lines", label: "Copy the lines" }] : []),
+        ...props.app.does.map((one) => ({ when: one.do, label: one.label })),
+      ]}
+      onWay={(way) => (way.when === "start" ? copy(props.app.start!) : way.when === "lines" ? copy(lines()) : run(way.when as Does["do"]))}
       onNo={props.onEnd}
       no="Back"
     />
@@ -120,6 +136,7 @@ function DialogGlydChange(props: { app: App; what: "connect" | "switch" | "disco
   const [now, setNow] = createSignal<Change>()
   const [trouble, setTrouble] = createSignal<string>()
   const [wait, setWait] = createSignal("One moment")
+  const copy = useCopy()
   let there = true
   onCleanup(() => (there = false))
   const take = (said: Change | Trouble) => {
@@ -161,9 +178,10 @@ function DialogGlydChange(props: { app: App; what: "connect" | "switch" | "disco
                 after={said.done && said.start ? [`Start it with: ${said.start}`] : []}
               />
             )}
-            ways={said.ask ? [{ when: "yes", label: said.label ?? "Yes" }] : []}
-            onWay={() => void (said.first ? first(said.first) : look(said.shown))}
+            ways={said.ask ? [{ when: "yes", label: said.label ?? "Yes" }] : said.done && said.start ? [{ when: "start", label: COPY }] : []}
+            onWay={(way) => void (way.when === "start" ? copy(said.start!) : said.first ? first(said.first) : look(said.shown))}
             onNo={() => props.onEnd(said.done === true)}
+            no={said.ask ? undefined : "Back"}
           />
         )}
       </Show>

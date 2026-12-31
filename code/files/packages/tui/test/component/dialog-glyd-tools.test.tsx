@@ -34,6 +34,8 @@ async function screen(open: (ask: Ask) => () => JSX.Element, answer: (body: any)
   const state = path.join(tmp.path, "state")
   await mkdir(state, { recursive: true })
   const asked: any[] = []
+  const copied: string[] = []
+  const clipboard = { read: async () => undefined, write: async (text: string) => void copied.push(text) }
   let dialog!: ReturnType<typeof useDialog>
   function Open() {
     dialog = useDialog()
@@ -41,7 +43,7 @@ async function screen(open: (ask: Ask) => () => JSX.Element, answer: (body: any)
   }
   const app = await testRender(
     () => (
-      <TestTuiContexts directory={tmp.path} paths={{ home: tmp.path, state, worktree: tmp.path }}>
+      <TestTuiContexts directory={tmp.path} paths={{ home: tmp.path, state, worktree: tmp.path }} clipboard={clipboard}>
         <ConfigProvider config={createTuiResolvedConfig()}>
           <Keymap.Provider>
             <ThemeProvider mode="dark" source={emptyThemeSource}>
@@ -69,6 +71,11 @@ async function screen(open: (ask: Ask) => () => JSX.Element, answer: (body: any)
   return {
     app,
     asked,
+    /** What was copied, once something was. */
+    copied: async () => {
+      for (let at = 0; at < 400 && copied.length === 0; at++) await Bun.sleep(5)
+      return copied
+    },
     sees: (...words: string[]) => app.waitForFrame((frame) => words.every((one) => frame.includes(one)), { maxPasses: 400 }),
     down: (times: number) => {
       for (let at = 0; at < times; at++) app.mockInput.pressArrow("down")
@@ -114,12 +121,17 @@ test("an app is connected after the yes to the lines that were shown", async () 
   await it.sees("Something has changed since you were asked.", "+ sum 2")
   expect(done).toBe(false)
   it.enter()
-  await it.sees("Codex CLI is connected to org/m.", "Start it with: codex --profile glyd")
+  await it.sees("Codex CLI is connected to org/m.", "Start it with: codex --profile glyd", "Copy the command", "Back")
+  // (the command is copied, and what it says stays)
+  it.enter()
+  expect(await it.copied()).toEqual(["codex --profile glyd"])
+  await it.sees("Start it with: codex --profile glyd")
   expect(it.asked.slice(1)).toEqual([
     { do: "connect", tool: "codex", model: "org/m" },
     { do: "connect", tool: "codex", model: "org/m", yes: { will: "1" } },
     { do: "connect", tool: "codex", model: "org/m", yes: { will: "2" } },
   ])
+  it.down(1)
   it.enter()
   await it.sees("On this computer")
 })
@@ -172,7 +184,10 @@ test("an app with no button has its lines, and one that is connected can be test
   await it.sees("Claude Code")
   it.down(2)
   it.enter()
-  await it.sees("yourself with these lines", "export ANTHROPIC_BASE_URL=http://127.0.0.1:11434", "Back")
+  await it.sees("yourself with these lines", "export ANTHROPIC_BASE_URL=http://127.0.0.1:11434", "Copy the lines", "Back")
+  it.enter()
+  expect(await it.copied()).toEqual(["export ANTHROPIC_BASE_URL=http://127.0.0.1:11434\nclaude"])
+  it.down(1)
   it.enter()
   await it.sees("On this computer")
   await using one = await screen(tools, (body) => {
@@ -182,13 +197,16 @@ test("an app with no button has its lines, and one that is connected can be test
   })
   await one.sees("Pi")
   one.enter()
-  await one.sees("Start it with: pi --provider glyd", "Test", "Disconnect")
+  await one.sees("Start it with: pi --provider glyd", "Copy the command", "Test", "Disconnect")
+  one.enter()
+  expect(await one.copied()).toEqual(["pi --provider glyd"])
+  one.down(1)
   one.enter()
   await one.sees("Asking the model the way Pi does.")
   await one.sees("Pi works with this model.")
   one.enter()
   await one.sees("Test", "Disconnect")
-  one.down(1)
+  one.down(2)
   one.enter()
   await one.sees("exactly what it was", "- x", "Not now")
 })

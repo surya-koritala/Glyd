@@ -99,6 +99,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   let taken = 0
   let typed = 0
   const asked = new Set<string>()
+  const copied = new Set<string>()
   const pages: any[] = []
   const slots: any[] = []
   const speeds: unknown[] = []
@@ -141,6 +142,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
       SelectAsync: async (one: { options: { value: string }[] }) => (mode === "no" ? null : one.options[taken++ % one.options.length]!.value),
     },
     Toast: { Success: nothing, Info: nothing, Error: nothing },
+    System: { CopyText: (text: string) => copied.add(text) },
     Layout: { OpenSettings: nothing },
     Theme: { AnswerSpeed: (on?: boolean) => (speeds.push(on), on ?? true) },
   }
@@ -188,5 +190,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   expect(wrong).toEqual([])
   expect(pressed).toBeGreaterThan(100)
   expect(speeds).toContain(false)
+  // (what starts a connected app, the same right after it was connected, and the lines for one that has no button)
+  expect([...copied].sort()).toEqual(["codex --profile glyd", "export A=b", "pi --provider glyd"])
   expect([...asked].sort()).toEqual(Object.keys(answers).sort())
 }, 60_000)

@@ -329,7 +329,7 @@ The releases up to v0.43.0 do not have it.
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how
   freely it writes, or a LoRA adapter; `glyd create` makes the same from a file.
 - **Connect your apps.** On the same screen: the apps from the top of this page that Glyd finds on this computer, and whether they use your models already. *Connect* shows the lines that go into the app's
-  own settings file, and writes them when you say yes; *Test* has the model use a tool the way that app asks for it; *Disconnect* gives the file back as it was. An app keeps working when you
+  own settings file, and writes them when you say yes; *Copy* takes the command that starts it, ready to paste in a terminal; *Test* has the model use a tool the way that app asks for it; *Disconnect* gives the file back as it was. An app keeps working when you
   close Glyd Code, because it uses Glyd's background service: where that isn't set up yet, it's asked about first. An app that was set up for another port, model or chat length says
   that it needs an update. Apps whose settings Glyd doesn't change have their lines to copy.
 - **Tool servers (MCP).** There too: *Add a tool server* takes the command that starts one, or its address, and shows the whole of it with what it can do before anything starts. You can add it turned
