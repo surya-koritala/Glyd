@@ -2375,8 +2375,10 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Whose::Agent.remember(&m);
     }
     // (a service has a model once it is downloaded, a server of one model never has another)
-    let more = (role == Role::Service && agent.ours)
-        .then(|| std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache())) as std::sync::Arc<dyn service::More>);
+    let more = (role == Role::Service && agent.ours).then(|| {
+        std::sync::Arc::new(more::Downloads::new(asker.clone(), up.port, crate::hub::hub_cache(), service::state_dir().join("more.kept")))
+            as std::sync::Arc<dyn service::More>
+    });
     let way = service::Way::open(up.port, role, &asker.secret, asker.key.as_deref(), more, (agent.ours && (screen || web)).then_some(kept))
         .map_err(|e| format!("no port of this computer's own could be had: {e}"))?;
     // (a model that was chosen here is named in the way back to the conversation, as one that the person named; a path is a whole one there)

@@ -16,6 +16,7 @@ exports.add = (ctx, current, moved, plain) => {
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
     const Composer = ctx.GetService("Composer");
+    const Theme = ctx.GetService("Theme");
     const changed = ctx.CreateSignal();
     let now = null;
     let trouble = "";
@@ -505,15 +506,27 @@ exports.add = (ctx, current, moved, plain) => {
             ),
         ];
     };
+    // Whether an answer's speed is shown. (The page has a change a moment after it was made: until then what was chosen here holds.)
+    let chosen = null;
+    const fast = () => {
+        const on = Theme.AnswerSpeed();
+        if (chosen === on) {
+            chosen = null;
+        }
+        return chosen == null ? on : chosen;
+    };
     const speed = () =>
         ui.settingsRow(
             { key: "first-speed", id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text") },
-            ui.button({
-                key: "first-speed-open",
-                text: I18n.T("first.speed.open"),
-                variant: "neutral",
-                size: "small",
-                onPress: () => ctx.GetService("Layout").OpenSettings("general#settings-show-tokens-per-second"),
+            ui.switch({
+                key: "first-speed-on",
+                checked: fast(),
+                onChange: () => {
+                    const on = !fast();
+                    Theme.AnswerSpeed(on);
+                    chosen = on;
+                    changed.Fire();
+                },
             }),
         );
 

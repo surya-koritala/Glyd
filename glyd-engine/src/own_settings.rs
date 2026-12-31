@@ -33,7 +33,7 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// `text` written to `at` in one step, for this account's eyes alone where the file is new.
-fn write(at: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write(at: &Path, text: &str) -> std::io::Result<()> {
     let dir = at.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let made = dir.join(format!(".settings.{}", crate::service::random_hex(8)));

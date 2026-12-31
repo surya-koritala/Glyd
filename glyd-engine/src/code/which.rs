@@ -268,7 +268,7 @@ fn at_level(name: &str, level: &str) -> String {
 }
 
 /// Which of the two is better: by the grade, then the larger, then the faster. Below the last grade, where every one is slow, the faster, then the smaller.
-fn better(a: &Fits, b: &Fits) -> std::cmp::Ordering {
+pub(super) fn better(a: &Fits, b: &Fits) -> std::cmp::Ordering {
     let (larger, faster) = (b.parameters.total_cmp(&a.parameters), b.pace.unwrap_or(0.0).total_cmp(&a.pace.unwrap_or(0.0)));
     b.grade().cmp(&a.grade()).then(if a.grade() == 0 { faster.then(larger.reverse()) } else { larger.then(faster) })
 }
@@ -551,11 +551,16 @@ fn measured(repo: &str, level: &str) -> Option<f64> {
 const MEASURED: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The catalog's models that may be offered and load here, the best first, with the bytes of the graphics card's memory that they were planned for. (`room`: those
-/// they may have; None: what is free.)
+/// they may have; None: what is free. `seen` is told of each as soon as it is known, in no order.)
 #[allow(clippy::type_complexity)]
-pub(super) fn ranked<'m>(w: &Wanted, manifest: &'m Manifest, room: Option<u64>) -> Result<(Vec<(Fits, &'m Entry)>, Option<u64>), Stop> {
+pub(super) fn ranked<'m>(
+    w: &Wanted,
+    manifest: &'m Manifest,
+    room: Option<u64>,
+    seen: &(dyn Fn(&Fits, &Entry) + Sync),
+) -> Result<(Vec<(Fits, &'m Entry)>, Option<u64>), Stop> {
     let all = may_be_offered(manifest, &crate::models::today());
-    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name)?;
+    let (fits, room) = planned_side_by_side(w, &all, false, room, &|(name, _)| name, &|fits, (_, e)| seen(fits, e))?;
     let mut best: Vec<(Fits, &Entry)> = fits.into_iter().map(|(f, (_, e))| (f, *e)).collect();
     best.sort_by(|a, b| better(&a.0, &b.0));
     Ok((best, room))
@@ -578,13 +583,14 @@ pub(super) fn one_named(w: &Wanted, name: &str, room: Option<u64>) -> Result<Res
 }
 
 /// How each of `all` runs here by its `name`, of those that load, a few looked at at once, and the bytes of the graphics card's memory they were planned for. The
-/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s.)
+/// first is looked at alone: it says what is free there, and the others plan with that and not with what is left beside one another. (`here`, `room`: as `plan_for`'s; `seen` is told of each that loads as soon as it is known.)
 fn planned_side_by_side<'t, T: Sync>(
     w: &Wanted,
     all: &'t [T],
     here: bool,
     room: Option<u64>,
     name: &(dyn Fn(&T) -> &str + Sync),
+    seen: &(dyn Fn(&Fits, &T) + Sync),
 ) -> Result<(Vec<(Fits, &'t T)>, Option<u64>), Stop> {
     let free = AtomicU64::new(0);
     let (looked, moving) = (AtomicUsize::new(0), Moving::start("looking at what this computer has"));
@@ -595,7 +601,9 @@ fn planned_side_by_side<'t, T: Sync>(
             free.fetch_max(v.as_ref().and_then(|v| v["free_bytes"].as_u64()).unwrap_or(0), Relaxed);
             Ok(v)
         };
-        Ok(planned_for(w.whose, name(t), w.context, &mut plan)?.map(|f| (f, t)))
+        let fits = planned_for(w.whose, name(t), w.context, &mut plan)?;
+        fits.iter().for_each(|f| seen(f, t));
+        Ok(fits.map(|f| (f, t)))
     };
     let (first, rest) = all.split_at(all.len().min(1));
     let mut fits = a_few_at_once(first, &|t| look(t, room))?;
@@ -633,7 +641,7 @@ pub(super) fn room_on_the_disk(cache: &Path) -> Option<u64> {
 /// The model of the catalog for this computer; `asks`: a person is there to say yes to it, so that the connection is worth its look.
 fn offer(w: &Wanted, cache: &Path, asks: bool) -> Result<Option<Offer>, Stop> {
     let manifest = Manifest::load();
-    let (best, room) = ranked(w, &manifest, None)?;
+    let (best, room) = ranked(w, &manifest, None, &|_, _| {})?;
     // (one that the Hub does not give is left out; where it gives none, why it does not is what is said)
     let why = std::sync::Mutex::new(None);
     let moving = Moving::start("asking the Hugging Face Hub for their sizes");
@@ -730,7 +738,7 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
     if !here.is_empty() {
         note("looking at what this computer runs of the models that are here".into());
     }
-    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name)?;
+    let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name, &|_, _| {})?;
     let fits = best_first(fits.into_iter().map(|(f, _)| f).collect());
     match fits.first() {
         Some(first) if fits.len() == 1 || !asks => {
