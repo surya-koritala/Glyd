@@ -50,15 +50,25 @@ pub struct File {
 /// A model's name as two names of one model compare: what it stands for (a short name's Hub id) and the level it names.
 pub type Ident<'a> = &'a dyn Fn(&str) -> (String, Option<String>);
 
-/// `Ident` by the model manifest: a short name is its Hub repo, any other name itself; the level is the name's tag.
+/// `Ident` by the model manifest: a short name is its Hub repo, any other name itself; the level is the name's tag. A ready-made download (`glyd/NAME-wren`) is its release at its
+/// level, as the short name is that loads it. Whoever asks whose a model's own settings are asks this.
 pub fn ident(name: &str) -> (String, Option<String>) {
     static MANIFEST: OnceLock<crate::models::Manifest> = OnceLock::new();
-    match crate::models::resolve(name, MANIFEST.get_or_init(crate::models::Manifest::load)) {
+    ident_in(name, MANIFEST.get_or_init(crate::models::Manifest::load), &crate::hub::hub_cache())
+}
+
+/// `ident` by `manifest`, with the Hub's cache `cache`.
+pub fn ident_in(name: &str, manifest: &crate::models::Manifest, cache: &Path) -> (String, Option<String>) {
+    let (repo, level) = match crate::models::resolve(name, manifest) {
         Ok(Some(r)) => (r.repo, r.level),
         _ => {
             let (rest, tag) = crate::levels::split_tag(name);
             (rest.to_string(), tag)
         }
+    };
+    match crate::models::release_of(&repo, manifest, cache) {
+        Some((release, own)) if level.as_ref().is_none_or(|l| *l == own) => (release, Some(own)),
+        _ => (repo, level),
     }
 }
 
@@ -237,18 +247,21 @@ impl File {
     }
 
     /// The sections that are `model`'s, the one that names its level last: a section is a model's where both names stand for the same model (`ident`) and the
-    /// section names no level, or the model's.
+    /// section names no level, or the model's. Of two that are at the same level, the later one of the file goes over the earlier. One under a ready-made download's own name, where the model is
+    /// asked for by its name (or the other way round), goes under all others: it fills in what they leave out.
     pub fn sections_for(&self, model: &str, ident: Ident) -> Vec<&Section> {
         let (repo, level) = ident(model);
-        let mine: Vec<(&Section, bool)> = self
+        let ready_made = |name: &str| crate::levels::repo_level(crate::levels::split_tag(name).0).is_some();
+        let mut mine: Vec<(&Section, (bool, bool))> = self
             .models
             .iter()
             .filter_map(|s| {
                 let (r, l) = ident(&s.name);
-                (r == repo && (l.is_none() || l == level)).then_some((s, l.is_some()))
+                (r == repo && (l.is_none() || l == level)).then_some((s, (ready_made(&s.name) == ready_made(model), l.is_some())))
             })
             .collect();
-        mine.iter().filter(|x| !x.1).chain(mine.iter().filter(|x| x.1)).map(|x| x.0).collect()
+        mine.sort_by_key(|x| x.1);
+        mine.into_iter().map(|x| x.0).collect()
     }
 
     /// `model` with the level its section gives it, where its name gives none.
@@ -776,6 +789,66 @@ pub fn cmd(a: &Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whose a model's settings are: a ready-made download is its release at its level, by the catalog or by what the pack says it was made from; any other name is itself.
+    #[test]
+    fn a_ready_made_download_is_its_release_at_its_level() {
+        let cache = std::env::temp_dir().join(format!("glyd-ident-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let pack = |repo: &str, text: &str| {
+            let at = cache.join(crate::models::dir_of_repo(repo));
+            std::fs::create_dir_all(at.join("refs")).unwrap();
+            std::fs::create_dir_all(at.join("snapshots/c1")).unwrap();
+            std::fs::write(at.join("refs/main"), "c1").unwrap();
+            std::fs::write(at.join("snapshots/c1/glyd.json"), text).unwrap();
+        };
+        let m = crate::models::Manifest::load();
+        let of = |name: &str| ident_in(name, &m, &cache);
+        let is = |repo: &str, level: Option<&str>| (repo.to_string(), level.map(str::to_string));
+        // in the catalog, here or not: as its short name, with and without the level behind it
+        let nemotron = is("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", Some("wren"));
+        let name = "glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren";
+        assert_eq!([of("nemotron3.5:30b-a3b:wren"), of(name), of(&format!("{name}:wren"))], [nemotron.clone(), nemotron.clone(), nemotron]);
+        // not in it: what the pack says, once it is here
+        assert_eq!(of("glyd/Own-7B-kestrel"), is("glyd/Own-7B-kestrel", None));
+        pack("glyd/Own-7B-kestrel", r#"{"format": "glyd-v7", "source": {"repo": "somebody/Own-7B", "revision": "c2"}, "layout": "i6"}"#);
+        assert_eq!(
+            [of("glyd/Own-7B-kestrel"), of("somebody/Own-7B:kestrel")],
+            [is("somebody/Own-7B", Some("kestrel")), is("somebody/Own-7B", Some("kestrel"))]
+        );
+        for (repo, text) in [
+            ("glyd/A-wren", r#"{"source": {"repo": null, "revision": "org/x"}}"#),
+            ("glyd/B-wren", "{}"),
+            ("glyd/C-wren", r#"{"source": {"repo": "/a/folder"}}"#),
+        ] {
+            pack(repo, text);
+            assert_eq!(of(repo), is(repo, None), "{text}");
+        }
+        // a catalog that no longer has it: the pack's own word, and no other model's settings
+        pack(name, r#"{"source": {"repo": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"}}"#);
+        let without = crate::models::Manifest { updated: "2099-01-01".into(), families: Vec::new() };
+        assert_eq!(ident_in(name, &without, &cache), of("nemotron3.5:30b-a3b:wren"));
+        // two sections under two names of one model: under the download's own name it fills in what the others leave out, or they do where the download's name is asked
+        let text = format!("[model.\"{name}\"]\ncontext = 4096\nusers = 4\n\n[model.\"nemotron3.5:30b-a3b:wren\"]\ncontext = 8192\n\n[model.\"nemotron3.5:30b-a3b\"]\nusers = 9\ntop_k = 7\n");
+        let file = File::parse(&text, Path::new("config.toml")).unwrap();
+        let has = |model: &str| ["context", "users", "top-k"].map(|f| file.value_of(f, model, &of).unwrap_or_default());
+        assert_eq!([has(name), has("nemotron3.5:30b-a3b:wren")], [["4096", "4", "7"], ["8192", "9", "7"]]);
+        assert_eq!(has("nemotron3.5:30b-a3b"), ["", "9", "7"]);
+        // (a release and its short name are one name, as ever: the later section of the file goes over the earlier)
+        let both = "[model.\"nemotron3.5:30b-a3b\"]\ncontext = 1111\n[model.\"nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16\"]\ncontext = 2222\n";
+        let file = File::parse(both, Path::new("config.toml")).unwrap();
+        for asked in ["nemotron3.5:30b-a3b", "nemotron3.5:30b-a3b:wren", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", name] {
+            assert_eq!(file.value_of("context", asked, &of).as_deref(), Some("2222"), "{asked}");
+        }
+        // every other name is itself: a release, a folder, a file, a model of another program's folder, one of the person's own
+        assert_eq!(of("org/model:wren"), is("org/model", Some("wren")));
+        for name in
+            ["org/model-wren", "/home/sam/models/x-wren", "./x-wren", r"C:\models\x-wren", "/home/sam/x-Q4_K_M.gguf", "org/x-GGUF:Q4_K_M", "mine", "glyd/x"]
+        {
+            assert_eq!(of(name), is(name, None));
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 
     /// A test's names: `short` stands for `org/model`, a tag of letters is a level.
     fn id(name: &str) -> (String, Option<String>) {

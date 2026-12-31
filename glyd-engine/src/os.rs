@@ -965,6 +965,17 @@ extern "system" {
     fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
 }
 
+/// (the fit calculator, in a web page: no terminal, and no program that has it)
+#[cfg(not(any(unix, windows)))]
+pub struct Aside;
+
+#[cfg(not(any(unix, windows)))]
+impl Aside {
+    pub fn to(_: &std::path::Path) -> std::io::Result<Aside> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// STD_ERROR_HANDLE
 #[cfg(windows)]
 const STANDARD_ERROR: u32 = -12i32 as u32;

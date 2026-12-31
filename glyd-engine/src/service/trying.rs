@@ -175,7 +175,7 @@ impl Server {
         let usual = self.usual(&spec);
         let exe = std::env::current_exe().map_err(|e| No::new(500, &format!("glyd: {e}")))?;
         let mut c = Command::new(exe);
-        c.args(["tune", name, "--for", "code", "--json", "--minutes", "4"]).args(file_named(models.place.as_deref()));
+        c.args(["tune", &models.whose(name, &self.manifest), "--for", "code", "--json", "--minutes", "4"]).args(file_named(models.place.as_deref()));
         // (the person asks for it on their screen: this is not the agent's shell, whose key the service may have in its environment)
         c.env_remove(crate::code::WAY_KEY).env(crate::tune::ASKED, usual.to_string()).env("GLYD_SERVICE_PORT", self.port.to_string());
         Ok(c)

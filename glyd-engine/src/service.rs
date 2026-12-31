@@ -849,6 +849,21 @@ pub struct Spec {
     pub variant: Option<crate::variant::Variant>,
     /// The model word of the server where it is not `arg` (a variant's own server: its base's).
     pub serve: Option<String>,
+    /// The name that `own` was looked up by: the request's, with the level that its section gives. (`arg` finds no section where it is a pack's own repo.)
+    pub asked: String,
+}
+
+/// What a model has of its own by the settings as they are now, by its name (`Models::own`).
+type OwnNow = Arc<dyn Fn(&str) -> Own + Send + Sync>;
+
+impl Spec {
+    fn asked_name(&self) -> &str {
+        if self.asked.is_empty() {
+            &self.arg
+        } else {
+            &self.asked
+        }
+    }
 }
 
 /// What one model has of its own in the service: the flags its `glyd serve` is started with beside the model and the port, how long it stays loaded when idle where
@@ -1035,6 +1050,11 @@ impl Models {
         crate::variant::load_in(self.variants.as_deref()?, name, manifest)
     }
 
+    /// Whose settings in the file are those of the model `name`: its own, and for one of the person's own over another (`variant`) that other's, whose server it runs on.
+    pub fn whose(&self, name: &str, manifest: &Manifest) -> String {
+        self.variant(name, manifest).map_or(name.to_string(), |v| v.from)
+    }
+
     /// The model a request names, as the service can serve it (`spec_of`), at the level its section of the config file gives it where the name gives none, and
     /// with what is its own. A variant is its base's (the same server, which a request for the base loads), with the variant carried for its defaults; one
     /// that sets a context, users or a template has a server of its own, its base started with them.
@@ -1069,6 +1089,7 @@ impl Models {
         let name = if name.is_empty() { String::new() } else { self.file.with_level(name, ident) };
         let mut spec = spec_of(&name, manifest, local)?;
         spec.own = self.own(&name, ident);
+        spec.asked = name;
         Ok(spec)
     }
 
@@ -1711,8 +1732,8 @@ struct State {
     wake_last: Option<f64>,
     /// The models that are unloaded once their replies have ended, by their keys, to be loaded again with other settings (`Pool::take_settings`).
     stale: HashSet<String>,
-    /// What a model has of its own by the settings as they are now, by its key: a request that came before a change of them loads it with these.
-    fresh: std::collections::HashMap<String, Own>,
+    /// The settings as they are now, and the models, by their keys, that were loaded when they were changed: a request that came before the change loads one of those with these.
+    fresh: Option<(HashSet<String>, OwnNow)>,
     /// How long each model took to load the last time, in seconds.
     load_secs: std::collections::HashMap<String, f64>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
@@ -2065,8 +2086,8 @@ impl Pool {
             st.loading.insert(key.clone());
             break;
         }
-        if let Some(now) = st.fresh.get(&key) {
-            own.own = now.clone();
+        if let Some((_, now)) = st.fresh.as_ref().filter(|(keys, _)| keys.contains(&key)) {
+            own.own = now(own.asked_name());
         }
         let spec = &own;
         // room: the least recently used idle models out while the pool is full
@@ -2398,18 +2419,17 @@ impl Pool {
 
     /// The settings have changed: `own_of` says what a model has of its own now, by its key. What needs no load holds for the loaded ones at once; the one named in
     /// `again` is unloaded, when its replies have ended or now, and the next request for it loads it with the new ones.
-    fn take_settings(&self, own_of: &dyn Fn(&str) -> Own, again: Option<(&str, settings::Moment)>) {
+    fn take_settings(&self, own_of: OwnNow, again: Option<(&str, settings::Moment)>) {
         let gone = {
             let mut st = self.lock();
             // (a variant's own server and a replica have more in their flags than a section says: they keep them until they are loaded again)
-            let keys: Vec<String> = st.entries.iter().map(|e| e.spec.arg.clone()).chain(st.fresh.keys().cloned()).filter(|k| !k.contains('@')).collect();
-            for key in keys {
-                let own = own_of(&key);
-                for e in st.entries.iter_mut().filter(|e| e.spec.arg == key) {
-                    (e.spec.own.keep_alive, e.spec.own.pin) = (own.keep_alive, own.pin);
-                }
-                st.fresh.insert(key, own);
+            let mut keys = st.fresh.take().map_or(HashSet::new(), |f| f.0);
+            for e in st.entries.iter_mut().filter(|e| !e.spec.arg.contains('@')) {
+                let own = own_of(e.spec.asked_name());
+                (e.spec.own.keep_alive, e.spec.own.pin) = (own.keep_alive, own.pin);
+                keys.insert(e.spec.arg.clone());
             }
+            st.fresh = Some((keys, own_of));
             let at = again.and_then(|(key, when)| Some((st.entries.iter().position(|e| e.spec.arg == key)?, when)));
             // (a sleeping model holds files alone, which stay as they are)
             match at {
@@ -3587,7 +3607,7 @@ impl Server {
         let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
         // (the room for an answer that the person set for Glyd Code, which goes by it while it runs; null: none)
         let models = self.models();
-        let room = |id: &str| models.file.value_of("reply-room", id, &crate::config::ident).and_then(|n| n.parse::<u64>().ok());
+        let room = |id: &str| models.file.value_of("reply-room", &models.whose(id, &self.manifest), &crate::config::ident).and_then(|n| n.parse::<u64>().ok());
         let mut data: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id), "reply_room": room(id)}))
@@ -7831,6 +7851,8 @@ pub(crate) mod tests {
         /// The tokens that all of a model's requests at once have room for (`Launcher::says`); none: no plan.
         pub(super) room: AtomicUsize,
         pub(super) log: Arc<Mutex<Vec<String>>>,
+        /// The repos that are downloaded beside `a/x`, `a/y` and `a/z`.
+        pub(super) here: Mutex<Vec<String>>,
         starts: AtomicUsize,
         fail_when_more_than: Option<usize>,
         live: Arc<AtomicUsize>,
@@ -7842,6 +7864,7 @@ pub(crate) mod tests {
             Arc::new(Fakes {
                 room: AtomicUsize::new(0),
                 log: Arc::default(),
+                here: Mutex::default(),
                 starts: AtomicUsize::new(0),
                 fail_when_more_than: None,
                 live: Arc::default(),
@@ -8972,11 +8995,10 @@ pub(crate) mod tests {
         times: crate::server::Times,
         conns: Arc<crate::server::conns::Conns>,
     ) -> (SocketAddr, Arc<Server>) {
-        let have = || {
-            ["a/x", "a/y", "a/z"]
-                .iter()
-                .map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None })
-                .collect()
+        let more = f.clone();
+        let have = move || {
+            let all = ["a/x", "a/y", "a/z"].map(String::from).into_iter().chain(more.here.lock().unwrap().clone());
+            all.map(|repo| models::Local { repo, bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
         };
         let none = Store {
             cache: PathBuf::from("no-cache"),

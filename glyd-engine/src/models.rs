@@ -747,6 +747,40 @@ fn describe(repo: &str, m: &Manifest) -> (String, Option<String>) {
     ("penguin".to_string(), m.name_of(repo))
 }
 
+/// The release that the ready-made download `repo` (`glyd/NAME-wren`) was packed from, and its level: the one whose short name loads it, else what the pack in the Hub's cache `cache`
+/// says of itself. None: it is no such download, or nothing says what it was made from.
+pub fn release_of(repo: &str, m: &Manifest, cache: &Path) -> Option<(String, String)> {
+    let level = levels::name_of(levels::repo_level(repo)?).to_string();
+    if let Some(e) = m.families.iter().flat_map(|f| &f.models).find(|e| levels::packed_repo(&e.repo, &level) == repo) {
+        return Some((e.repo.clone(), level));
+    }
+    // (asked at each request: a pack's file is read once for each state of its folder)
+    type Read = std::collections::BTreeMap<PathBuf, (std::time::SystemTime, String)>;
+    static READ: std::sync::Mutex<Read> = std::sync::Mutex::new(Read::new());
+    let folder = cache.join(dir_of_repo(repo));
+    let state = folder.join("refs").join("main").metadata().and_then(|m| m.modified()).ok()?;
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, release)) = read.get(&folder).filter(|r| r.0 == state) {
+        return Some((release.clone(), level));
+    }
+    let release = packed_from(&folder)?;
+    read.insert(folder, (state, release.clone()));
+    Some((release, level))
+}
+
+/// The repo that the pack in the Hub cache's folder `folder` says it was made from. It stands at the start of a file of megabytes.
+fn packed_from(folder: &Path) -> Option<String> {
+    use std::io::Read;
+    let main = std::fs::read_to_string(folder.join("refs").join("main")).ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(folder.join("snapshots").join(main.trim()).join("glyd.json")).ok()?.take(1 << 14).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let of = |text: &str, key: &str| Some(text.split_once(&format!("\"{key}\""))?.1.trim_start().strip_prefix(':')?.trim_start().to_string());
+    let repo = of(&of(&head, "source")?.strip_prefix('{')?, "repo")?;
+    let repo = repo.strip_prefix('"')?.split_once('"')?.0;
+    store::looks_like_repo(repo).then(|| repo.to_string())
+}
+
 /// The name that a person is shown for the model `name` (a repo or a short name, with or without a level): the catalog's, with its level where that is not
 /// penguin; `name` as it is where the catalog has none.
 pub fn shown(name: &str, m: &Manifest) -> String {
