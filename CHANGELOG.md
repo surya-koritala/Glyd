@@ -66,11 +66,14 @@ every earlier format.
 - A download that was stopped goes on where it was: until now each 32 MB piece that was not whole began again, which of a small model was nearly all of it.
 - Where the Hub does not accept your Hugging Face token, `glyd pull`, `glyd fit` and `glyd code NAME` say so beside the model's name, and what helps: a new login changes nothing while `HF_TOKEN` is set, which `glyd login` says too. Where `HF_ENDPOINT` names another Hub, the words name it, and a password in that address is in no word, log or answer.
 - A GGUF model in parts that lie in a folder of their own is no longer listed as downloaded after its first part, and is shown with its quantization. Offline, `glyd run ORG/NAME:Q4_K_M` of a file that is half here says so, with the command for the rest.
-- Glyd Code sends what you write to another provider only when you chose it: in `/models`, or for an agent in your own settings. The agents and commands that a project brings work on the
-  chat's model, and a line in the chat says where the project names another provider's model for one. With a project whose settings turn Glyd off, or change the way to its model, nothing is
-  sent, and Glyd Code says why. A provider that a project brings has "(this project's)" after its name in the list of models. It works
-  with the packages `openai-compatible` and `anthropic-compatible`. One that needs a key of yours, or works with another package, stands in your own settings,
-  `~/.config/glyd/code/opencode.json`; where only the project names it, Glyd Code says which key it asks for and shows the lines to put there.
+- On the page, a question that you send in the first moments, before the page knows its folder, is answered. The page tried it again and again, and said "server error".
+- Glyd Code sends what you write to another provider only when you chose it: in `/models`, or for an agent in your own settings. The agents and commands that a project brings
+  work on the chat's model, and a line in the chat says where the project names another provider's model for one. With a project whose settings turn Glyd off, or change the way
+  to its model, nothing is sent, and Glyd Code says why. A provider that a project brings has "(this project's)" after its name in the list of models. Before anything goes
+  there, each chat asks you in a window that says which provider and model it is, that the project brings it, and the address that it goes to. Another address is asked about
+  anew. No rule of yours or of the project's answers that window, and no is the first answer in the terminal. Without your yes nothing is sent, and `glyd code -- run` sends
+  nothing there. Such a provider works with the packages `openai-compatible` and `anthropic-compatible`. One that needs a key of yours, or works with another package, stands in
+  your own settings, `~/.config/glyd/code/opencode.json`; where only the project names it, Glyd Code says which key it asks for and shows the lines to put there.
 
 ## v0.49.0 — 2026-12-31
 

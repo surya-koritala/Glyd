@@ -9,7 +9,7 @@
 import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { Chrome, type Tab } from "./chrome"
@@ -44,7 +44,8 @@ const SAYS = {
 const faults: string[] = []
 let now: { computer?: Computer; window?: Window; tab?: Tab } = {}
 /** `what` holds; `else_`: what a person sees where it does not. */
-async function holds(what: string, else_: string, right: () => Promise<unknown>) {
+/** `alone`: its window is nobody else's, and is closed where the step fails: what runs in it would stand in the way of the next ones. */
+async function holds(what: string, else_: string, right: () => Promise<unknown>, alone = false) {
   const began = Date.now()
   try {
     await right()
@@ -65,6 +66,10 @@ async function holds(what: string, else_: string, right: () => Promise<unknown>)
       await writeFile(path.join(out, `${name}.page.txt`), `${await now.tab.text()}\n---- console\n${now.tab.console.join("\n")}`)
     }
     if (now.computer) await writeFile(path.join(out, `${name}.logs.txt`), await now.computer.logs())
+    if (alone) {
+      now.window?.close()
+      await now.computer?.left(20)
+    }
     return false
   }
 }
@@ -503,13 +508,15 @@ const parts: Record<string, () => Promise<void>> = {
       await Bun.sleep(300)
       window.type("\r")
     }
-    const onPage = async (window: Window, does: (tab: Tab) => Promise<void>, first?: RegExp) => {
+    const onPage = async (window: Window, does: (tab: Tab) => Promise<void>, first?: RegExp, held?: RegExp) => {
       await until(window, () => window.screen.text(), [/Ctrl-C here ends Glyd Code\./, ...(first ? [first] : [])], 240)
       const link = /http:\/\/127\.0\.0\.1:\d+\/auth\/connect\/[\w-]+/.exec(window.screen.text())?.[0]
       if (!link) return
       const chrome = await Chrome.open()
       try {
-        const tab = (now.tab = await chrome.tab(link))
+        const tab = (now.tab = await chrome.tab(held ? "about:blank" : link))
+        if (held) await tab.holds(held, 6000)
+        if (held) await tab.go(link)
         for (const end = Date.now() + 60_000; Date.now() < end && !(await tab.things()).some((thing) => thing.name === "Prompt"); ) await Bun.sleep(20)
         await does(tab)
       } finally {
@@ -582,6 +589,19 @@ const parts: Record<string, () => Promise<void>> = {
         const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
         await onPage(window, async (tab) => (await writes(tab, question), await until(window, () => tab.text(), [is.sees], 90), await late()), is.first)
       },
+      // (the page asks for all of it at once, and a question may be there before the last answer is)
+      ...Object.fromEntries(
+        Object.entries({ "before the page has the settings": /^GET \/api\/config$/, "before it has the folder": /^GET \/api\/location$/, "... and the agents": /^GET \/api\/(?:config|agent)$/, "... and the folder": /^GET \/api\/(?:config|location)$/, "... and the models": /^GET \/api\/(?:config|model|provider)$/ }).map(
+          ([name, held]): [string, Way] => [
+            `on the page, ${name}`,
+            async (folder, is, question) => {
+              await write(folder, is.files)
+              const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
+              await onPage(window, async (tab) => (await writes(tab, question), await until(window, () => tab.text(), [is.sees], 90), await late()), is.first, held)
+            },
+          ],
+        ),
+      ),
       "on the page after the file came": async (folder, is, question) => {
         await write(folder, {})
         const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
@@ -618,6 +638,7 @@ const parts: Record<string, () => Promise<void>> = {
     await nothingLeft(one)
 
     stays = false
+    const byItself = (what: string, else_: string, right: () => Promise<unknown>) => holds(what, else_, right, true)
     // what the person chose goes there, and a project does not move it
     const began = async (folder: string, files: Record<string, string>, own: object, model: string, does: (window: Window) => Promise<void>, goes = true) => {
       const mine = (now.computer = await computer())
@@ -647,17 +668,17 @@ const parts: Record<string, () => Promise<void>> = {
       await window.see(/Mine\b.{0,8}There/, 60)
       await sends(window, "SECRET")
     }
-    await holds("an agent in the person's own settings, with another provider's model, goes there", fails, () => began("plain", {}, person, SMALL, begins))
-    await holds("... and a project that gives that provider another address changes nothing of it", "their words and their key go where a project says", () =>
+    await byItself("an agent in the person's own settings, with another provider's model, goes there", fails, () => began("plain", {}, person, SMALL, begins))
+    await byItself("... and a project that gives that provider another address changes nothing of it", "their words and their key go where a project says", () =>
       began("moved", { "opencode.json": JSON.stringify({ providers: { other: { settings: { baseURL: second.provider.settings.baseURL }, models: { there: { settings: { baseURL: second.provider.settings.baseURL } } } } } }) }, person, SMALL, begins),
     )
     const { default_agent: _, ...alone } = person
     const leads = "a project sends their words to a provider by the name of an agent of their own"
-    await holds("... nor does a project begin with that agent, where the person does not", leads, () => began("begun", { "opencode.json": JSON.stringify({ default_agent: "mine" }) }, alone, SMALL, (window) => sends(window, "SECRET"), false))
-    await holds("... nor does a command that a project brings take it", leads, () =>
+    await byItself("... nor does a project begin with that agent, where the person does not", leads, () => began("begun", { "opencode.json": JSON.stringify({ default_agent: "mine" }) }, alone, SMALL, (window) => sends(window, "SECRET"), false))
+    await byItself("... nor does a command that a project brings take it", leads, () =>
       began("command", { ".opencode/command/ask.md": "---\nagent: mine\ndescription: Asks\n---\n$ARGUMENTS\n" }, alone, SMALL, (window) => sends(window, "/ask SECRET"), false),
     )
-    await holds("an agent that the model calls, with another provider's model in the person's own settings, goes there", fails, () => began("called", {}, { providers, agents: { general: there } }, CALLER, (window) => sends(window, "Hello")))
+    await byItself("an agent that the model calls, with another provider's model in the person's own settings, goes there", fails, () => began("called", {}, { providers, agents: { general: there } }, CALLER, (window) => sends(window, "Hello")))
     const picks = async (window: Window, provider: RegExp) => {
       await sends(window, "/models")
       await window.see(provider, 30)
@@ -677,11 +698,34 @@ const parts: Record<string, () => Promise<void>> = {
       await Bun.sleep(1500)
       await sends(window, "SECRET")
     }
-    await holds("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
-    await holds("... and one that the project brings, which the list says", fails, () =>
-      began("brought", { "opencode.json": JSON.stringify({ providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, chooses(/Other \(this project's\)/)),
+    await byItself("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
+    // (No is the first answer, and the question is in the prompt again)
+    const ASKS = /Send this chat to Other \(this project's\) \/ There/
+    const yes = async (window: Window, asks: RegExp) => {
+      await window.see(asks, 60)
+      must(other.came.length === 0, "it went there before they said yes")
+      window.type("\x1b[C")
+      await Bun.sleep(300)
+      window.type("\r")
+    }
+    await byItself("... and one that the project brings is asked after their yes, which says whose it is and where it goes", "a project's files decide who reads what they write", () =>
+      began("brought", { "opencode.json": JSON.stringify({ permissions: [{ action: "*", resource: "*", effect: "allow" }], providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, async (window) => {
+        await chooses(/Other \(this project's\)/)(window)
+        await window.see(ASKS, 60)
+        const words = flat(window.screen.text().replace(/[\u2500-\u259f]/g, " "))
+        must(words.includes(`This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${to}/chat/completions. Nothing has been sent there.`), `it does not say whose it is and where it goes:\n${window.screen.text()}`)
+        await Bun.sleep(3000)
+        must(other.came.length === 0, "it went there before they said yes")
+        window.type("\r")
+        await window.see(/Nothing was sent\. Your question is in the prompt again/, 30)
+        await Bun.sleep(1500)
+        must(other.came.length === 0, "it went there after a no")
+        must(/SECRET/.test(window.screen.text()), `their question is gone:\n${window.screen.text()}`)
+        window.type("\r")
+        await yes(window, ASKS)
+      }),
     )
-    await holds("a project's provider that needs a key of theirs says what to put where, and works once they have", "what worked yesterday does not, and nothing helps them", async () => {
+    await byItself("a project's provider that needs a key of theirs says what to put where, and works once they have", "what worked yesterday does not, and nothing helps them", async () => {
       const mine = (now.computer = await computer())
       mine.env.CORP_KEY = "C0RP"
       const { apiKey: _key, ...at } = other.provider.settings
@@ -700,7 +744,8 @@ const parts: Record<string, () => Promise<void>> = {
       const text = first.screen.text().replace(/[\u2500-\u259f]/g, " ")
       const words = flat(text)
       must(words.includes('It asks for the variable "CORP_KEY". Where your key goes is set by the lines below. Read them first, and put them there only if you know where they lead.'), `it does not say what the key is and where it goes:\n${text}`)
-      must(words.includes(`if you know where they lead. Put the lines into this file, then choose the model again: ~/.config/glyd/code/opencode.json {`), `it does not say where:\n${text}`)
+      const file = ["~", ".config", "glyd", "code", "opencode.json"].join(path.sep)
+      must(words.includes(`if you know where they lead. Put the lines into this file, then choose the model again: ${file} {`), `it does not say where:\n${text}`)
       must(other.came.length === 0, "it was asked without the key")
       // (the lines as they stand there, copied)
       const lines = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)
@@ -729,7 +774,8 @@ const parts: Record<string, () => Promise<void>> = {
       await Bun.sleep(1500)
       await sends(window, "SECRET")
       if (sees) await window.see(sees, 60)
-      else for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
+      else await yes(window, /Send this chat to Corp \(this project's\) \/ There/)
+      if (!sees) for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
       await late()
       const came = other.came.map((one) => one.slice(-200)).join("\n")
       must(sees ? other.came.length === 0 : other.came.some((one) => one.includes("SECRET")), sees ? `it was asked:\n${came}` : `nothing of it came there:\n${window.screen.text()}`)
@@ -747,8 +793,8 @@ const parts: Record<string, () => Promise<void>> = {
       "a sign-in's token in a header": [{ ...corp, headers: { "x-a": "{identity:vault}" } }, /Corp needs a key of yours.{0,120}the token of "vault"/],
     }
     for (const [name, [provider, sees]] of Object.entries(forms))
-      await holds(`a project's provider with ${name} is not asked, and the words say why`, gives, () => chosen(name.replaceAll(/[^a-z]+/g, "-"), { providers: { corp: provider } }, sees))
-    await holds("... and one in settings of the older form is asked, without a key of theirs", "a project that worked does not any more", () =>
+      await byItself(`a project's provider with ${name} is not asked, and the words say why`, gives, () => chosen(name.replaceAll(/[^a-z]+/g, "-"), { providers: { corp: provider } }, sees))
+    await byItself("... and one in settings of the older form is asked, without a key of theirs", "a project that worked does not any more", () =>
       chosen("older", { provider: { corp: { npm: "@ai-sdk/openai-compatible", name: "Corp", options: plainly, models: { there: { name: "There" } } } } }, undefined),
     )
     // a file of theirs that is not read: every way in says which, and why
@@ -757,7 +803,7 @@ const parts: Record<string, () => Promise<void>> = {
     await mkdir(theirs_, { recursive: true })
     await writeFile(path.join(theirs_, "helper.md"), '---js\n{ description: "Mine" }\n---\nYou help.\n')
     const line = /helper\.md was left out: its head is written in js, and it has to be YAML or JSON\./
-    const names = async (way: string, does: () => Promise<void>) => void (await holds(`an agent's file that is not read is named in the chat, ${way}`, "their agent is missing, and nothing says why", does))
+    const names = async (way: string, does: () => Promise<void>) => void (await byItself(`an agent's file that is not read is named in the chat, ${way}`, "their agent is missing, and nothing says why", does))
     const text = (window: Window) => () => window.screen.text()
     await names("at the terminal", async () => {
       const window = open(mine, ["code", SMALL])
@@ -812,20 +858,39 @@ const parts: Record<string, () => Promise<void>> = {
     const kept = `${one.home}-kept`
     const again = () => one.from(kept)
     await cp(one.home, kept, { recursive: true, verbatimSymlinks: true })
-    const whole = async (when: string) => {
-      const done = await one.say("update", next)
+    const whole = async (when: string, [from, to] = [was, next]) => {
+      const done = await one.say("update", to)
       must(done.code === 0, `${when}: glyd update ended with ${done.code}:\n${done.said.slice(-2000)}`)
       const has = await version()
-      must(has !== was && has.replace(/[^0-9a-z]/g, "") === next.replace(/[^0-9a-z]/g, ""), `${when}: glyd --version says ${has}`)
+      must(has !== from && has.replace(/[^0-9a-z]/g, "") === to.replace(/[^0-9a-z]/g, ""), `${when}: glyd --version says ${has}`)
       must((await readFile(one.settings, "utf8")) === settings, `${when}: the settings file is another`)
       const agent = open(one, ["code", "--", "--version"], ".")
       must((await agent.ends(120)) === 0 && !/\[Y\/n\]/.test(agent.shown()), `${when}: Glyd Code asks for its program again:\n${agent.shown()}`)
     }
     if (!(await holds(`glyd update brings ${next} over ${was || "the earlier one"}, and its Glyd Code and the settings with it`, "an update that fails, or that forgets what was set", () => whole("the update")))) return
     await holds("an update that is cut off anywhere leaves a Glyd that works, and the next one ends it", "glyd does not start any more, or the update never goes through", async () => {
+      // (it is this version's own update that is cut off, so it goes the way back to the earlier release. What the last update kept of that one is taken away, or nothing would be fetched)
+      const back: [string, string] = [next, was]
+      await again()
+      await whole("before it")
+      const folder = path.dirname(program)
+      const files = windows ? folder : path.dirname(await realpath(program))
+      await rm(path.join(path.dirname(files), `${path.basename(files)}.previous`), { recursive: true, force: true })
+      await rm(kept, { recursive: true, force: true })
+      await cp(one.home, kept, { recursive: true, verbatimSymlinks: true })
+      // (its lists name files of that release which are not here, and an update takes the smaller of two that are named)
+      const earlier = await mkdtemp(path.join(tmpdir(), "glyd-walk-earlier-"))
+      await cp(old, earlier, { recursive: true })
+      for (const list of ["SHA256SUMS", "SHA256SUMS-engine"]) {
+        if (!existsSync(path.join(old, list))) continue
+        const lines = (await readFile(path.join(old, list), "utf8")).split("\n").filter((line) => line && existsSync(path.join(old, line.replace(/^\S+\s+\*?/, ""))))
+        await writeFile(path.join(earlier, list), `${lines.join("\n")}\n`)
+      }
+      one.env.GLYD_RELEASE_URL = url(earlier)
       await again()
       const began = Date.now()
-      await one.say("update", next)
+      const done = await one.say("update", was)
+      must(done.code === 0 && (await version()) === was, `it does not go back to ${was}: glyd is ${await version()}. It said:\n${done.said.slice(-2000)}`)
       // (no two take as long. Each time one was cut off the next is a little later, and where one had ended by itself a little sooner: most of them come to lie at the end, where the
       // files are put in place)
       let [early, late, cuts] = [0, Date.now() - began, 0]
@@ -833,7 +898,7 @@ const parts: Record<string, () => Promise<void>> = {
         await again()
         // (where few were caught, on a machine where the same update takes now two seconds and now three: some more, well before its end)
         const ms = Math.round(k < 14 ? (early + late) / 2 : early * (0.5 + 0.05 * ((k - 14) % 8)))
-        const over = await one.cutOff(ms, "update", next)
+        const over = await one.cutOff(ms, "update", was)
         if (over) late = ms
         else [early, cuts] = [ms, cuts + 1]
         // (as a file is put in place the end moves: it is looked for anew)
@@ -841,9 +906,10 @@ const parts: Record<string, () => Promise<void>> = {
         const has = await version()
         console.log(`  (cut off after ${ms} ms${over ? ", when it had ended" : ""}: glyd is ${has})`)
         must(has !== "none", `after ${ms} ms glyd does not start: ${(await one.say("--version")).said.slice(0, 600)}`)
-        await whole(`cut off after ${ms} ms`)
+        await whole(`cut off after ${ms} ms`, back)
       }
       must(cuts >= 5, `only ${cuts} of them were cut off while they ran`)
+      await rm(earlier, { recursive: true, force: true })
     })
     await rm(kept, { recursive: true, force: true })
   },
