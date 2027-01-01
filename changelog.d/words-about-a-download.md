@@ -1,0 +1,3 @@
+- A download that was stopped goes on where it was: until now each 32 MB piece that was not whole began again, which of a small model was nearly all of it.
+- Where the Hub does not accept your Hugging Face token, `glyd pull`, `glyd fit` and `glyd code NAME` say so beside the model's name, and what helps: a new login changes nothing while `HF_TOKEN` is set, which `glyd login` says too. Where `HF_ENDPOINT` names another Hub, the words name it, and a password in that address is in no word, log or answer.
+- A GGUF model in parts that lie in a folder of their own is no longer listed as downloaded after its first part, and is shown with its quantization. Offline, `glyd run ORG/NAME:Q4_K_M` of a file that is half here says so, with the command for the rest.

@@ -5125,7 +5125,7 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         });
     }
     // (offline the Hub was not asked: nothing is said of what it has, but which file is missing here)
-    if store::looks_like_repo(model) && crate::net::offline().is_some() {
+    if store::looks_like_repo(crate::gguf::split_quant(model).0) && crate::net::offline().is_some() {
         let (what, fix) = hub::offline_refusal(model);
         return Err(Refusal::new(what, fix));
     }
@@ -5187,7 +5187,12 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
 /// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
 /// no builder takes it (`runtime::generic`); as it is elsewhere.
 pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
-    let c = files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+    with_files_of(text, c, model, &|| crate::sizes::Table::find(model))
+}
+
+/// `with_files_found`, with MODEL's tensors by `table`.
+pub(crate) fn with_files_of(text: &str, c: Arc<ModelConfig>, model: &str, table: &dyn Fn() -> Option<crate::sizes::Table>) -> Arc<ModelConfig> {
+    let c = files_kept(text, c, |c| match table() {
         Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
         None => c,
     });
@@ -5197,7 +5202,7 @@ pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> 
         match here {
             Some(dir) => c.with_names_in(&dir),
             // (not here: the Hub's headers, which a plan reads too, asked for where the type is a wrapper's text model's by its name)
-            None if c.text_type.ends_with("_text") => match crate::sizes::Table::find(model) {
+            None if c.text_type.ends_with("_text") => match table() {
                 Some(t) => c.with_names(t.rows.iter().map(|r| r.name.as_str())),
                 None => c,
             },
@@ -5490,7 +5495,7 @@ pub fn fetch(a: &Args) -> i32 {
         store::download(&hub, &remote, &wanted, model, &ui)?;
         // (the model's license as the Hub states it, with its card's link: said by every pull, and by a download's end where it fetched something, #243)
         if !fetched {
-            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, &hub.address()));
         }
         Ok(())
     })();
@@ -5662,6 +5667,9 @@ pub fn login(_a: &Args) -> i32 {
         Ok(who) => match hub::save_token(&token) {
             Ok(p) => {
                 println!("Logged in{}; the token is saved in {}.", if who.is_empty() { String::new() } else { format!(" as {who}") }, p.display());
+                if let Some(k) = hub::token_variable().filter(|k| std::env::var(k).is_ok_and(|v| v.trim() != token)) {
+                    println!("{k} is set in the environment and goes before it: take it out there for this login to be used.");
+                }
                 0
             }
             Err(e) => fail(&ui, &Refusal::new(format!("cannot save the token: {e}"), "Set HF_TOKEN=TOKEN in the environment instead")),

@@ -9,7 +9,8 @@ question with the model's size within --within seconds, no line wider than the t
 smaller one where the processor does, as every model is slow there; a no downloads nothing; `m` lists the others, and the one that is taken is downloaded and
 opened as a chat, where Ctrl-C stops an answer and not the chat; the next `glyd` opens it again and says how to choose another; `glyd ls --all` says of each
 its size and how it runs here; and both `glyd` and `glyd code` ask about the first model while the stand-in still holds back what it says of the other one, and say so in
-plain words where it refuses for a while or cannot be reached; what is downloaded is the repo as it is at the yes, not as it was looked at. Exit code 1 where one of them is not so. Only the standard library is used.
+plain words where it refuses for a while or cannot be reached; what is downloaded is the repo as it is at the yes, not as it was looked at, though the next start
+asks nothing of what the last one was told. Exit code 1 where one of them is not so. Only the standard library is used.
 """
 import argparse
 import datetime
@@ -71,7 +72,9 @@ class Hub(http.server.BaseHTTPRequestHandler):
         body, status, more = None, 200, {}
         for repo in NAMES:
             if path.startswith(f"/api/models/{repo}") and path[len(f"/api/models/{repo}") :] in ("", "/revision/main", f"/revision/{Hub.commit}"):
-                body = json.dumps({"id": repo, "sha": Hub.commit, "gated": False, "siblings": Hub.listing}).encode()
+                dtypes = {"parameters": {"BF16": NAMES[repo][1] // 2}}
+                body = json.dumps({"id": repo, "sha": Hub.commit, "gated": False, "siblings": Hub.listing, "safetensors": dtypes}).encode()
+                more = {"Content-Type": "application/json; charset=utf-8"}
             elif path.startswith(f"/{repo}/resolve/"):
                 body = Hub.files.get(path[len(f"/{repo}/resolve/") :].split("/", 1)[1])
                 more = {"X-Repo-Commit": Hub.commit}
@@ -209,6 +212,12 @@ def main():
 
     code, shown, missing = new.person([("--see", question), ("--type", "n\\r")])
     check("a no downloads nothing, and says how to go on", missing is None and code != 0 and "glyd help" in shown and not new.downloaded(), shown)
+    # (`m` waits until each was looked at)
+    both = [("--see", question), ("--type", "m\\r"), ("--see", "Which one is downloaded?"), ("--type", "n\\r")]
+    new.person(both)
+    Hub.asked.clear()
+    code, shown, missing = new.person(both)
+    check(f"the next start knows what the Hub said the last time, and asks it nothing ({len(Hub.asked)} times)", missing is None and not Hub.asked, "\n".join(Hub.asked) + shown)
 
     # (a model of random numbers writes until its reply is full, which is minutes on a busy processor: Ctrl-C stops it once it has begun, and the chat goes on)
     leave = [("--see", "/bye leaves"), ("--see", "> "), ("--type", "hello\\r"), ("--see", "Thinking..."), ("--type", "\\x03")]
@@ -332,6 +341,7 @@ CATALOG = {
                     "parameters": size // 2,
                     "license": "apache-2.0",
                     "gated": False,
+                    "ready": [],
                     "measured": None,
                 }
             ],

@@ -2,7 +2,7 @@
 //!
 //! The folder is shared with every program that loads from the Hub, so a file here may be another program's, and may be growing now. Only one that nobody has written to for a
 //! day (`REST`) and whose lock nobody holds is offered. It is looked at again with those locks held as it goes, and nothing goes but that file and Glyd's own notes beside it
-//! (its ranges, and which file of the model it is): no finished file, no folder.
+//! (what of it has come, and which file of the model it is): no finished file, no folder.
 
 use std::path::Path;
 use std::time::Duration;
@@ -31,7 +31,7 @@ fn seconds(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
     Some(t.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
 }
 
-/// The bytes of the disk that a file of this length takes: Glyd makes it as long as the whole at once, and what has not come is a hole in it. `had`: what its note counts.
+/// The bytes of the disk that a file of this length takes: Glyd makes it as long as the whole at once, and what has not come is a hole in it. `had`: what its notes count.
 fn room(m: &std::fs::Metadata, had: Option<u64>) -> u64 {
     #[cfg(unix)]
     {
@@ -42,20 +42,21 @@ fn room(m: &std::fs::Metadata, had: Option<u64>) -> u64 {
     had.unwrap_or(m.len()).min(m.len())
 }
 
-/// Glyd's own note beside the download `at`, of the ranges that have come.
-fn note(at: &Path) -> Option<std::fs::Metadata> {
-    std::fs::symlink_metadata(at.with_extension("ranges")).ok().filter(|m| m.is_file())
+/// Glyd's own notes beside the download `at`, of what of it has come.
+fn notes(at: &Path) -> Vec<std::fs::Metadata> {
+    let all = crate::hub::NOTES.iter().filter(|n| **n != crate::hub::NOTE);
+    all.filter_map(|n| std::fs::symlink_metadata(at.with_extension(n)).ok()).filter(|m| m.is_file()).collect()
 }
 
-/// The bytes of the download `at` that its note counts.
+/// The bytes of the download `at` that its notes count.
 fn counted(at: &Path, m: &std::fs::Metadata) -> u64 {
-    crate::hub::ranges_here(at, m.len(), crate::hub::RANGE).1
+    crate::hub::come_of(at, m.len()).unwrap_or(0)
 }
 
 /// The bytes of the disk that the file `at` of a model takes: its length, but for a download that is not whole.
 pub(crate) fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
     match at.extension().is_some_and(|e| e == "incomplete") {
-        true => room(m, note(at).map(|_| counted(at, m))).min(m.len()),
+        true => room(m, (!notes(at).is_empty()).then(|| counted(at, m))).min(m.len()),
         false => m.len(),
     }
 }
@@ -92,10 +93,10 @@ fn held(hub: &Path, of: &str, name: &str) -> Option<Vec<std::fs::File>> {
 fn look(hub: &Path, of: &str, name: &str) -> Option<Part> {
     let at = hub.join(of).join("blobs").join(name);
     let m = std::fs::symlink_metadata(&at).ok().filter(|m| m.is_file())?;
-    let note = note(&at);
+    let notes = notes(&at);
     // (Glyd's own from its start, when nothing has come yet: `hub::NOTE`)
-    let had = note.as_ref().map(|_| counted(&at, &m)).or_else(|| at.with_extension(crate::hub::NOTE).exists().then_some(0));
-    let written = [Some(&m), note.as_ref()].into_iter().flatten().filter_map(|m| seconds(m.modified())).max()?;
+    let had = (!notes.is_empty()).then(|| counted(&at, &m)).or_else(|| at.with_extension(crate::hub::NOTE).exists().then_some(0));
+    let written = std::iter::once(&m).chain(&notes).filter_map(|m| seconds(m.modified())).max()?;
     Some(Part {
         file: format!("{of}/blobs/{name}"),
         model: of.strip_prefix("models--")?.replace("--", "/"),
@@ -159,7 +160,7 @@ pub fn free(hub: &Path, shown: &[Part], now: u64) -> Result<(usize, u64), String
         };
         let at = hub.join(of).join("blobs").join(name);
         if std::fs::remove_file(&at).is_ok() {
-            for note in ["ranges", crate::hub::NOTE] {
+            for note in crate::hub::NOTES {
                 let _ = std::fs::remove_file(at.with_extension(note));
             }
             (n, bytes) = (n + 1, bytes + p.bytes);
@@ -231,6 +232,7 @@ mod tests {
         h.put("models--org--one/blobs/aaaa", b"whole", 9 * DAY);
         h.put("models--org--one/blobs/bbbb.incomplete", &[7; 9000], 2 * DAY);
         h.put("models--org--one/blobs/bbbb.ranges", &[0; 4], 2 * DAY);
+        h.put("models--org--one/blobs/bbbb.pieces", &[0; 16], 2 * DAY);
         h.put("models--org--one/blobs/bbbb.of", b"model.safetensors", 2 * DAY);
         h.put("models--org--two/blobs/cccc.incomplete", &[7; 5000], 3 * DAY);
         h.put("models--org--three/blobs/dddd.incomplete", &[7; 100], 60);

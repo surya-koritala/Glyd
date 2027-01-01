@@ -125,9 +125,8 @@ fn files_of(dir: &Path) -> BTreeMap<String, File> {
             add(name, &path);
         }
     }
-    let files = all.iter().map(|(p, f)| Entry { path: p.clone(), size: f.size, blob: String::new(), sha256: None }).collect();
-    let remote =
-        Remote { repo: String::new(), revision: String::new(), commit: String::new(), files, dtypes: Vec::new(), license: Default::default(), gated: None };
+    let files = all.iter().map(|(p, f)| Entry::new(p, f.size)).collect();
+    let remote = Remote::of_files(files);
     let wanted: std::collections::HashSet<String> = crate::hub::wanted(&remote).into_iter().map(|e| e.path).collect();
     all.retain(|p, _| wanted.contains(p));
     all

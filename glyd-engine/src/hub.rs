@@ -10,10 +10,13 @@ use crate::weights_key::{Asked, Asker, Fault, Seen, Unproved};
 use glyd_gpu::json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub mod look;
 
 pub(crate) const RANGE: u64 = 32 << 20;
 
@@ -147,72 +150,115 @@ fn revision_in_address(revision: &str) -> Res<String> {
     Ok(revision_checked(revision)?.replace('/', "%2F"))
 }
 
+/// Where what a `Hub` says comes from: asked of it now (`Now`), or said within the day and kept (`look::Day`). It is a part of the type of all that the Hub gave, so that what was kept is
+/// looked at and no more: a download, a load and a check take what was asked now, and the compiler refuses them the other.
+///
+/// ```no_run
+/// use glyd_engine::hub::Hub;
+/// let now = Hub::from_env();
+/// let listed = now.list("org/model", "main").unwrap();
+/// now.fetch(&listed, &listed.files, &|_, _| {}).unwrap();
+/// ```
+/// Of a look neither the listing, nor a file of it, nor the `Hub` itself:
+/// ```compile_fail,E0308
+/// use glyd_engine::hub::Hub;
+/// let (now, look) = (Hub::from_env(), Hub::for_a_look());
+/// let listed = look.list("org/model", "main").unwrap();
+/// now.fetch(&listed, &[], &|_, _| {}).unwrap();
+/// ```
+/// ```compile_fail,E0308
+/// use glyd_engine::hub::Hub;
+/// let (now, look) = (Hub::from_env(), Hub::for_a_look());
+/// let (new, old) = (now.list("org/model", "main").unwrap(), look.list("org/model", "main").unwrap());
+/// now.fetch(&new, &old.files, &|_, _| {}).unwrap();
+/// ```
+/// ```compile_fail,E0599
+/// use glyd_engine::hub::Hub;
+/// let look = Hub::for_a_look();
+/// let listed = look.list("org/model", "main").unwrap();
+/// look.fetch(&listed, &listed.files, &|_, _| {}).unwrap();
+/// ```
+pub trait Answers: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static {
+    /// The text that answers `key` (an address, and who asks), by `ask` where it is not had: that text, and whether it is the Hub's own.
+    fn answer(&self, key: &str, ask: &mut dyn FnMut() -> Res<(String, bool)>) -> Res<String>;
+}
+
+/// Asked of the Hub now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Now;
+
+impl Answers for Now {
+    fn answer(&self, key: &str, ask: &mut dyn FnMut() -> Res<(String, bool)>) -> Res<String> {
+        match KEEPS.load(Ordering::Relaxed) && key.contains(LISTING) {
+            true => LISTINGS.get(key, ask),
+            false => ask().map(|(text, _)| text),
+        }
+    }
+}
+
 /// A file of a repo as the Hub lists it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
+pub struct Entry<S = Now> {
     pub path: String,
     pub size: u64,
     /// The file's name in `blobs/`: its SHA-256 where it is a large file (LFS), else its git blob id.
     pub blob: String,
     pub sha256: Option<String>,
+    from: PhantomData<S>,
 }
+
+impl Entry {
+    /// A file that something else than the Hub lists: a bucket, or another computer of this account's.
+    pub fn new(path: &str, size: u64) -> Entry {
+        Entry { path: path.to_string(), size, blob: String::new(), sha256: None, from: PhantomData }
+    }
+}
+
+/// What the address of a repo's listing has, and no other of the Hub's.
+const LISTING: &str = "?blobs=true";
 
 /// Whether this process keeps the listings it was given (`keep_listings`).
 static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LISTINGS: Listings = Listings::new();
+static LISTINGS: Said = Said::new();
 
-/// From here on this process asks for a repo's listing once in `Listings::GOOD_FOR`: `glyd fit`, which plans one model and downloads none, asks for the same one many times, each a round trip that
+/// From here on this process asks for a repo's listing once in `Said::GOOD_FOR`: `glyd fit`, which plans one model and downloads none, asks for the same one many times, each a round trip that
 /// the person waits for. Not of a server, which would miss what changes on the Hub while it runs.
 pub fn keep_listings() {
     KEEPS.store(true, Ordering::Relaxed);
 }
 
-/// The same while a person's first model is looked for, until this is dropped: what comes after it, a download first of all, asks the Hub for the commit of now.
-pub struct Look(());
+/// A text and when it was given; none while it is asked for the first time.
+type Told = Arc<Mutex<Option<(std::time::Instant, String)>>>;
 
-impl Look {
-    pub fn begin() -> Look {
-        keep_listings();
-        Look(())
-    }
-}
+/// The texts that were given to this process, by what was asked.
+struct Said(Mutex<std::collections::BTreeMap<String, Told>>);
 
-impl Drop for Look {
-    fn drop(&mut self) {
-        KEEPS.store(false, Ordering::Relaxed);
-        LISTINGS.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    }
-}
-
-/// A listing and when it was given; none while it is asked for the first time.
-type Listed = Arc<Mutex<Option<(std::time::Instant, Remote)>>>;
-
-/// The listings that were given, by what was asked.
-struct Listings(Mutex<std::collections::BTreeMap<String, Listed>>);
-
-impl Listings {
+impl Said {
     /// How long one is good for: a person's answer to a question may lie between two uses, and a repo that changed since is seen the next time.
     const GOOD_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
-    const fn new() -> Listings {
-        Listings(Mutex::new(std::collections::BTreeMap::new()))
+    const fn new() -> Said {
+        Said(Mutex::new(std::collections::BTreeMap::new()))
     }
 
-    /// The listing of `key`, by `ask` where none is held: those who want the same one meanwhile wait for its answer. A refusal or an error is not held.
-    fn get(&self, key: &str, ask: impl FnOnce() -> Res<Remote>) -> Res<Remote> {
+    /// The text of `key`, by `ask` where none is held: those who want the same one meanwhile wait for its answer. A refusal or an error is not held, nor what is not the Hub's own.
+    fn get(&self, key: &str, ask: impl FnOnce() -> Res<(String, bool)>) -> Res<String> {
         let one = self.0.lock().unwrap_or_else(|p| p.into_inner()).entry(key.to_string()).or_default().clone();
         let mut held = one.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, r)) = held.as_ref().filter(|(at, _)| at.elapsed() < Listings::GOOD_FOR) {
-            return Ok(r.clone());
+        if let Some((_, text)) = held.as_ref().filter(|(at, _)| at.elapsed() < Said::GOOD_FOR) {
+            return Ok(text.clone());
         }
-        let r = ask()?;
-        *held = Some((std::time::Instant::now(), r.clone()));
-        Ok(r)
+        let (text, own) = ask()?;
+        *held = own.then(|| (std::time::Instant::now(), text.clone()));
+        Ok(text)
     }
 }
 
 /// How long an answer of the Hub's is waited for.
 const ANSWERS: Duration = Duration::from_secs(60);
+
+/// How long one that a person waits for.
+const SOON: Duration = Duration::from_secs(10);
 
 /// The longest that the Hub refuses, in seconds.
 const LONGEST: u64 = 300;
@@ -231,12 +277,12 @@ pub fn busy() -> Option<u64> {
 
 /// A repo at one commit.
 #[derive(Clone, Debug)]
-pub struct Remote {
+pub struct Remote<S = Now> {
     pub repo: String,
     /// The name it was asked by (a branch, a tag or a commit) and the commit that stands for.
     pub revision: String,
     pub commit: String,
-    pub files: Vec<Entry>,
+    pub files: Vec<Entry<S>>,
     /// The checkpoint's parameters by dtype ("BF16": 8190735360), where the Hub counts them.
     pub dtypes: Vec<(String, u64)>,
     /// The license the Hub states for it (#243: its card's; empty where it states none).
@@ -244,6 +290,13 @@ pub struct Remote {
     /// How the Hub gates it, where it does (`auto`: its terms accepted on its page give access at once; `manual`: its authors grant it by hand): its
     /// files are given only to an account with access, which a token of that account carries.
     pub gated: Option<String>,
+}
+
+impl Remote {
+    /// Files that are no repo's, as one, so that one rule says which are read (`wanted`).
+    pub fn of_files(files: Vec<Entry>) -> Remote {
+        Remote { repo: String::new(), revision: String::new(), commit: String::new(), files, dtypes: Vec::new(), license: Default::default(), gated: None }
+    }
 }
 
 /// How the Hub's answer about a repo says it is gated (its `gated`: false, or `auto` or `manual`); None where it is not.
@@ -255,7 +308,9 @@ fn gate_of(v: &Value) -> Option<String> {
     }
 }
 
-pub struct Hub {
+pub struct Hub<S = Now> {
+    /// Where its answers come from.
+    answers: S,
     endpoint: String,
     token: Option<String>,
     /// The key of shared weights, where this is a server of them (`with_weights_key`), and whether the model has a list of its pieces, which holds the large ones (`held_to_a_list`).
@@ -327,14 +382,22 @@ pub fn token() -> Option<String> {
     pick_token(flag, &|k| std::env::var(k).ok(), std::fs::read_to_string(path).ok())
 }
 
-/// What is said of a token that the Hub does not accept: what helps turns on where it comes from, as one of the environment goes before a saved login (`pick_token`).
-pub fn token_refused() -> String {
-    let set = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
-    let what = match set {
+/// The variable of the environment that has the token. It goes before a saved login (`pick_token`), so where there is one a new login changes nothing.
+pub fn token_variable() -> Option<&'static str> {
+    ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].into_iter().find(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// What a person does about a token that the Hub does not accept, which turns on where it comes from.
+pub fn another_token() -> String {
+    match token_variable() {
         Some(k) => format!("Take {k} out of the environment, or set a new one from https://huggingface.co/settings/tokens"),
         None => "Run glyd login for a new one".to_string(),
-    };
-    format!("Hugging Face doesn't accept your token. {what}")
+    }
+}
+
+/// What is said of a token that the Hub does not accept.
+pub fn token_refused() -> String {
+    format!("Hugging Face doesn't accept your token. {}", another_token())
 }
 
 /// Whether a variable is switched on the way the Hub's own tools read one.
@@ -348,13 +411,48 @@ pub fn offline() -> bool {
     crate::net::offline().is_some() || crate::plan::given_release(None).is_some()
 }
 
+const THE_HUB: &str = "https://huggingface.co";
+
+/// A Hub's address as it goes into words, a log or an answer: without the name and the password that it may have before its host. What is said of a Hub takes this and not the address that
+/// is asked (`Hub::endpoint`), which has them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Address(String);
+
+impl From<&str> for Address {
+    fn from(endpoint: &str) -> Address {
+        Address(plain(endpoint).trim_end_matches('/').to_string())
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Address {
+    /// That of the Hub that the environment names.
+    pub fn of_the_environment() -> Address {
+        endpoint().as_str().into()
+    }
+
+    /// Whether it is a mirror, or a company's own, that HF_ENDPOINT names.
+    pub fn is_another(&self) -> bool {
+        self.0 != THE_HUB
+    }
+
+    /// The Hub in words.
+    pub fn named(&self) -> String {
+        match self.is_another() {
+            true => format!("the Hub at {self} (HF_ENDPOINT)"),
+            false => "the Hugging Face Hub".to_string(),
+        }
+    }
+}
+
 /// The Hub's address: HF_ENDPOINT (a mirror) where it is set, else huggingface.co.
 pub fn endpoint() -> String {
-    std::env::var("HF_ENDPOINT")
-        .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "https://huggingface.co".to_string())
+    std::env::var("HF_ENDPOINT").ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| THE_HUB.to_string())
 }
 
 /// The folder of a repo in the Hub's cache `cache`: what is copied to a computer with no network (`models--ORG--NAME`).
@@ -438,7 +536,13 @@ pub fn unnamed(cache: &Path, repo: &str) -> bool {
 
 /// `cut_off` of one snapshot.
 fn cut_off_in(snap: &Path) -> Option<String> {
-    let names: Vec<String> = std::fs::read_dir(snap).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    let under =
+        |d: &Path| -> Vec<String> { std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect() };
+    let mut names = under(snap);
+    // (a GGUF in parts often has a folder of its own, by its quantization)
+    let parts = |d: &String| under(&snap.join(d)).into_iter().filter(|n| n.ends_with(".gguf")).map(move |n| format!("{d}/{n}")).collect::<Vec<_>>();
+    let in_folders: Vec<String> = names.iter().flat_map(parts).collect();
+    names.extend(in_folders);
     let there = |n: &str| snap.join(n).metadata().is_ok();
     let index = snap.join(glyd_gpu::safetensors::INDEX_NAMES[0]);
     if !there("model.safetensors") {
@@ -458,6 +562,39 @@ fn cut_off_in(snap: &Path) -> Option<String> {
 
 /// The end of the name of the file beside a download that says which file of the repo it is.
 pub(crate) const NOTE: &str = "of";
+
+/// The end of the name of the file beside a download that says which pieces of its ranges have come: a download that is stopped would else fetch each range again that it was in the middle
+/// of, which of a small model is nearly all. Whole ranges are noted in `.ranges`, which an older Glyd reads too.
+const PIECES: &str = "pieces";
+
+/// The ends of the names of all that Glyd notes beside a download.
+pub(crate) const NOTES: [&str; 3] = ["ranges", NOTE, PIECES];
+
+/// The bytes of a range that have come before they are noted.
+const PIECE: u64 = 1 << 20;
+
+/// The pieces that a note `at` says have come, of a file of `size` bytes: where each begins and ends, in their order and none over another.
+fn pieces_in(at: &Path, size: u64) -> Vec<(u64, u64)> {
+    let bytes = std::fs::read(at).unwrap_or_default();
+    let number = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+    // (a line that was cut short, or that says what cannot be, says nothing)
+    let mut all: Vec<(u64, u64)> =
+        bytes.chunks(16).filter(|c| c.len() == 16).map(|c| (number(&c[..8]), number(&c[8..]))).filter(|(a, b)| a < b && *b <= size).collect();
+    all.sort_unstable();
+    joined(all)
+}
+
+/// `spans`, which are in the order of their beginnings, with those that touch or overlap made one.
+fn joined(spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in spans {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
 
 /// What `glyd pull` takes for the rest of `repo`, whose download was stopped (`name`: the model's own): the name, with the quantization where one GGUF file of several was chosen.
 /// None where the folder does not say which file it was: the name alone would download another one.
@@ -483,16 +620,30 @@ pub fn rest_of(cache: &Path, repo: &str, name: &str) -> Option<String> {
 pub fn kept(cache: &Path, repo: &str) -> Option<u64> {
     let blobs = std::fs::read_dir(repo_folder(cache, repo).join("blobs")).into_iter().flatten().flatten().map(|f| f.path());
     blobs
-        .filter(|p| p.extension().is_none_or(|x| x != "ranges" && x != NOTE))
+        .filter(|p| p.extension().is_none_or(|x| !NOTES.iter().any(|n| x == *n)))
         .map(|p| {
             let all = p.metadata().ok()?.len();
             if p.extension().is_none_or(|x| x != "incomplete") {
                 return Some(all);
             }
-            let ranges = p.with_extension("ranges").metadata().ok().map(|m| m.len() / 4 * RANGE);
-            ranges.or(p.with_extension(NOTE).exists().then_some(0)).map(|r| r.min(all))
+            come_of(&p, all)
         })
         .sum()
+}
+
+/// The bytes that have come of the download `part` of a file of `size` bytes. None: there is no note of Glyd's beside it.
+pub fn come_of(part: &Path, size: u64) -> Option<u64> {
+    let noted = NOTES.iter().any(|x| part.with_extension(x).exists());
+    noted.then(|| come(part, size, RANGE).iter().map(|(a, b)| b - a).sum())
+}
+
+/// What has come of the download `part` of a file of `size` bytes, by the notes beside it: whole ranges of `range` bytes, and pieces of others.
+fn come(part: &Path, size: u64, range: u64) -> Vec<(u64, u64)> {
+    let ranges = std::fs::read(part.with_extension("ranges")).unwrap_or_default();
+    let whole = ranges.chunks(4).filter(|c| c.len() == 4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64 * range).filter(|a| *a < size);
+    let mut all: Vec<(u64, u64)> = whole.map(|a| (a, (a + range).min(size))).chain(pieces_in(&part.with_extension(PIECES), size)).collect();
+    all.sort_unstable();
+    joined(all)
 }
 
 /// Whether there is a file of weights, of whatever kind, in the snapshot or in a folder of it.
@@ -551,18 +702,19 @@ pub fn offline_refusal(model: &str) -> (String, String) {
 /// The way to the rest of a download where `rest_of` does not know the command.
 pub const AGAIN: &str = "run the command that began it again";
 
-/// `offline_refusal` with the Hub's cache `cache`, offline by `by`.
+/// `offline_refusal` with the Hub's cache `cache`, offline by `by`. (`ORG/NAME:Q4_K_M`: the repo, and which of its GGUF files.)
 fn offline_refusal_in(cache: &Path, model: &str, by: &str) -> (String, String) {
-    let folder = repo_folder(cache, model);
+    let (repo, file) = crate::gguf::split_quant(model);
+    let folder = repo_folder(cache, repo);
     let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if let Some(gone) = lacking(cache, model) {
+    if let Some(gone) = lacking(cache, repo) {
         // (a service starts its models' servers with HF_HUB_OFFLINE: a person who did not set it is not told of it)
         let kept_off = if by == "HF_HUB_OFFLINE" { String::new() } else { format!(" ({by} keeps this command off the network)") };
         return (
             format!("{model} isn't fully downloaded: {gone} is missing in {}", folder.display()),
             format!(
                 "To download the rest: {}{kept_off}. Or run it on another computer and copy the folder {name} from its Hub cache into {} here",
-                rest_of(cache, model, model).map_or(AGAIN.to_string(), |n| format!("glyd pull {n}")),
+                file.map(|_| model.to_string()).or_else(|| rest_of(cache, repo, repo)).map_or(AGAIN.to_string(), |n| format!("glyd pull {n}")),
                 cache.display()
             ),
         );
@@ -670,35 +822,60 @@ impl Hub {
         Hub::of_env(ANSWERS)
     }
 
-    /// The same for small questions that a person waits for: one that has no answer after 10 seconds is given up.
-    pub fn for_a_look() -> Hub {
-        Hub::of_env(Duration::from_secs(10))
+    /// The same for a small question that a person waits for: where it has no answer after 10 seconds it is given up.
+    pub fn soon() -> Hub {
+        Hub::of_env(SOON)
     }
 
-    fn of_env(answers: Duration) -> Hub {
+    fn of_env(wait: Duration) -> Hub {
+        Hub::of_the_environment(Now, wait)
+    }
+
+    pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
+        Hub::that_answers(Now, ANSWERS, endpoint, token, cache, range, threads)
+    }
+
+    /// The same Hub, whose downloads stop once `flag` is set: between ranges and within one, with `STOPPED`; what has come stays in the file's part, which the next download goes on from.
+    pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Hub {
+        self.stop = Some(flag);
+        self
+    }
+
+    /// The same, as a server that shares a model's weights, where they have a key: each request proves `key` and does not send it, and so does each answer (src/weights_key.rs).
+    pub(crate) fn with_weights_key(mut self, key: Option<&str>) -> Hub {
+        self.weights = key.map(Asker::new);
+        self
+    }
+
+    /// Whoever reads weights from here holds each piece of them to the model's list from here on.
+    pub(crate) fn held_to_a_list(&self) {
+        self.listed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<S: Answers> Hub<S> {
+    /// The Hub as the environment names it, its answers by `answers`.
+    fn of_the_environment(answers: S, wait: Duration) -> Hub<S> {
         let threads = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8usize);
-        let hub = Hub::that_answers(answers, &endpoint(), token(), hub_cache(), RANGE, threads);
+        let hub = Hub::that_answers(answers, wait, &endpoint(), token(), hub_cache(), RANGE, threads);
         hub.v4.store(env_on("GLYD_IPV4"), Ordering::Relaxed);
         hub
     }
 
-    pub fn new(endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
-        Hub::that_answers(ANSWERS, endpoint, token, cache, range, threads)
-    }
-
-    /// `new`, each request given up where its answer has not begun after `answers`.
-    fn that_answers(answers: Duration, endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub {
+    /// The Hub at `endpoint`, each request given up where its answer has not begun after `wait`.
+    fn that_answers(answers: S, wait: Duration, endpoint: &str, token: Option<String>, cache: PathBuf, range: u64, threads: usize) -> Hub<S> {
         let agent = |family| {
             crate::net::Client::new(move |b| {
                 b.ip_family(family)
                     .http_status_as_error(false)
                     .max_redirects(0)
-                    .timeout_connect(Some(answers.min(Duration::from_secs(15))))
-                    .timeout_recv_response(Some(answers))
+                    .timeout_connect(Some(wait.min(Duration::from_secs(15))))
+                    .timeout_recv_response(Some(wait))
                     .timeout_recv_body(Some(Duration::from_secs(60)))
             })
         };
         Hub {
+            answers,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             token,
             weights: None,
@@ -713,24 +890,6 @@ impl Hub {
             copied: AtomicU64::new(0),
             here: AtomicU64::new(0),
         }
-    }
-
-    /// The same, as a server that shares a model's weights, where they have a key: each request proves `key` and does not send it, and so does each answer (src/weights_key.rs).
-    pub(crate) fn with_weights_key(mut self, key: Option<&str>) -> Hub {
-        self.weights = key.map(Asker::new);
-        self
-    }
-
-    /// Whoever reads weights from here holds each piece of them to the model's list from here on.
-    pub(crate) fn held_to_a_list(&self) {
-        self.listed.store(true, Ordering::Relaxed);
-    }
-
-    /// The same Hub, whose downloads stop once `flag` is set: between ranges and within one (a range cut short is fetched again whole next time), with
-    /// `STOPPED`; the ranges done stay in the file's part, which the next download goes on from.
-    pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Hub {
-        self.stop = Some(flag);
-        self
     }
 
     fn stopped(&self) -> bool {
@@ -825,13 +984,19 @@ impl Hub {
 
     /// A GET, the redirects followed by hand: the token only to the host it was meant for.
     fn get(&self, url: &str, range: Option<(u64, u64)>) -> Res<ureq::http::Response<ureq::Body>> {
-        let mut url = url.to_string();
+        self.followed(url, range).map(|(resp, _)| resp)
+    }
+
+    /// `get`, and whether the Hub said on the way that it is a file of a repo: of one that lies in its storage only the redirect there says so.
+    fn followed(&self, url: &str, range: Option<(u64, u64)>) -> Res<(ureq::http::Response<ureq::Body>, bool)> {
+        let (mut url, mut of_a_repo) = (url.to_string(), false);
         for _ in 0..6 {
             let mut headers = Vec::new();
             if let Some((a, b)) = range {
                 headers.push(("Range", format!("bytes={a}-{b}")));
             }
             let resp = self.send(&url, &headers)?;
+            of_a_repo |= resp.headers().contains_key("x-repo-commit");
             if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if self.weights.is_some() {
                     return Err(other(format!("{}: a server of shared weights sends nobody elsewhere", plain(&url))));
@@ -840,19 +1005,24 @@ impl Hub {
                 url = join(&url, loc);
                 continue;
             }
-            return Ok(resp);
+            return Ok((resp, of_a_repo));
         }
         Err(other("too many redirects"))
     }
 
     fn json(&self, url: &str) -> Res<Value> {
-        let text = self.said(url, url, 64 << 20)?;
-        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{url}: {e}")))
+        let text = self.said(url, &plain(url), 64 << 20)?;
+        glyd_gpu::json::parse(&text).map_err(|e| other(format!("{}: {e}", plain(url))))
     }
 
     /// The text at `url`, which an error calls `name`.
     fn said(&self, url: &str, name: &str, most: u64) -> Res<String> {
-        let mut r = self.get(url, None)?;
+        self.answers.answer(&format!("{url} {}", self.token.as_deref().unwrap_or("")), &mut || self.asked(url, name, most))
+    }
+
+    /// That text as the Hub gives it now, and whether it is its own: a listing, or a file of a repo. A network's page to sign in on is neither.
+    fn asked(&self, url: &str, name: &str, most: u64) -> Res<(String, bool)> {
+        let (mut r, of_a_repo) = self.followed(url, None)?;
         let s = r.status().as_u16();
         if let Some(e) = refusal(s, &r) {
             return Err(e);
@@ -860,20 +1030,16 @@ impl Hub {
         if s != 200 {
             return Err(net(format!("{name}: {s}")));
         }
-        r.body_mut().with_config().limit(most).read_to_string().map_err(net)
+        let text = r.body_mut().with_config().limit(most).read_to_string().map_err(net)?;
+        let listing = || glyd_gpu::json::parse(&text).is_ok_and(|v| v.get("sha").and_then(Value::as_str).is_some());
+        let own = of_a_repo || url.contains("/api/") && listing();
+        Ok((text, own))
     }
 
     /// The repo's files at `revision` (a branch, a tag or a commit): the Hub's listing with sizes, checksums and the commit the name stands for. Asked once for a while where this process
     /// keeps what it was told (`keep_listings`).
-    pub fn list(&self, repo: &str, revision: &str) -> Res<Remote> {
-        match KEEPS.load(Ordering::Relaxed) {
-            true => LISTINGS.get(&format!("{} {repo} {revision} {}", self.endpoint, self.token.is_some()), || self.list_now(repo, revision)),
-            false => self.list_now(repo, revision),
-        }
-    }
-
-    fn list_now(&self, repo: &str, revision: &str) -> Res<Remote> {
-        let v = self.json(&format!("{}/api/models/{repo}/revision/{}?blobs=true", self.endpoint, revision_in_address(revision)?))?;
+    pub fn list(&self, repo: &str, revision: &str) -> Res<Remote<S>> {
+        let v = self.json(&format!("{}/api/models/{repo}/revision/{}{LISTING}", self.endpoint, revision_in_address(revision)?))?;
         let commit = v.get("sha").and_then(Value::as_str).ok_or_else(|| other(format!("{repo}: the Hub named no commit")))?.to_string();
         let mut files = Vec::new();
         for f in v.get("siblings").and_then(Value::as_array).unwrap_or(&[]) {
@@ -885,7 +1051,7 @@ impl Hub {
                 .clone()
                 .or_else(|| f.get("blobId").and_then(Value::as_str).map(str::to_string))
                 .ok_or_else(|| other(format!("{repo}: {path} has no id")))?;
-            files.push(Entry { path: path.to_string(), size, blob, sha256 });
+            files.push(Entry { path: path.to_string(), size, blob, sha256, from: PhantomData });
         }
         let dtypes = v
             .get("safetensors")
@@ -907,7 +1073,7 @@ impl Hub {
     /// Whether the token here may download `remote`'s files: the smallest of them asked for (a byte of it, as a download's first request asks), Denied
     /// where the Hub refuses it. A gated repo lists its files to anyone and gives them only to an account with access; this is asked before a download
     /// of one begins, so that it is refused in words before anything is fetched.
-    pub fn reach(&self, remote: &Remote) -> Res<()> {
+    pub fn reach(&self, remote: &Remote<S>) -> Res<()> {
         match remote.files.iter().min_by_key(|e| e.size) {
             Some(e) => self.resolve(remote, e).map(|_| ()),
             None => Ok(()),
@@ -922,7 +1088,7 @@ impl Hub {
     /// The text of `remote`'s root index (`model.safetensors.index.json`) where its checkpoint may be sharded into folders of the repo: the index is at the
     /// top and a safetensors file is in a folder (Cosmos3-Edge's `transformer/` and `vision_encoder/`). None, and nothing read, otherwise: a repo whose
     /// checkpoint is at its top is read as it always was.
-    pub fn folder_index(&self, remote: &Remote) -> Res<Option<String>> {
+    pub fn folder_index(&self, remote: &Remote<S>) -> Res<Option<String>> {
         let index = glyd_gpu::safetensors::INDEX_NAMES[0];
         let top = remote.files.iter().any(|e| e.path == index);
         if !top || !remote.files.iter().any(|e| e.path.ends_with(".safetensors") && e.path.contains('/')) {
@@ -937,30 +1103,167 @@ impl Hub {
         Ok(v.get("name").and_then(Value::as_str).unwrap_or("").to_string())
     }
 
+    /// The address that is asked, for requests alone: it may have a password in it (`address`).
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The address for words.
+    pub fn address(&self) -> Address {
+        self.endpoint.as_str().into()
+    }
+
+    /// Where the files of `remote` are in the cache.
+    fn at(&self, remote: &Remote<S>) -> PathBuf {
+        self.repo_dir(&remote.repo).join("snapshots").join(&remote.commit)
     }
 
     fn repo_dir(&self, repo: &str) -> PathBuf {
         repo_folder(&self.cache, repo)
     }
 
-    /// The snapshot directory of `remote` (its files linked in as they complete).
-    pub fn snapshot(&self, remote: &Remote) -> PathBuf {
-        self.repo_dir(&remote.repo).join("snapshots").join(&remote.commit)
-    }
-
     /// Of `wanted` (a subset of the remote's files), the bytes still to come: of a file whose download was cut off, those that it goes on with. 0: every file is there.
-    pub fn missing(&self, remote: &Remote, wanted: &[Entry]) -> u64 {
-        let (snap, blobs) = (self.snapshot(remote), self.repo_dir(&remote.repo).join("blobs"));
-        let still = |e: &Entry| {
+    pub fn missing(&self, remote: &Remote<S>, wanted: &[Entry<S>]) -> u64 {
+        let (snap, blobs) = (self.at(remote), self.repo_dir(&remote.repo).join("blobs"));
+        let still = |e: &Entry<S>| {
             let part = blobs.join(format!("{}.incomplete", e.blob));
             let begun = std::fs::metadata(&part).is_ok_and(|m| m.len() == e.size);
-            let kept = if begun { ranges_here(&part, e.size, self.range).1 } else { 0 };
-            // (one whose ranges are all here has yet to be checked: it is not there)
+            let kept = match e.sha256.is_some() {
+                _ if !begun => 0,
+                true => come(&part, e.size, self.range).iter().map(|(a, b)| b - a).sum(),
+                false => ranges_here(&part, e.size, self.range).1,
+            };
+            // (one that has come whole has yet to be checked: it is not there)
             (e.size - kept).max(e.size.min(1))
         };
         wanted.iter().filter(|e| std::fs::metadata(snap.join(&e.path)).map_or(true, |m| m.len() != e.size)).map(still).sum()
+    }
+
+    /// The Hub's reply to a request for a range of a file: where the bytes are (the Hub's `resolve`, which redirects to the storage).
+    fn resolve_url(&self, remote: &Remote<S>, e: &Entry<S>) -> String {
+        let path: String = e.path.split('/').map(|p| p.replace(' ', "%20")).collect::<Vec<_>>().join("/");
+        format!("{}/{}/resolve/{}/{path}", self.endpoint, remote.repo, remote.commit)
+    }
+
+    /// Where a file's bytes are served from now: the storage's address after the Hub's redirects (it expires, so it is asked for again after a while).
+    fn resolve(&self, remote: &Remote<S>, e: &Entry<S>) -> Res<String> {
+        let home = host_of(&self.endpoint).to_string();
+        let mut url = self.resolve_url(remote, e);
+        for _ in 0..6 {
+            let resp = self.send(&url, &[("Range", "bytes=0-0".to_string())])?;
+            let s = resp.status().as_u16();
+            if matches!(s, 301 | 302 | 303 | 307 | 308) {
+                let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| other("a redirect without a place to go"))?;
+                let next = join(&url, loc);
+                // the storage is where the token stops: its address is the one the ranges are asked of
+                if host_of(&next) != home {
+                    return Ok(next);
+                }
+                url = next;
+                continue;
+            }
+            return match s {
+                200 | 206 => Ok(url),
+                _ => Err(refusal(s, &resp).unwrap_or_else(|| net(format!("{}: {s}", e.path)))),
+            };
+        }
+        Err(other("too many redirects"))
+    }
+
+    /// The first `n` bytes of a file of the repo (all of it where it is shorter): a GGUF file's header, which is the model's shape and its tensors' sizes.
+    pub fn prefix(&self, remote: &Remote<S>, e: &Entry<S>, n: u64) -> Res<Vec<u8>> {
+        let url = self.resolve(remote, e)?;
+        let n = n.min(e.size);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut resp = self.get(&url, Some((0, n - 1)))?;
+        if !matches!(resp.status().as_u16(), 200 | 206) {
+            return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
+        }
+        resp.body_mut().with_config().limit(n + 1).read_to_vec().map_err(net)
+    }
+
+    /// A safetensors file's header by two ranges (its length, then its JSON): the tensors' (dtype, shape, bytes `a .. b` from the data's start) by name, and where the data starts.
+    pub(crate) fn header(&self, remote: &Remote<S>, e: &Entry<S>) -> Res<(Vec<(String, String, Vec<u64>, u64, u64)>, u64)> {
+        let url = self.resolve(remote, e)?;
+        let bytes = |a: u64, b: u64| -> Res<Vec<u8>> {
+            let mut resp = self.get(&url, Some((a, b)))?;
+            if resp.status().as_u16() != 206 {
+                return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
+            }
+            resp.body_mut().with_config().limit(256 << 20).read_to_vec().map_err(net)
+        };
+        let n = u64::from_le_bytes(bytes(0, 7)?.try_into().map_err(|_| other(format!("{}: no header length", e.path)))?);
+        let text = String::from_utf8(bytes(8, 8 + n - 1)?).map_err(other)?;
+        let v = glyd_gpu::json::parse(&text).map_err(|err| other(format!("{}: {err}", e.path)))?;
+        let mut out = Vec::new();
+        for (name, t) in v.as_object().unwrap_or(&[]) {
+            if name == "__metadata__" {
+                continue;
+            }
+            let (dtype, shape, off) =
+                (t.get("dtype").and_then(Value::as_str), t.get("shape").and_then(Value::as_u64s), t.get("data_offsets").and_then(Value::as_u64s));
+            match (dtype, shape, off) {
+                (Some(d), Some(sh), Some(o)) if o.len() == 2 => out.push((name.clone(), d.to_string(), sh, o[0], o[1])),
+                _ => return Err(other(format!("{}: {name}: not a tensor's entry", e.path))),
+            }
+        }
+        Ok((out, 8 + n))
+    }
+
+    /// The bytes a second that this connection brings of the file `e`: as many connections as a download begins with read its beginning, each a part of its own,
+    /// until the first of them has its part or `most` is over from the first byte that came. Never more than RATE_MOST bytes are asked for, and what is read is kept
+    /// nowhere. None: nothing came.
+    pub fn rate(&self, remote: &Remote<S>, e: &Entry<S>, most: Duration) -> Option<f64> {
+        let url = self.resolve(remote, e).ok()?;
+        let (began, got, over) = (std::sync::OnceLock::new(), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+        let (all, connections) = (e.size.min(RATE_MOST), self.threads as u64);
+        let part = all.div_ceil(connections).max(1);
+        std::thread::scope(|s| {
+            for at in (0..all).step_by(part as usize) {
+                let (url, began, got, over) = (&url, &began, &got, &over);
+                s.spawn(move || {
+                    let Ok(mut resp) = self.get(url, Some((at, (at + part).min(all) - 1))) else { return };
+                    if resp.status().as_u16() != 206 {
+                        return;
+                    }
+                    let (mut r, mut buf) = (resp.body_mut().as_reader(), vec![0u8; 256 << 10]);
+                    while let Some(n) = r.read(&mut buf).ok().filter(|n| *n > 0) {
+                        let began: &std::time::Instant = began.get_or_init(std::time::Instant::now);
+                        got.fetch_add(n as u64, Ordering::Relaxed);
+                        if began.elapsed() >= most || over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    // (with a connection fewer the others say less than the line brings)
+                    over.store(true, Ordering::Relaxed);
+                });
+            }
+        });
+        let took = began.get()?.elapsed().as_secs_f64().max(1e-3);
+        Some(got.load(Ordering::Relaxed) as f64 / took)
+    }
+
+    /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
+    pub(crate) fn range(&self, remote: &Remote<S>, e: &Entry<S>, a: u64, b: u64) -> Res<Vec<u8>> {
+        if b <= a {
+            return Ok(Vec::new());
+        }
+        let url = self.resolve(remote, e)?;
+        let mut resp = self.get(&url, Some((a, b - 1)))?;
+        if resp.status().as_u16() != 206 {
+            return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
+        }
+        resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
+    }
+}
+
+/// What is done with what the Hub has now, and never with what it said before: downloads, loads and checks.
+impl Hub {
+    /// The snapshot directory of `remote` (its files linked in as they complete).
+    pub fn snapshot(&self, remote: &Remote) -> PathBuf {
+        self.at(remote)
     }
 
     /// The `wanted` files of `remote` in the cache, each downloaded unless it is there (a file of the size the Hub gave), `progress(done, total)` called as bytes arrive (done counts the
@@ -1021,12 +1324,6 @@ impl Hub {
             std::fs::write(at, &remote.commit).map_err(other)?;
         }
         Ok(())
-    }
-
-    /// The Hub's reply to a request for a range of a file: where the bytes are (the Hub's `resolve`, which redirects to the storage).
-    fn resolve_url(&self, remote: &Remote, e: &Entry) -> String {
-        let path: String = e.path.split('/').map(|p| p.replace(' ', "%20")).collect::<Vec<_>>().join("/");
-        format!("{}/{}/resolve/{}/{path}", self.endpoint, remote.repo, remote.commit)
     }
 
     /// The cache's packs with a list of their pieces that a download of `repo` may take pieces from, but `but`: those of the same owner (a model's other
@@ -1096,6 +1393,7 @@ impl Hub {
         let part = blobs.join(format!("{}.incomplete", e.blob));
         let map_path = blobs.join(format!("{}.ranges", e.blob));
         let note = blobs.join(format!("{}.{NOTE}", e.blob));
+        let pieces_path = blobs.join(format!("{}.{PIECES}", e.blob));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1108,30 +1406,49 @@ impl Hub {
         #[cfg(unix)]
         let _ = file.try_lock();
         let n = e.size.div_ceil(self.range).max(1) as usize;
+        let mut pieces = Vec::new();
         let (have, kept) = if file.metadata().map_err(other)?.len() == e.size {
+            // (believed where the file is held to its checksum in the end: another program may have written to the part since)
+            if e.sha256.is_some() {
+                pieces = pieces_in(&pieces_path, e.size);
+            }
             ranges_here(&part, e.size, self.range)
         } else {
             crate::os::sparse(&file);
             file.set_len(e.size).map_err(other)?;
             let _ = std::fs::remove_file(&map_path);
+            let _ = std::fs::remove_file(&pieces_path);
             (vec![false; n], 0)
         };
         // (which file it is: the blob's name is a hash, and of a repo's GGUF files somebody chose one: `rest_of`)
         let _ = std::fs::write(&note, &e.path);
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
         self.is_here(done, kept);
-        // (what packs here hold of it, then of each range the parts they do not: `parts`)
-        let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
-            Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
+        // (what packs here hold of it and what had come before, then of each range the parts that are in neither: `parts`)
+        let lacks = |a: u64, b: u64| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]) && !gaps(a, b, &pieces).is_empty();
+        let from_packs = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
+            Some(k) => self.copy_known(&file, k, &lacks)?,
             None => Vec::new(),
         };
-        let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
+        let mut spans = [pieces.as_slice(), from_packs.as_slice()].concat();
+        spans.sort_unstable();
+        let spans = joined(spans);
+        let without = |i: usize, spans: &[(u64, u64)]| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), spans);
+        let parts = |i: usize| without(i, &spans);
         let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
-        let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
-        self.is_here(done, copied);
-        self.copied.fetch_add(copied, Ordering::Relaxed);
+        let of = |spans: &[(u64, u64)]| todo.iter().map(|&i| range_len(i) - without(i, spans).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
+        self.is_here(done, of(&spans));
+        self.copied.fetch_add(of(&spans) - of(&pieces), Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
+            // (a piece that cannot be noted is fetched again after a stop, and nothing else)
+            let noted = std::fs::OpenOptions::new().create(true).append(true).open(&pieces_path).ok().filter(|_| e.sha256.is_some()).map(Mutex::new);
+            let has_come = |a: u64, b: u64| {
+                use std::io::Write;
+                if let Some(mut f) = noted.as_ref().and_then(|f| f.lock().ok()) {
+                    let _ = f.write_all(&[a.to_le_bytes(), b.to_le_bytes()].concat());
+                }
+            };
             // (a file that is here whole asks the network for nothing)
             let url = if todo.iter().all(|&i| parts(i).is_empty()) { String::new() } else { self.resolve(remote, e)? };
             let url = Mutex::new((url, std::time::Instant::now()));
@@ -1147,7 +1464,7 @@ impl Hub {
                     break;
                 }
                 let i = todo[k];
-                match parts(i).into_iter().try_for_each(|(a, b)| self.range_to(remote, e, &url, &file, a, b - a, a, done)) {
+                match parts(i).into_iter().try_for_each(|(a, b)| self.range_to(remote, e, &url, &file, a, b - a, a, done, &has_come)) {
                     Ok(()) => {
                         use std::io::Write;
                         let _ = map.lock().unwrap().write_all(&(i as u32).to_le_bytes());
@@ -1173,9 +1490,9 @@ impl Hub {
         if let Some(want) = &e.sha256 {
             let got = sha256_of(&part).map_err(other)?;
             if &got != want {
-                let _ = std::fs::remove_file(&part);
-                let _ = std::fs::remove_file(&map_path);
-                let _ = std::fs::remove_file(&note);
+                for gone in [&part, &map_path, &pieces_path, &note] {
+                    let _ = std::fs::remove_file(gone);
+                }
                 return Err(other(format!(
                     "{}: the download does not match the Hub's checksum (SHA-256 {got}, wanted {want}); it will be fetched again on the next run",
                     e.path
@@ -1183,37 +1500,14 @@ impl Hub {
             }
         }
         std::fs::rename(&part, &blob).map_err(other)?;
-        let _ = std::fs::remove_file(&map_path);
-        let _ = std::fs::remove_file(&note);
+        for gone in [&map_path, &pieces_path, &note] {
+            let _ = std::fs::remove_file(gone);
+        }
         Ok(blob)
     }
 
-    /// Where a file's bytes are served from now: the storage's address after the Hub's redirects (it expires, so it is asked for again after a while).
-    fn resolve(&self, remote: &Remote, e: &Entry) -> Res<String> {
-        let home = host_of(&self.endpoint).to_string();
-        let mut url = self.resolve_url(remote, e);
-        for _ in 0..6 {
-            let resp = self.send(&url, &[("Range", "bytes=0-0".to_string())])?;
-            let s = resp.status().as_u16();
-            if matches!(s, 301 | 302 | 303 | 307 | 308) {
-                let loc = resp.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| other("a redirect without a place to go"))?;
-                let next = join(&url, loc);
-                // the storage is where the token stops: its address is the one the ranges are asked of
-                if host_of(&next) != home {
-                    return Ok(next);
-                }
-                url = next;
-                continue;
-            }
-            return match s {
-                200 | 206 => Ok(url),
-                _ => Err(refusal(s, &resp).unwrap_or_else(|| net(format!("{}: {s}", e.path)))),
-            };
-        }
-        Err(other("too many redirects"))
-    }
-
-    /// Bytes `a .. a + len` of a file into `file` from offset `at` on; a failed try is made again (a new address for the storage where its was refused).
+    /// Bytes `a .. a + len` of a file into `file` from offset `at` on; a failed try is made again (a new address for the storage where its was refused). `has_come` is told of each `PIECE`
+    /// of the file (from, to) once it is written.
     #[allow(clippy::too_many_arguments)]
     fn range_to(
         &self,
@@ -1225,9 +1519,19 @@ impl Hub {
         len: u64,
         at: u64,
         done: &AtomicU64,
+        has_come: &dyn Fn(u64, u64),
     ) -> Res<()> {
+        let mut from = 0;
         self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, len, done, &mut |got, bytes| {
-            file.write_all_at(bytes, at + got).map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })
+            file.write_all_at(bytes, at + got).map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })?;
+            // (a try that is made again begins at the range's start)
+            from = from.min(got);
+            let to = got + bytes.len() as u64;
+            if to - from >= PIECE {
+                has_come(a + from, a + to);
+                from = to;
+            }
+            Ok(())
         })
     }
 
@@ -1344,48 +1648,6 @@ impl Hub {
         Err(last)
     }
 
-    /// The first `n` bytes of a file of the repo (all of it where it is shorter): a GGUF file's header, which is the model's shape and its tensors' sizes.
-    pub fn prefix(&self, remote: &Remote, e: &Entry, n: u64) -> Res<Vec<u8>> {
-        let url = self.resolve(remote, e)?;
-        let n = n.min(e.size);
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let mut resp = self.get(&url, Some((0, n - 1)))?;
-        if !matches!(resp.status().as_u16(), 200 | 206) {
-            return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
-        }
-        resp.body_mut().with_config().limit(n + 1).read_to_vec().map_err(net)
-    }
-
-    /// A safetensors file's header by two ranges (its length, then its JSON): the tensors' (dtype, shape, bytes `a .. b` from the data's start) by name, and where the data starts.
-    pub(crate) fn header(&self, remote: &Remote, e: &Entry) -> Res<(Vec<(String, String, Vec<u64>, u64, u64)>, u64)> {
-        let url = self.resolve(remote, e)?;
-        let bytes = |a: u64, b: u64| -> Res<Vec<u8>> {
-            let mut resp = self.get(&url, Some((a, b)))?;
-            if resp.status().as_u16() != 206 {
-                return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
-            }
-            resp.body_mut().with_config().limit(256 << 20).read_to_vec().map_err(net)
-        };
-        let n = u64::from_le_bytes(bytes(0, 7)?.try_into().map_err(|_| other(format!("{}: no header length", e.path)))?);
-        let text = String::from_utf8(bytes(8, 8 + n - 1)?).map_err(other)?;
-        let v = glyd_gpu::json::parse(&text).map_err(|err| other(format!("{}: {err}", e.path)))?;
-        let mut out = Vec::new();
-        for (name, t) in v.as_object().unwrap_or(&[]) {
-            if name == "__metadata__" {
-                continue;
-            }
-            let (dtype, shape, off) =
-                (t.get("dtype").and_then(Value::as_str), t.get("shape").and_then(Value::as_u64s), t.get("data_offsets").and_then(Value::as_u64s));
-            match (dtype, shape, off) {
-                (Some(d), Some(sh), Some(o)) if o.len() == 2 => out.push((name.clone(), d.to_string(), sh, o[0], o[1])),
-                _ => return Err(other(format!("{}: {name}: not a tensor's entry", e.path))),
-            }
-        }
-        Ok((out, 8 + n))
-    }
-
     /// Where a file of the repo's bytes are read from (the storage's address the Hub sends a request to): for many ranges of one file, each asked of it
     /// with `range_at` and not of the Hub again.
     pub fn location(&self, remote: &Remote, e: &Entry) -> Res<String> {
@@ -1400,52 +1662,6 @@ impl Hub {
         let mut resp = self.get(url, Some((a, b - 1)))?;
         if resp.status().as_u16() != 206 {
             return Err(net(format!("{} for a range", resp.status().as_u16())));
-        }
-        resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
-    }
-
-    /// The bytes a second that this connection brings of the file `e`: as many connections as a download begins with read its beginning, each a part of its own,
-    /// until the first of them has its part or `most` is over from the first byte that came. Never more than RATE_MOST bytes are asked for, and what is read is kept
-    /// nowhere. None: nothing came.
-    pub fn rate(&self, remote: &Remote, e: &Entry, most: Duration) -> Option<f64> {
-        let url = self.resolve(remote, e).ok()?;
-        let (began, got, over) = (std::sync::OnceLock::new(), AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
-        let (all, connections) = (e.size.min(RATE_MOST), self.threads as u64);
-        let part = all.div_ceil(connections).max(1);
-        std::thread::scope(|s| {
-            for at in (0..all).step_by(part as usize) {
-                let (url, began, got, over) = (&url, &began, &got, &over);
-                s.spawn(move || {
-                    let Ok(mut resp) = self.get(url, Some((at, (at + part).min(all) - 1))) else { return };
-                    if resp.status().as_u16() != 206 {
-                        return;
-                    }
-                    let (mut r, mut buf) = (resp.body_mut().as_reader(), vec![0u8; 256 << 10]);
-                    while let Some(n) = r.read(&mut buf).ok().filter(|n| *n > 0) {
-                        let began: &std::time::Instant = began.get_or_init(std::time::Instant::now);
-                        got.fetch_add(n as u64, Ordering::Relaxed);
-                        if began.elapsed() >= most || over.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                    // (with a connection fewer the others say less than the line brings)
-                    over.store(true, Ordering::Relaxed);
-                });
-            }
-        });
-        let took = began.get()?.elapsed().as_secs_f64().max(1e-3);
-        Some(got.load(Ordering::Relaxed) as f64 / took)
-    }
-
-    /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
-    pub(crate) fn range(&self, remote: &Remote, e: &Entry, a: u64, b: u64) -> Res<Vec<u8>> {
-        if b <= a {
-            return Ok(Vec::new());
-        }
-        let url = self.resolve(remote, e)?;
-        let mut resp = self.get(&url, Some((a, b - 1)))?;
-        if resp.status().as_u16() != 206 {
-            return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
         }
         resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
     }
@@ -1513,7 +1729,7 @@ impl Hub {
             }
             let (ti, a, n, d) = pieces[k];
             let fi = ts[ti].0;
-            if let Err(err) = self.range_to(remote, files[fi], &urls[fi], &file, a, n, d, &done) {
+            if let Err(err) = self.range_to(remote, files[fi], &urls[fi], &file, a, n, d, &done, &|_, _| {}) {
                 failed.lock().unwrap().get_or_insert(err);
                 break;
             }
@@ -1689,9 +1905,9 @@ pub fn index_shards(index: &str) -> Res<Vec<(String, Vec<String>)>> {
 /// The safetensors files of `remote` its checkpoint is in: those at its top, as the engine has always read them, and the shards in folders that its root
 /// index (`index`, the text `Hub::folder_index` gave) names, those of them `keep` takes (by the tensors the index names in each). A shard the index names
 /// that the Hub does not list is refused.
-pub fn shards<'a>(remote: &'a Remote, index: Option<&str>, keep: &dyn Fn(&[String]) -> bool) -> Res<Vec<&'a Entry>> {
+pub fn shards<'a, S>(remote: &'a Remote<S>, index: Option<&str>, keep: &dyn Fn(&[String]) -> bool) -> Res<Vec<&'a Entry<S>>> {
     let copy = second_copy(remote);
-    let mut out: Vec<&Entry> =
+    let mut out: Vec<&Entry<S>> =
         remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/') && Some(e.path.as_str()) != copy).collect();
     for (s, tensors) in index.map(index_shards).transpose()?.unwrap_or_default() {
         if !s.contains('/') || !keep(&tensors) {
@@ -1706,7 +1922,7 @@ pub fn shards<'a>(remote: &'a Remote, index: Option<&str>, keep: &dyn Fn(&[Strin
 /// A second copy of a checkpoint at a repo's top, which is not read: `model.safetensors` beside the numbered shards their index names
 /// (`model-00001-of-00001.safetensors` and its like, with `model.safetensors.index.json`). baidu/Unlimited-OCR holds its one file under both names;
 /// read twice, every tensor is there twice. None where the repo has not all three.
-pub fn second_copy(remote: &Remote) -> Option<&'static str> {
+pub fn second_copy<S>(remote: &Remote<S>) -> Option<&'static str> {
     const WHOLE: &str = "model.safetensors";
     let top = |name: &str| remote.files.iter().any(|e| e.path == name);
     let numbered = |p: &str| {
@@ -1720,14 +1936,14 @@ pub fn second_copy(remote: &Remote) -> Option<&'static str> {
 
 /// The files of a repo this engine reads: the checkpoint's safetensors at the top (the other copies in folders, and Mistral's consolidated one where both are there), and the small files
 /// at the top (config, index, tokenizer, chat template, generation config), and the chat template a release whose chat format is code keeps in a folder (`chat::COMPAT_TEMPLATE`).
-pub fn wanted(remote: &Remote) -> Vec<Entry> {
+pub fn wanted<S: Clone>(remote: &Remote<S>) -> Vec<Entry<S>> {
     wanted_reading(remote, &[])
 }
 
 /// `wanted`, and of the shards in folders a root index names (`folders`: `shards` of the repo's `Hub::folder_index`), those given: Cosmos3-Edge's shards
 /// that hold a tensor its description reads (`folder_shards`).
-pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
-    let st: Vec<&Entry> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
+pub fn wanted_reading<S: Clone>(remote: &Remote<S>, folders: &[&Entry<S>]) -> Vec<Entry<S>> {
+    let st: Vec<&Entry<S>> = remote.files.iter().filter(|e| e.path.ends_with(".safetensors") && !e.path.contains('/')).collect();
     let all_consolidated = st.iter().all(|e| e.path.starts_with("consolidated"));
     let copy = second_copy(remote);
     remote
@@ -1893,37 +2109,33 @@ fn own_dirs(dir: &Path) -> std::io::Result<()> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A listing is asked for once by however many want it at a time, each repo's apart; a refusal is asked for again, and so is one that is old.
+    /// A text is asked for once by however many want it at a time, each apart; a refusal is asked for again, and so is one that is old, and what was not the Hub's own.
     #[test]
-    fn a_listing_that_is_kept_is_asked_for_once() {
-        let of = |repo: &str| Remote {
-            repo: repo.into(),
-            revision: "main".into(),
-            commit: "c".repeat(40),
-            files: Vec::new(),
-            dtypes: Vec::new(),
-            license: Default::default(),
-            gated: None,
-        };
-        let (kept, asked) = (Listings::new(), AtomicUsize::new(0));
-        let ask = |repo: &str| {
-            kept.get(repo, || {
+    fn a_text_that_is_held_is_asked_for_once() {
+        let (kept, asked) = (Said::new(), AtomicUsize::new(0));
+        let ask_as = |key: &str, own: bool| {
+            kept.get(key, || {
                 asked.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(30));
-                Ok(of(repo))
+                Ok((key.to_string(), own))
             })
         };
-        std::thread::scope(|s| (0..8).for_each(|_| drop(s.spawn(|| assert_eq!(ask("a/b").unwrap().repo, "a/b")))));
+        let ask = |key: &str| ask_as(key, true);
+        std::thread::scope(|s| (0..8).for_each(|_| drop(s.spawn(|| assert_eq!(ask("a/b").unwrap(), "a/b")))));
         assert_eq!(asked.load(Ordering::Relaxed), 1);
-        assert_eq!((ask("a/c").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/c", 2));
+        assert_eq!((ask("a/c").unwrap().as_str(), asked.load(Ordering::Relaxed)), ("a/c", 2));
         // (refused, then there: what it said first is not what it says for good)
         assert!(matches!(kept.get("a/d", || Err(HubError::Denied(404))), Err(HubError::Denied(404))));
-        assert_eq!((ask("a/d").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/d", 3));
+        assert_eq!((ask("a/d").unwrap().as_str(), asked.load(Ordering::Relaxed)), ("a/d", 3));
         // (one that was given longer ago than it is good for)
         let one = kept.0.lock().unwrap()["a/b"].clone();
-        let Some(old) = std::time::Instant::now().checked_sub(Listings::GOOD_FOR + Duration::from_secs(1)) else { return };
-        one.lock().unwrap().as_mut().unwrap().0 = old;
-        assert_eq!((ask("a/b").unwrap().repo.as_str(), asked.load(Ordering::Relaxed)), ("a/b", 4));
+        if let Some(old) = std::time::Instant::now().checked_sub(Said::GOOD_FOR + Duration::from_secs(1)) {
+            one.lock().unwrap().as_mut().unwrap().0 = old;
+            assert_eq!((ask("a/b").unwrap().as_str(), asked.load(Ordering::Relaxed)), ("a/b", 4));
+        }
+        let before = asked.load(Ordering::Relaxed);
+        assert!(ask_as("a page of the network's", false).is_ok() && ask_as("a page of the network's", false).is_ok());
+        assert_eq!(asked.load(Ordering::Relaxed), before + 2);
     }
 
     /// The token as the Hub's own tools take it, and the flag `--hf-token` first of all: the flag, HF_TOKEN, HUGGING_FACE_HUB_TOKEN, the saved login; a blank one is none.
@@ -1959,7 +2171,7 @@ pub(crate) mod tests {
         /// Whether the repo's files are refused (a gated repo the token has no access to): 403 to a request with a token, 401 to one without.
         pub(crate) closed: Arc<Mutex<bool>>,
         /// What is answered to every request in the Hub's place: a status, and headers.
-        instead: Arc<Mutex<Option<(&'static str, &'static str)>>>,
+        pub(crate) instead: Arc<Mutex<Option<(&'static str, &'static str)>>>,
     }
 
     impl Mock {
@@ -2045,7 +2257,7 @@ pub(crate) mod tests {
             reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
         } else if let Some(name) = path.strip_prefix(&format!("/org/model/resolve/{}/", "c".repeat(40))) {
             // the storage is another host name: localhost, not 127.0.0.1
-            reply(&mut s, "302 Found", &format!("Location: http://localhost:{}/store/{name}\r\n", mock.port), b"");
+            reply(&mut s, "302 Found", &format!("Location: http://localhost:{}/store/{name}\r\nX-Repo-Commit: {}\r\n", mock.port, "c".repeat(40)), b"");
         } else if let Some(query) = path.strip_prefix("/bucket/?") {
             // (a service that speaks S3: the listing of what is under `models/one/`, in two pages)
             if !auth || !query.contains("prefix=models%2Fone%2F") {
@@ -2089,7 +2301,20 @@ pub(crate) mod tests {
             match range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {
                 Some((a, e)) => {
                     let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse::<usize>().unwrap().min(b.len() - 1));
-                    reply(&mut s, "206 Partial Content", &format!("Content-Range: bytes {a}-{e}/{}\r\n", b.len()), &b[a..=e]);
+                    let (held, opened) = &*mock.hold;
+                    let Some(at) = held.lock().unwrap().filter(|at| a < *at && *at <= e) else {
+                        return reply(&mut s, "206 Partial Content", &format!("Content-Range: bytes {a}-{e}/{}\r\n", b.len()), &b[a..=e]);
+                    };
+                    // (the held byte is within it: what is before that comes, and the rest once it is opened)
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{e}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len(),
+                        e + 1 - a
+                    );
+                    let _ = s.write_all(&b[a..at]);
+                    drop(opened.wait_timeout_while(held.lock().unwrap(), Duration::from_secs(30), |h| h.is_some()).unwrap());
+                    let _ = s.write_all(&b[at..=e]);
                 }
                 None => reply(&mut s, "200 OK", "", &b),
             }
@@ -2135,7 +2360,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn mock() -> (Mock, Hub, PathBuf) {
+    /// Held by each test that has the Hub refuse for a while, or asks nothing while it does: that is one word for the whole process (`busy`).
+    pub(crate) static REFUSING: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn mock() -> (Mock, Hub, PathBuf) {
         let files = vec![
             ("config.json".to_string(), b"{\"a\": 1}".to_vec()),
             ("model.safetensors".to_string(), bytes_of(1, 10_000)),
@@ -2209,6 +2437,7 @@ pub(crate) mod tests {
     /// Where the Hub refuses for a while (429) it is said with its time, and so that a person knows what to do; the process knows it until that time is over.
     #[test]
     fn a_hub_that_takes_no_more_requests_says_for_how_long() {
+        let _one = REFUSING.lock().unwrap_or_else(|e| e.into_inner());
         let (m, hub, dir) = mock();
         *m.instead.lock().unwrap() = Some(("429 Too Many Requests", "RateLimit: \"api\";r=0;t=171\r\n"));
         let remote = Remote {
@@ -2220,7 +2449,7 @@ pub(crate) mod tests {
             license: Default::default(),
             gated: None,
         };
-        let e = Entry { path: "model.safetensors".into(), size: 10_000, blob: "b".into(), sha256: None };
+        let e = Entry { blob: "b".into(), ..Entry::new("model.safetensors", 10_000) };
         for e in
             [hub.list("org/model", "main").unwrap_err(), hub.text("org/model", "main", "config.json").unwrap_err(), hub.prefix(&remote, &e, 8).unwrap_err()]
         {
@@ -2499,6 +2728,66 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A download that is stopped in the middle of its ranges goes on within them, by the note of the pieces that came: of a small model every range is in the middle at once. The note is
+    /// not believed blindly: the file is held to its checksum, and where it is not that, all begins anew.
+    #[test]
+    fn a_download_goes_on_within_a_range() {
+        const MIB: usize = 1 << 20;
+        let whole = bytes_of(1, 10 * MIB);
+        let (m, hub, dir) = mock_in(vec![("model.safetensors".to_string(), whole.clone())], 4 * MIB as u64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let hub = hub.stop_on(stop.clone());
+        let remote = hub.list("org/model", "main").unwrap();
+        let big = remote.files[0].clone();
+        let blobs = dir.join("models--org--model").join("blobs");
+        let beside = |x: &str| blobs.join(format!("{}.{x}", big.blob));
+        let asked = || -> Vec<usize> {
+            let log = std::mem::take(&mut *m.log.lock().unwrap());
+            let mut of: Vec<usize> = log
+                .iter()
+                .filter(|(p, ..)| p == "/store/model.safetensors")
+                .filter_map(|(_, r, _)| r.as_deref()?.strip_prefix("bytes=")?.split_once('-')?.0.parse().ok())
+                .collect();
+            of.sort_unstable();
+            of
+        };
+        // (of the three ranges the first comes whole, of the second one half, and nothing of the third)
+        m.hold_from(6 * MIB);
+        let e = hub.fetch(&remote, std::slice::from_ref(&big), &|done, _| {
+            if done >= 6 * MIB as u64 && !stop.swap(true, Ordering::SeqCst) {
+                m.open();
+            }
+        });
+        assert!(e.is_err_and(|e| e.to_string() == STOPPED));
+        let come = come(&beside("incomplete"), 10 * MIB as u64, 4 * MIB as u64);
+        assert_eq!(come[0].0, 0);
+        assert!(come[0].1 >= 6 * MIB as u64 && come[0].1 < 10 * MIB as u64, "{come:?}");
+        asked();
+        stop.store(false, Ordering::SeqCst);
+        let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), whole);
+        let again = asked();
+        assert!(!again.contains(&(4 * MIB)) && again.iter().any(|a| *a == come[0].1 as usize), "{again:?} after {come:?}");
+        assert_eq!((hub.here(), hub.copied()), (come.iter().map(|(a, b)| b - a).sum(), 0));
+        assert!(["incomplete", "ranges", PIECES, NOTE].iter().all(|x| !beside(x).exists()));
+
+        // a note that is wrong, one that says what cannot be, and one that was cut short in its writing
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::File::create(beside("incomplete")).unwrap().set_len(big.size).unwrap();
+        let note = |spans: &[(u64, u64)]| spans.iter().flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat()).collect::<Vec<u8>>();
+        std::fs::write(beside(PIECES), note(&[(0, MIB as u64)])).unwrap();
+        assert!(hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap_err().to_string().contains("checksum"));
+        assert!(["incomplete", "ranges", PIECES, NOTE].iter().all(|x| !beside(x).exists()), "it begins anew");
+        assert!(hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).is_ok());
+        let mut cut = note(&[(5, 9), (9, 12), (7, 10), (20, 20), (30, 25), (3, u64::MAX), (40, 100)]);
+        cut.extend([1, 2, 3]);
+        std::fs::write(beside(PIECES), cut).unwrap();
+        assert_eq!(pieces_in(&beside(PIECES), 100), [(5, 12), (40, 100)]);
+        assert_eq!(pieces_in(&blobs.join("none"), 100), []);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A connection over the system's route that fails (here an agent that takes IPv6 addresses alone, which the mock's IPv4 ones are not: it reaches nothing, as an IPv6 path that resets or hangs
     /// does): the request is made again over IPv4, the download comes through whole, and IPv4 is the way from then on.
     #[test]
@@ -2622,6 +2911,18 @@ pub(crate) mod tests {
         };
         assert_eq!(lacking(&d, REPO), None);
         assert!(offline_refusal_in(&d, REPO, "--offline").0.contains("org/small is not on this computer"));
+        // (one of a repo's GGUF files, by its quantization: the words are the repo's, and the command names the file that was asked for)
+        let (what, fix) = offline_refusal_in(&d, "org/g:Q4_K_M", "--offline");
+        assert!(
+            what.starts_with("org/g:Q4_K_M is not on this computer") && fix.contains("run glyd pull org/g:Q4_K_M, then copy its folder models--org--g from"),
+            "{what} {fix}"
+        );
+        std::fs::create_dir_all(repo_folder(&d, "org/g").join("blobs")).unwrap();
+        let (what, fix) = offline_refusal_in(&d, "org/g:Q4_K_M", "--offline");
+        assert!(
+            what.starts_with("org/g:Q4_K_M isn't fully downloaded: ") && fix.starts_with("To download the rest: glyd pull org/g:Q4_K_M (--offline"),
+            "{what} {fix}"
+        );
         let folder = repo_folder(&d, REPO);
         std::fs::create_dir_all(folder.join("refs")).unwrap();
         said("refs/main");
@@ -2677,7 +2978,17 @@ pub(crate) mod tests {
         assert_eq!(gone("org/none"), None);
         for (what, files) in [
             ("a whole one", &[MAIN, "snapshots/c1/config.json", "snapshots/c1/model.safetensors"][..]),
-            ("GGUF files in folders, and a stopped download of others", &[MAIN, LEFT, "snapshots/c1/Q8_0/m-Q8_0-00001-of-00002.gguf"]),
+            (
+                "GGUF files in folders, one set of them whole, and a stopped download of another",
+                &[
+                    MAIN,
+                    LEFT,
+                    "snapshots/c1/IQ2_S/m-IQ2_S-00001-of-00002.gguf",
+                    "snapshots/c1/IQ2_S/m-IQ2_S-00002-of-00002.gguf",
+                    "snapshots/c1/Q8_0/m-Q8_0-00001-of-00002.gguf",
+                ],
+            ),
+            ("a GGUF file in parts in a folder, and one at the top", &[MAIN, "snapshots/c1/Q8_0/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/m-Q4_K_M.gguf"]),
             ("GGUF files, one set of them whole", &[MAIN, LEFT, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/m-Q4_K_M.gguf"]),
             ("an adapter", &[MAIN, LEFT, "snapshots/c1/adapter_config.json", "snapshots/c1/adapter_model.safetensors"]),
             ("an adapter by the other name", &[MAIN, "snapshots/c1/adapter_config.json", "snapshots/c1/model.safetensors"]),
@@ -2740,6 +3051,11 @@ pub(crate) mod tests {
                 "GGUF files, no set of them whole",
                 Some("m-Q8_0-00002-of-00002.gguf".into()),
                 vec![MAIN, "snapshots/c1/m-Q8_0-00001-of-00002.gguf", "snapshots/c1/mmproj-f16.gguf"],
+            ),
+            (
+                "a GGUF file in parts, in a folder of its own",
+                Some("IQ2_S/m-IQ2_S-00002-of-00002.gguf".into()),
+                vec!["snapshots/c1/IQ2_S/m-IQ2_S-00001-of-00002.gguf", "blobs/a.incomplete", "blobs/a.ranges"],
             ),
         ] {
             let _ = std::fs::remove_dir_all(repo_folder(&d, "org/m"));
@@ -2829,7 +3145,7 @@ pub(crate) mod tests {
             repo: "org/model".into(),
             revision: "main".into(),
             commit: "c".into(),
-            files: files.iter().map(|p| Entry { path: p.to_string(), size: 10, blob: String::new(), sha256: None }).collect(),
+            files: files.iter().map(|p| Entry::new(p, 10)).collect(),
             dtypes: Vec::new(),
             license: Default::default(),
             gated: None,

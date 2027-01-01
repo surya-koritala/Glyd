@@ -2446,6 +2446,51 @@ fn as_released(made: &Path, config: &str, hf_quant: Option<&str>, tensors: &Tens
     Ok(())
 }
 
+/// One of this module's stored forms on the Hub.
+pub(crate) struct OnTheHub<S> {
+    remote: hub::Remote<S>,
+    config: String,
+    hf_quant: Option<String>,
+}
+
+/// Whether the numbers of `remote`'s files are of types that a quantized checkpoint has: its codes are integers or bytes, and a repo the Hub counts none of is not one. (Where it counts
+/// nothing its config.json says it.)
+fn may_be_quantized<S>(remote: &hub::Remote<S>) -> bool {
+    remote.dtypes.is_empty() || remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32" | "I8" | "F8_E4M3") && *n > 0)
+}
+
+/// `repo` on the Hub, where its listing and its config.json say that it is one of these forms.
+pub(crate) fn on_the_hub<S: hub::Answers>(hub: &Hub<S>, repo: &str) -> Done<Option<OnTheHub<S>>> {
+    let Ok(remote) = hub.list(repo, "main") else { return Ok(None) };
+    if !may_be_quantized(&remote) {
+        return Ok(None);
+    }
+    let has = |f: &str| remote.files.iter().any(|e| e.path == f);
+    if !has("config.json") || !remote.files.iter().any(|e| e.path.ends_with(".safetensors")) {
+        return Ok(None);
+    }
+    let Ok(config) = hub.text(repo, &remote.commit, "config.json") else { return Ok(None) };
+    let hf_quant = has("hf_quant_config.json").then(|| hub.text(repo, &remote.commit, "hf_quant_config.json").ok()).flatten();
+    let Ok(parsed) = json::parse(&config) else { return Ok(None) };
+    if scheme_of(&parsed, hf_quant.as_deref().and_then(|t| json::parse(t).ok()).as_ref(), repo)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(OnTheHub { remote, config, hf_quant }))
+}
+
+/// The directory that a plan of `it` is made from (`plan_dir`): its tensors by its files' headers, and nothing downloaded.
+fn planned<S: hub::Answers>(hub: &Hub<S>, it: &OnTheHub<S>, repo: &str, native: bool, cache: &Path, log: &dyn Fn(&str)) -> Done<Option<PathBuf>> {
+    let Ok(table) = crate::sizes::Table::from_hub(hub, &it.remote) else { return Ok(None) };
+    let tensors: Tensors = table.rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+    let generation = it.remote.files.iter().any(|e| e.path == "generation_config.json");
+    let generation = generation.then(|| hub.text(repo, &it.remote.commit, "generation_config.json").ok()).flatten();
+    let dir = plan_dir(&it.config, it.hf_quant.as_deref(), generation.as_deref(), &tensors, repo, &cache.join("quantized-plan"), native, log)?;
+    if let Some(made) = dir.as_ref().filter(|_| crate::fp4_held::asked()) {
+        as_released(made, &it.config, it.hf_quant.as_deref(), &tensors, None, repo, log)?;
+    }
+    Ok(dir)
+}
+
 /// `resolve_for` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's), `native` said, and `check` asked of a repo's config.json
 /// (its text, and the repo's name) before its checkpoint is downloaded.
 fn resolve_in(
@@ -2507,33 +2552,19 @@ fn resolve_in(
     if hub::offline() {
         return Ok(None);
     }
+    // (at a look at what runs here, by what the Hub said within the day)
+    if plan && hub::look::at_one() {
+        let hub = Hub::for_a_look();
+        let Some(it) = on_the_hub(&hub, path)? else { return Ok(None) };
+        return Ok(planned(&hub, &it, path, native, cache, log)?.map(|d| format!("{}{level}", d.display())));
+    }
     // not downloaded: the Hub's listing and the repo's config say whether it is one of these (a Hub that does not answer is the usual path's to report)
     let hub = hub();
-    let Ok(remote) = hub.list(path, "main") else { return Ok(None) };
-    // (a quantized checkpoint's codes are integers or bytes: a repo the Hub counts none of is not one)
-    if !remote.dtypes.is_empty() && !remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32" | "I8" | "F8_E4M3") && *n > 0) {
-        return Ok(None);
-    }
-    let has = |f: &str| remote.files.iter().any(|e| e.path == f);
-    if !has("config.json") || !remote.files.iter().any(|e| e.path.ends_with(".safetensors")) {
-        return Ok(None);
-    }
-    let Ok(text) = hub.text(path, &remote.commit, "config.json") else { return Ok(None) };
-    let fetch = |f: &str| has(f).then(|| hub.text(path, &remote.commit, f).ok()).flatten();
-    let hf = fetch("hf_quant_config.json");
-    let Ok(config) = json::parse(&text) else { return Ok(None) };
-    if scheme_of(&config, hf.as_deref().and_then(|t| json::parse(t).ok()).as_ref(), path)?.is_none() {
-        return Ok(None);
-    }
+    let Some(it) = on_the_hub(&hub, path)? else { return Ok(None) };
     if plan {
-        let Ok(table) = crate::sizes::Table::from_hub(&hub, &remote) else { return Ok(None) };
-        let tensors: Tensors = table.rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
-        let dir = plan_dir(&text, hf.as_deref(), fetch("generation_config.json").as_deref(), &tensors, path, &cache.join("quantized-plan"), native, log)?;
-        if let Some(made) = dir.as_ref().filter(|_| crate::fp4_held::asked()) {
-            as_released(made, &text, hf.as_deref(), &tensors, None, path, log)?;
-        }
-        return Ok(dir.map(|d| format!("{}{level}", d.display())));
+        return Ok(planned(&hub, &it, path, native, cache, log)?.map(|d| format!("{}{level}", d.display())));
     }
+    let OnTheHub { remote, config: text, .. } = it;
     check(&text, path)?;
     // (the shards in folders a root index names, where it names any, that hold a tensor the description reads, as the download of a release takes
     // them (src/store.rs `folder_shards`): Cosmos3-Edge-FP8's text model in `transformer/`, which `wanted` alone, the files at the top, left out)
@@ -2560,7 +2591,7 @@ fn resolve_in(
     // (the snapshot named by its revision once every file is in, so that a later run, offline too, finds it)
     hub.pin(&remote).map_err(Refusal::from)?;
     if need > 0 {
-        log(&crate::license::line(path, &remote.license, hub.endpoint()));
+        log(&crate::license::line(path, &remote.license, &hub.address()));
     }
     local(&snap, path)
 }

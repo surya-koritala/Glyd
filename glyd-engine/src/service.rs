@@ -3430,7 +3430,7 @@ fn listed(local: &[models::Local], loaded: &[(String, String)], key_of: &dyn Fn(
 /// The license a downloaded model's card states, as the listings give it (`License::json`: `name` null where the card states none); null where no card
 /// of it is here (#243).
 fn local_license(l: &models::Local) -> serde_json::Value {
-    l.license.as_ref().map_or(serde_json::Value::Null, |x| x.json(&l.repo, &crate::hub::endpoint()))
+    l.license.as_ref().map_or(serde_json::Value::Null, |x| x.json(&l.repo, &crate::hub::Address::of_the_environment()))
 }
 
 /// A line of a pull's progress, as Ollama's clients read one: a status, and for a file its digest, its size and the bytes of it that are here.
@@ -3445,11 +3445,12 @@ fn progress_line(status: &str, file: Option<(&crate::hub::Entry, u64)>) -> serde
 }
 
 /// What a pull fetches: the repo (a lossy level's pre-packed repo where the Hub has one, else the model's own, as `glyd pull` takes them), its files and the Hub.
-pub(crate) fn pull_plan(
-    hub_of: &dyn Fn() -> Result<crate::hub::Hub, String>,
+#[allow(clippy::type_complexity)]
+pub(crate) fn pull_plan<S: crate::hub::Answers>(
+    hub_of: &dyn Fn() -> Result<crate::hub::Hub<S>, String>,
     repo: &str,
     level: Option<&str>,
-) -> Result<(crate::hub::Hub, crate::hub::Remote, Vec<crate::hub::Entry>, bool), (u16, String)> {
+) -> Result<(crate::hub::Hub<S>, crate::hub::Remote<S>, Vec<crate::hub::Entry<S>>, bool), (u16, String)> {
     // (a gated model the token cannot reach is refused 403, in words that say how to get access: #243)
     let said = |r: crate::ui::Refusal| {
         let code = match r.code {
@@ -3473,7 +3474,7 @@ pub(crate) fn pull_plan(
         e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
     })?;
     let name = crate::levels::short_name(repo);
-    let c = crate::cli::with_files_found(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo);
+    let c = crate::cli::with_files_of(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo, &|| crate::sizes::Table::of(&hub, &remote));
     // (a family of the dynamic route runs its release as it is; any other is held to what the engine runs, and to bf16 weights, before anything is downloaded)
     if crate::dynamic::split::family_in(&c).is_none() {
         crate::cli::supported_in(&name, &c).map_err(said)?;
@@ -3871,7 +3872,7 @@ impl Server {
         say(progress_line("pulling manifest", None));
         let (hub, remote, wanted, packed) = pull_plan(&*self.admin.store.hub, repo, level)?;
         let hub = hub.stop_on(stop.clone());
-        let license = remote.license.json(&remote.repo, hub.endpoint());
+        let license = remote.license.json(&remote.repo, &hub.address());
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let missing = hub.missing(&remote, &wanted);
         if let Some(shown) = most.filter(|&shown| missing > shown) {
@@ -3895,7 +3896,7 @@ impl Server {
             "license": license, "gated": remote.gated});
         say(line);
         // (the license in one line, as `glyd pull` says it: an Ollama client shows the status)
-        let mut said = progress_line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()), None);
+        let mut said = progress_line(&crate::license::line(&remote.repo, &remote.license, &hub.address()), None);
         said["glyd"] = serde_json::json!({ "license": license });
         say(said);
         let ev = &self.pool.events;
@@ -10457,7 +10458,9 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&cache);
         *mock.about.lock().unwrap() = r#","gated":"auto","cardData":{"license":"other","license_name":"open-model-license"}"#.to_string();
         *mock.closed.lock().unwrap() = true;
-        let (endpoint, at, scan_at) = (hub.endpoint().to_string(), cache.clone(), cache.clone());
+        // (a Hub whose address has a name and a password in it, as a company's own may: no answer, line or event says them)
+        let (endpoint, at, scan_at) = (hub.endpoint().replace("://", "://somebody:their-password@"), cache.clone(), cache.clone());
+        let silent = |b: &str| assert!(!b.contains("their-password") && !b.contains("somebody"), "{b}");
         let store = Store {
             cache: cache.clone(),
             packed: cache.with_extension("packed"),
@@ -10480,8 +10483,10 @@ pub(crate) mod tests {
         assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status");
         // the gate closed to the operator's token (none here): refused 403, saying it is gated and how to get access; streamed, the last line says it
         let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model","stream":false}"#);
+        silent(&b);
         let e: serde_json::Value = serde_json::from_str(&b).unwrap();
         let words = e["error"].as_str().unwrap_or_default().to_string();
+        assert!(words.contains(&format!("{}/org/model", hub.endpoint())), "{words}");
         assert!(c == 403 && words.contains(store::GATED) && words.contains("Accept its terms on its page") && words.contains("glyd login"), "{c} {b}");
         let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model"}"#);
         let last: serde_json::Value = serde_json::from_str(b.lines().last().unwrap_or("{}")).unwrap();
@@ -10492,6 +10497,7 @@ pub(crate) mod tests {
         *mock.closed.lock().unwrap() = false;
         let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model"}"#);
         assert_eq!(c, 200, "{b}");
+        silent(&b);
         let lines: Vec<serde_json::Value> = b.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let card = format!("{}/org/model", hub.endpoint());
         let said = lines.iter().find(|l| l["status"].as_str().is_some_and(|t| t.starts_with("License: "))).unwrap_or_else(|| panic!("{b}"));
@@ -10507,6 +10513,7 @@ pub(crate) mod tests {
             }
         };
         assert_eq!(pulled["license"]["name"], "open-model-license", "{pulled}");
+        silent(&pulled.to_string());
         let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
         assert_eq!(std::fs::read(snap.join("LICENSE")).unwrap(), b"the terms");
         // the listings give it, as the downloaded card states it

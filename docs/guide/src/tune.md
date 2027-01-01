@@ -39,7 +39,8 @@ Speeds within 5% of each other count as the same, and then the longer chat wins.
 ## What it changes
 
 Nothing before you say yes. Then the settings go into the model's own section of [the config file](config.md), where `glyd run`, `glyd serve` and
-the background service read them. Only what the setup needs is written. `glyd tune MODEL --undo` puts back what was there before.
+the background service read them. Only what the setup needs is written. `glyd tune MODEL --undo` puts back what was there before, by any of
+the model's names.
 
 `--yes` takes the best setup without asking, and only where it gives up nothing. `--json` prints every setup with its timings and writes nothing
 unless `--yes` is there too.

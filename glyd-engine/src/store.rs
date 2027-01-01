@@ -4,7 +4,7 @@
 //! renamed into it, so a run that stops leaves nothing half made. The executor's 12-bit KV tables are kept in `kv12/` (src/dynamic/kv12.rs).
 
 use crate::ffi::{err, Error, Result};
-use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::hub::{self, Address, Answers, Entry, Hub, HubError, Remote};
 use crate::pack::Behind;
 use crate::ui::{fmt_time, gb, Bar, Done, Refusal, Ui};
 use crate::weights::Layout;
@@ -72,8 +72,6 @@ fn put_back(dir: &Path) {
 
 // ---- the pieces of a first run, in the order `glyd run` takes them ------------------------------------------------------------------------------------------
 
-const HUB: &str = "https://huggingface.co";
-
 /// A Hub repo id: ORG/NAME, no more.
 pub fn looks_like_repo(model: &str) -> bool {
     let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
@@ -81,12 +79,25 @@ pub fn looks_like_repo(model: &str) -> bool {
     matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if ok(a) && ok(b))
 }
 
-/// The Hub's refusal in words.
-pub fn hub_refusal(model: &str) -> Refusal {
-    Refusal::new(
-        format!("the Hugging Face Hub would not show {model}: the name is wrong, or it is a gated or private model"),
-        format!("Check the name (ORG/NAME, as in google/gemma-4-12B-it). For a gated model, accept its licence at {HUB}/{model}, then run: glyd login   (it takes a token from {HUB}/settings/tokens)"),
-    )
+/// How the Hub at `hub` is given a token that it takes: by a login, or where a variable of the environment has one, which goes before a login, by that.
+fn with_a_token(hub: &Address, whose: &str) -> String {
+    let from = format!("{hub}/settings/tokens");
+    match hub::token_variable() {
+        Some(k) => format!("set {k} to a token{whose}, from {from}   (it goes before the one of glyd login)"),
+        None => format!("run: glyd login   (it takes a token{whose} from {from})"),
+    }
+}
+
+/// The refusal of `hub` to say anything of `model`, in words. Where it does not accept the token that was sent, that is said too: it may be the reason, and with a wrong name it is not.
+pub fn hub_refusal<S: Answers>(hub: &Hub<S>, model: &str) -> Refusal {
+    let at = hub.address();
+    let what = format!("{} would not show {model}: the name is wrong, or it is a gated or private model", at.named());
+    let name = "the name (ORG/NAME, as in google/gemma-4-12B-it)";
+    if hub.has_token() && matches!(hub.whoami(), Err(HubError::Denied(401))) {
+        return Refusal::new(format!("{what}. And it doesn't accept your token"), format!("{}. Then check {name}", hub::another_token()));
+    }
+    let mirror = if at.is_another() { ", and HF_ENDPOINT, the address that is asked in place of huggingface.co" } else { "" };
+    Refusal::new(what, format!("Check {name}{mirror}. For a gated model, accept its licence at {at}/{model}, then {}", with_a_token(&at, "")))
 }
 
 /// The words that say a refusal is of a gated model the token cannot reach (`gated_refusal`): the service answers such a pull 403.
@@ -94,8 +105,8 @@ pub const GATED: &str = "is a gated model on the Hugging Face Hub";
 
 /// A gated model whose files the token here cannot reach, refused in words (#243: the Hub's gate is the one that holds, and Glyd asks nothing of its own):
 /// that the Hub gates it, and how access is had, its terms accepted on its page by an account whose token Glyd then sends (`glyd login`). `gate`: the
-/// Hub's `gated` (`manual`: its authors grant access by hand); `token`: whether a token was sent; `endpoint`: the Hub's address.
-pub fn gated_refusal(model: &str, gate: &str, token: bool, endpoint: &str) -> Refusal {
+/// Hub's `gated` (`manual`: its authors grant access by hand); `token`: whether a token was sent; `hub`: the Hub's address.
+pub fn gated_refusal(model: &str, gate: &str, token: bool, hub: &Address) -> Refusal {
     let what = if token {
         format!("{model} {GATED}, and the Hugging Face token here has no access to it")
     } else {
@@ -105,9 +116,9 @@ pub fn gated_refusal(model: &str, gate: &str, token: bool, endpoint: &str) -> Re
     Refusal::new(
         what,
         format!(
-            "Accept its terms on its page, {}, signed in to the Hub{wait}; then run: glyd login   (with a read token of that account, from {}/settings/tokens)",
-            crate::license::card_url(model, endpoint),
-            endpoint.trim_end_matches('/')
+            "Accept its terms on its page, {}, signed in to the Hub{wait}; then {}",
+            crate::license::card_url(model, hub),
+            with_a_token(hub, " of that account")
         ),
     )
 }
@@ -119,14 +130,14 @@ pub fn is_gated(r: &Refusal) -> bool {
 
 /// Why the Hub refused a file of `model` (`HubError::Denied`): where it says the repo is gated, a gated model's words (`gated_refusal`); else
 /// `hub_refusal`'s. `remote`: the repo as listed, where it was, which says whether it is gated; else the Hub is asked.
-pub fn refused(hub: &Hub, model: &str, remote: Option<&Remote>) -> Refusal {
+pub fn refused<S: Answers>(hub: &Hub<S>, model: &str, remote: Option<&Remote<S>>) -> Refusal {
     let gate = match remote {
         Some(r) => r.gated.clone(),
         None => hub.about(model).ok().and_then(|(g, _)| g),
     };
     match gate {
-        Some(g) => gated_refusal(model, &g, hub.has_token(), hub.endpoint()),
-        None => hub_refusal(model),
+        Some(g) => gated_refusal(model, &g, hub.has_token(), &hub.address()),
+        None => hub_refusal(hub, model),
     }
 }
 
@@ -223,18 +234,18 @@ pub fn hub_plan_at(model: &str, revision: &str, ui: &RefCell<Ui>, exact: bool) -
 }
 
 /// `hub_plan_as` on `hub` (the environment's, or a test's): the repo `model` (a Hub id) listed, the files a download takes, its weights counted by dtype.
-pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+pub fn plan_on<S: Answers>(hub: Hub<S>, model: &str, exact: bool) -> Done<(Hub<S>, Remote<S>, Vec<Entry<S>>)> {
     plan_at(hub, model, "main", exact)
 }
 
 /// `plan_on` of the model as it is at `revision`.
-fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Remote, Vec<Entry>)> {
+fn plan_at<S: Answers>(hub: Hub<S>, model: &str, revision: &str, exact: bool) -> Done<(Hub<S>, Remote<S>, Vec<Entry<S>>)> {
     if !hub::is_revision(revision) {
         return Err(Refusal::new(format!("--revision {revision:?} is no revision of a model"), format!("Give {}", hub::REVISION)));
     }
     let remote = match hub.list(model, revision) {
         Ok(r) => r,
-        Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
+        Err(HubError::Denied(_)) => return Err(hub_refusal(&hub, model)),
         Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix())),
     };
     // (a gated repo lists its files to anyone and gives them to an account with access alone: one the token here cannot reach is refused now, in words,
@@ -276,7 +287,7 @@ fn plan_at(hub: Hub, model: &str, revision: &str, exact: bool) -> Done<(Hub, Rem
 /// model's description reads (its config.json's text, `config`). Cosmos3-Edge's two shards of `transformer/` hold its text model, and its generator's
 /// tensors beside it, which are downloaded with them (a shard is fetched whole); its vision encoder's shard holds the tower alone and is left. A model no
 /// description builder takes (or no config) takes every shard its index names.
-pub fn folder_shards<'a>(remote: &'a Remote, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry>, HubError> {
+pub fn folder_shards<'a, S>(remote: &'a Remote<S>, index: &str, config: Option<&str>) -> std::result::Result<Vec<&'a Entry<S>>, HubError> {
     let named = |c: &str| {
         let v: serde_json::Value = serde_json::from_str(index).ok()?;
         let names = v.get("weight_map")?.as_object()?;
@@ -305,7 +316,7 @@ pub fn hub_plan_packed(repo: &str, level: &str, ui: &RefCell<Ui>) -> Done<Option
 }
 
 /// `hub_plan_packed` on `hub` (the environment's, or a test's).
-pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Remote, Vec<Entry>)>> {
+pub fn packed_plan_on<S: Answers>(hub: Hub<S>, repo: &str, level: &str) -> Done<Option<(Hub<S>, Remote<S>, Vec<Entry<S>>)>> {
     let remote = match hub.list(repo, "main") {
         Ok(r) => r,
         Err(HubError::Denied(_)) => return Ok(None),
@@ -316,7 +327,7 @@ pub fn packed_plan_on(hub: Hub, repo: &str, level: &str) -> Done<Option<(Hub, Re
 }
 
 /// The files to download of a repo whose glyd.json (text, where it has one) is a glyd-v7 save of `level`, else None.
-fn packed_files(remote: &Remote, glyd_json: Option<&str>, level: &str) -> Option<Vec<Entry>> {
+fn packed_files<S: Clone>(remote: &Remote<S>, glyd_json: Option<&str>, level: &str) -> Option<Vec<Entry<S>>> {
     (remote.files.iter().any(|e| e.path == "glyd.json") && glyd_v7_level(glyd_json?).as_deref() == Some(level)).then(|| hub::wanted(remote))
 }
 
@@ -368,7 +379,7 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
             n => format!("; {} of it from packs already on this computer", gb(n)),
         };
         ui.borrow_mut().tell(&format!("Downloaded {name} ({}{copied}).", gb(total)));
-        ui.borrow_mut().tell(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+        ui.borrow_mut().tell(&crate::license::line(&remote.repo, &remote.license, &hub.address()));
     } else {
         ui.borrow_mut().line(&format!("{name} is downloaded already."));
     }
@@ -1248,7 +1259,7 @@ mod tests {
         assert!(is_gated(&r) && r.what == format!("org/model {GATED}, and the Hugging Face token here has no access to it"), "{r}");
         assert!(
             r.fix.starts_with(&format!("Accept its terms on its page, {endpoint}/org/model, signed in to the Hub (its authors grant access by hand"))
-                && r.fix.contains("then run: glyd login"),
+                && r.fix.contains("glyd login"),
             "{r}"
         );
         let r = plan_on(fresh(None), "org/model", false).err().unwrap();
@@ -1261,7 +1272,17 @@ mod tests {
         // a model the Hub does not say is gated: the words as they were (a wrong name, or a private model)
         *m.about.lock().unwrap() = String::new();
         let r = refused(&fresh(None), "org/model", None);
-        assert!(!is_gated(&r) && r.what.contains("would not show org/model"), "{r}");
+        assert!(!is_gated(&r) && r.what.contains("would not show org/model") && !r.what.contains("token"), "{r}");
+        // (this Hub knows no token, and says so: that is said beside the name, as either may be wrong; and that it is no Hugging Face's)
+        assert!(r.what.contains("(HF_ENDPOINT)") && r.fix.contains("HF_ENDPOINT"), "{r}");
+        *m.instead.lock().unwrap() = Some(("401 Unauthorized", "Content-Type: application/json\r\n"));
+        let r = plan_on(fresh(Some("t")), "org/model", false).err().unwrap();
+        assert!(
+            r.what.ends_with("a gated or private model. And it doesn't accept your token")
+                && r.fix.ends_with("Then check the name (ORG/NAME, as in google/gemma-4-12B-it)"),
+            "{r}"
+        );
+        *m.instead.lock().unwrap() = None;
         // the gate open to the token: planned, downloaded with its card and license files, and the line of its license said at the end
         *m.about.lock().unwrap() = r#","gated":"auto","cardData":{"license":"llama3.2"}"#.into();
         *m.closed.lock().unwrap() = false;
@@ -1395,6 +1416,54 @@ mod tests {
     }
 
     /// A glyd-v7 repo is taken whole (its buffers are not weights); the same counts of an unknown 4-bit repo are still refused.
+    /// The address of a Hub may have a name and a password in it, a company's own: it is asked with them, and nothing that is said of it has them.
+    #[test]
+    fn a_password_in_the_hubs_address_is_in_no_word() {
+        let (m, hub, dir) = crate::hub::tests::mock();
+        let endpoint = hub.endpoint().replace("://", "://somebody:their-password@");
+        let at = |endpoint: &str, token: Option<&str>| Hub::new(endpoint, token.map(str::to_string), dir.clone(), 1024, 2);
+        let mut said: Vec<String> = Vec::new();
+        let refuse = |code: &'static str, headers: &'static str| *m.instead.lock().unwrap() = Some((code, headers));
+        for (code, headers) in [
+            ("401 Unauthorized", "Content-Type: application/json\r\n"),
+            ("403 Forbidden", ""),
+            ("404 Not Found", ""),
+            ("503 Service Unavailable", ""),
+            ("302 Found", "Location: http://somebody:their-password@127.0.0.1:1/x\r\n"),
+            ("200 OK", "Content-Type: text/html\r\n"),
+            ("200 OK", "Content-Type: application/json\r\n"),
+        ] {
+            refuse(code, headers);
+            for token in [None, Some("t")] {
+                let hub = || at(&endpoint, token);
+                said.push(plan_on(hub(), "org/model", false).err().unwrap().to_string());
+                said.extend(packed_plan_on(hub(), "glyd/m-wren", "wren").err().map(|r| r.to_string()));
+                said.push(refused(&hub(), "org/model", None).to_string());
+                said.push(hub().list("org/model", "main").unwrap_err().to_string());
+                said.push(hub().text("org/model", "main", "config.json").unwrap_or_else(|e| e.to_string()));
+                said.extend(hub().whoami().err().map(|e| e.to_string()));
+            }
+        }
+        *m.instead.lock().unwrap() = None;
+        // (nobody there)
+        let dead = || at("http://somebody:their-password@127.0.0.1:1", None);
+        said.push(plan_on(dead(), "org/model", false).err().unwrap().to_string());
+        said.push(dead().list("org/model", "main").unwrap_err().to_string());
+        let address = at(&endpoint, None).address();
+        said.push(gated_refusal("org/model", "auto", true, &address).to_string());
+        let license = crate::license::License { id: Some("other".into()), name: None, link: Some("LICENSE".into()) };
+        said.push(crate::license::line("org/model", &license, &address));
+        said.push(license.json("org/model", &address).to_string());
+        assert!(said.len() > 60);
+        for s in &said {
+            assert!(!s.contains("their-password") && !s.contains("somebody"), "{s}");
+        }
+        assert!(said.iter().any(|s| s.contains(&format!("the Hub at {} (HF_ENDPOINT)", hub.endpoint()))), "it is named all the same");
+        // and it is asked by the whole address
+        assert!(at(&endpoint, None).list("org/model", "main").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_pre_packed_repo_is_planned_and_its_buffers_pass() {
         let d = |v: &[(&str, u64)]| v.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>();
@@ -1402,16 +1471,8 @@ mod tests {
         assert!(check_dtypes("glyd/Qwen3.5-9B-linnet", 6_000_000_000, &u8s, true).is_none());
         let q4 = check_dtypes("x-AWQ", 5_700_000_000, &d(&[("I32", 1_100_000_000), ("F16", 600_000_000)]), false).unwrap();
         assert!(q4.what.contains("4-bit"), "{}", q4.what);
-        let e = |p: &str, size| Entry { path: p.to_string(), size, blob: p.to_string(), sha256: None };
-        let remote = |files: Vec<Entry>| Remote {
-            repo: "glyd/m-linnet".into(),
-            revision: "main".into(),
-            commit: "c".repeat(40),
-            files,
-            dtypes: vec![],
-            license: Default::default(),
-            gated: None,
-        };
+        let e = |p: &str, size| Entry::new(p, size);
+        let remote = |files: Vec<Entry>| Remote { repo: "glyd/m-linnet".into(), revision: "main".into(), commit: "c".repeat(40), ..Remote::of_files(files) };
         let files = vec![e("glyd.json", 9), e("config.json", 9), e("model-00001-of-00002.safetensors", 100), e("sub/x.safetensors", 5)];
         let v7 = |level: &str| format!("{{\"format\": \"glyd-v7\", \"layout\": \"i5\", \"level\": \"{level}\"}}");
         let paths = |w: Option<Vec<Entry>>| w.map(|w| w.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
