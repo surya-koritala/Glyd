@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.48.0"
+  version "0.49.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-macos-arm64.tar.gz"
-      sha256 "964b9213289172d41a7022f583b009cce696459b7148c55604297169559a3d40"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-macos-arm64.tar.gz"
+      sha256 "f668eb85cc0801246ee68716f5a8eafa612489f51ef4d6bfa57ea831a2bff3b8"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.48.0.tar.gz"
-      sha256 "f9cdd14cff42a9836f768b588f187810a6d928833bb93fadf3695a1264e0116b"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.49.0.tar.gz"
+      sha256 "5946b81fe3a59d3af9a7a94dc8939f723b2615d3528ecb309850edad3c76db79"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-linux-x86_64.tar.gz"
-      sha256 "6f12d2ff816213c349178f073ca63ebe20f92440d3e1d376bfbfbf8293a01b29"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-linux-x86_64.tar.gz"
+      sha256 "f850139ce7411112f8578dc38277b8a5ff74f0a11b0ac14b8417e205fc18aecf"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.48.0/glyd-v0.48.0-linux-aarch64.tar.gz"
-      sha256 "93fa3dad30a3b937a3bcf79c58c1c95b13e53753c1114f415f59cf0f10c28a49"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-linux-aarch64.tar.gz"
+      sha256 "c62085f509df5251e61c39056f62249c4057fe49aa07ba3dfe2f03abc930e946"
     end
   end
 
