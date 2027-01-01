@@ -313,28 +313,30 @@ const parts: Record<string, () => Promise<void>> = {
     }
     const one = (now.computer = await computer())
     await one.project("full", {})
-    /** How many turns have ended, by the mark that Glyd Code puts in its own store. (What the person sees of it is looked at after that.) */
-    const over = () => {
-      try {
-        const store = new Database(path.join(one.home, ".local", "share", "glyd", "code", "opencode.db"), { readonly: true })
+    /** What Glyd Code's own store says to `question`; it is read again where another program holds it for a moment. Undefined: there is no store yet. */
+    const stored = async (question: string) => {
+      const at = path.join(one.home, ".local", "share", "glyd", "code", "opencode.db")
+      if (!existsSync(at)) return undefined
+      for (const end = Date.now() + 20_000; ; await Bun.sleep(100)) {
+        let store: Database | undefined
         try {
-          return (store.query("select count(*) as many from session_message where type = 'idle'").get() as { many: number }).many
+          store = new Database(at, { readonly: true })
+          return store.query(question).get() as Record<string, unknown> | null
+        } catch (e) {
+          if (Date.now() > end) throw e
         } finally {
-          store.close()
+          store?.close()
         }
-      } catch {
-        return 0
       }
+    }
+    /** How many turns have ended, by the mark that is put there. (What the person sees of it is looked at after that.) */
+    const over = async () => Number((await stored("select count(*) as many from session_message where type = 'idle'"))?.many ?? 0)
+    /** Until one more has ended than `before`. */
+    const ended = async (before: number, seconds: number) => {
+      for (const end = Date.now() + seconds * 1000; Date.now() < end && (await over()) <= before; ) await Bun.sleep(200)
     }
     /** What stands in the place of the last summary, whole. */
-    const inPlace = () => {
-      const store = new Database(path.join(one.home, ".local", "share", "glyd", "code", "opencode.db"), { readonly: true })
-      try {
-        return String(JSON.parse((store.query("select data from session_message where type = 'compaction' order by rowid desc limit 1").get() as { data: string }).data).summary)
-      } finally {
-        store.close()
-      }
-    }
+    const inPlace = async () => String(JSON.parse(String((await stored("select data from session_message where type = 'compaction' order by rowid desc limit 1"))?.data ?? "{}")).summary)
     await holds("a chat that is full is answered each time where the model writes no summary of it, and a line says what was kept", fails, async () => {
       const window = open(one, ["code", SMALL, ...room], "full")
       await ready(window)
@@ -343,9 +345,9 @@ const parts: Record<string, () => Promise<void>> = {
         const from = window.stream.length
         window.type(`\x1b[200~${long(turn)}\x1b[201~`)
         await Bun.sleep(1500)
-        const before = over()
+        const before = await over()
         window.type("\r")
-        for (const end = Date.now() + 180_000; Date.now() < end && over() === before; ) await Bun.sleep(200)
+        await ended(before, 180)
         await Bun.sleep(2500)
         const is = told(window.screen.text())
         must(is.answered && !is.wrong, `question ${turn} ${is.wrong ? `ends with "${is.wrong}"` : "has no answer"}:\n${window.shown()}`)
@@ -353,7 +355,7 @@ const parts: Record<string, () => Promise<void>> = {
       }
       must(lines >= 3, `the chat was too long ${lines} times: this shows nothing\n${window.shown()}`)
       // (what they asked before is kept, in short: the last one stands beside it as it is)
-      const kept = inPlace()
+      const kept = await inPlace()
       const gone = [1, 2, 3, 4].filter((turn) => !kept.includes(`[User]: Question ${turn}.`))
       must(gone.length === 0, `of what they asked is gone: question ${gone.join(", ")}. In the summary's place stands:\n${kept.slice(0, 1500)}`)
       await quits(window)
@@ -372,9 +374,9 @@ const parts: Record<string, () => Promise<void>> = {
       must(lines >= 1, "the chat was never too long: this shows nothing")
     })
     await holds("... and in mini", fails, async () => {
+      const before = await over()
       const window = open(one, ["code", SMALL, ...room, "--", "mini", "--continue", "--prompt", long(10)], "full")
-      const before = over()
-      for (const end = Date.now() + 240_000; Date.now() < end && over() === before; ) await Bun.sleep(200)
+      await ended(before, 240)
       await Bun.sleep(2500)
       // (the chat so far stands over the question)
       const said = window.said()

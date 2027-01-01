@@ -1,4 +1,4 @@
-Summaries: where a chat has become too long and no summary of it is written, the turn goes on and is answered all the same: the last summary and what was said since stand in its place, shortened, without the oldest, and one line in the chat says so, which the model does not read (files/: glyd-line.ts). Where the model is not reached at all, or nothing can be made shorter, the turn fails as before and the chat stays whole; so does a summary asked for by /compact. Glyd's own model is asked for its summary without thinking where that can be chosen, without a call, and with an answer that begins with the first heading; any other provider is asked as OpenCode does. After a reply that was thinking alone the next step has the least thinking also where a summary came between, and three such in a row end the turn in words.
+Summaries: where a chat has become too long and no summary of it is written, the turn goes on and is answered all the same: the last summary and what was said since stand in its place, shortened, without the oldest, and one line in the chat says so, which the model does not read (files/: glyd-line.ts). Where the model is not reached at all, or nothing can be made shorter, the turn fails as before and the chat stays whole; so does a summary asked for by /compact. Glyd's own model is asked for its summary without thinking where that can be chosen, without a call, and with an answer that begins with the first heading; any other provider is asked as OpenCode does. After a reply that was thinking alone the next step has the least thinking also where a summary came between, and three such in a row end the turn in words. After a second one in the same turn the rest of it has the least thinking.
 
 diff --git a/packages/cli/src/run/noninteractive.ts b/packages/cli/src/run/noninteractive.ts
 index 7c99f06c..228a730f 100644
@@ -280,15 +280,15 @@ index dd188a89..cc430f73 100644
  
      case "skill":
 diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
-index 2100c6bf..aa20b4f8 100644
+index 2100c6bf..b55f4910 100644
 --- a/packages/core/src/session/runner/llm.ts
 +++ b/packages/core/src/session/runner/llm.ts
 @@ -115,6 +115,8 @@ const layer = Layer.effect(
        // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
        // that step, which records the next position, before the next handoff can happen.
        let step = at._tag === "Continue" ? at.step : 1
-+      // How many replies in a row were thinking alone. (The history does not have them any more where a summary came between.)
-+      const row = { thoughts: 0 }
++      // How many replies of this turn were thinking alone, in a row and in all. (The history does not have them any more where a summary came between.)
++      const row = { thoughts: 0, all: 0 }
        let entering = true
        // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
        let hooked = false
@@ -305,11 +305,11 @@ index 2100c6bf..aa20b4f8 100644
        step: number,
        interruption: DrainInput["interruption"],
        stopReason: DrainInput["stopReason"],
-+      row: { thoughts: number },
++      row: { thoughts: number; all: number },
      ) {
        const sessionID = first.session.id
        let assistantMessageID = SessionMessage.ID.create()
-@@ -361,11 +364,9 @@ const layer = Layer.effect(
+@@ -361,11 +364,10 @@ const layer = Layer.effect(
          const estimate = current === checked ? checkedEstimate : SessionCompaction.estimatePrompt(current)
          yield* compaction.precompute(Effect.succeed(current), estimate)
          // After a reply that was thinking alone, this one step has the least thinking: with as much again it would end the same way.
@@ -319,12 +319,13 @@ index 2100c6bf..aa20b4f8 100644
 -          ? yield* context.leastThinking(current)
 -          : undefined
 +        const latest = current.messages.findLast((message) => message.type === "user" || message.type === "assistant")
++        // (a model that did so twice in this turn does it again: the rest of the turn has the least thinking)
 +        const less =
-+          onlyThought(latest) || (row.thoughts > 0 && latest?.type !== "user") ? yield* context.leastThinking(current) : undefined
++          onlyThought(latest) || row.all > 1 || (row.thoughts > 0 && latest?.type !== "user") ? yield* context.leastThinking(current) : undefined
          const loaded = less === undefined ? current : { ...current, model: less }
          const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
          const endsTurnTool =
-@@ -475,6 +476,7 @@ const layer = Layer.effect(
+@@ -475,6 +477,7 @@ const layer = Layer.effect(
          retryAttempt = undefined
          const completed = yield* SessionStep.Outcome.$match(outcome, {
            Completed: Effect.fnUntraced(function* (outcome) {
@@ -332,12 +333,13 @@ index 2100c6bf..aa20b4f8 100644
              // The Session is about to go idle, which leaves the background summary time to finish.
              if (!outcome.needsContinuation)
                yield* compaction.precompute(
-@@ -519,7 +521,8 @@ const layer = Layer.effect(
+@@ -519,7 +522,9 @@ const layer = Layer.effect(
              // Replies that were thinking alone are counted apart: they do not use up the continuations of an answer.
              const thoughts = streak.filter(onlyThought).length
              const thought = onlyThought(streak.at(-1))
 -            if (thought && thoughts >= 3) {
 +            row.thoughts = thought ? row.thoughts + 1 : 0
++            if (thought) row.all++
 +            if (thought && Math.max(thoughts, row.thoughts) >= 3) {
                const choice = (yield* context.leastThinking(current)) !== undefined
                return yield* new StepFailedError({
@@ -364,10 +366,10 @@ index 4d6113ca..a4796c6a 100644
      case "skill":
        return [Message.make({ id: message.id, role: "user", content: message.text })]
 diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
-index 08add39e..a58cb47e 100644
+index 08add39e..0419699a 100644
 --- a/packages/core/test/session-runner.test.ts
 +++ b/packages/core/test/session-runner.test.ts
-@@ -4382,29 +4382,286 @@ describe("SessionRunnerLLM", () => {
+@@ -4382,29 +4382,298 @@ describe("SessionRunnerLLM", () => {
      expect(yield* s.context).not.toContainEqual(expect.objectContaining({ type: "compaction" }))
    })
  
@@ -477,6 +479,18 @@ index 08add39e..a58cb47e 100644
 +    yield* s.llm.push(TestLLM.text("And this", "text-next"))
 +    yield* s.runPrompt("Short")
 +    expect((yield* s.messages).find((message) => message.type === "assistant")).toMatchObject({ model: { variant: "high" } })
++  })
++
++  scenario("keeps the least thinking for the rest of a turn in which two replies were thinking alone", function* (s) {
++    yield* choose(s, ["none", "high"])
++    const call = (id: string) => TestLLM.toolCall(id, "echo", { text: "hello" })
++    yield* s.llm.push(thinking(), call("call-1"), thinking(), call("call-2"), call("call-3"), TestLLM.text("Done", "done"))
++    yield* s.runPrompt("Make the change")
++    expect(yield* variants(s.messages)).toEqual(["none", "none", "none", "high", "none", "high"].map((id) => Model.VariantID.make(id)))
++    // (the next question is asked as the person chose)
++    yield* s.llm.push(TestLLM.text("And this", "text-next"))
++    yield* s.runPrompt("Short")
++    expect((yield* variants(s.messages))[0]).toBe(Model.VariantID.make("high"))
 +  })
 +
 +  scenario("ends in words where a model that cannot think less thinks away each reply, also with summaries between", function* (s) {
@@ -669,7 +683,7 @@ index 08add39e..a58cb47e 100644
    })
  
    scenario("forces one compaction and retries after provider context overflow", function* (s) {
-@@ -4846,30 +5103,18 @@ describe("SessionRunnerLLM", () => {
+@@ -4846,30 +5115,18 @@ describe("SessionRunnerLLM", () => {
      expect(s.requests[1]?.maxTokens).toBe(16_000)
    })
  
