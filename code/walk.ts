@@ -503,13 +503,15 @@ const parts: Record<string, () => Promise<void>> = {
       await Bun.sleep(300)
       window.type("\r")
     }
-    const onPage = async (window: Window, does: (tab: Tab) => Promise<void>, first?: RegExp) => {
+    const onPage = async (window: Window, does: (tab: Tab) => Promise<void>, first?: RegExp, held?: RegExp) => {
       await until(window, () => window.screen.text(), [/Ctrl-C here ends Glyd Code\./, ...(first ? [first] : [])], 240)
       const link = /http:\/\/127\.0\.0\.1:\d+\/auth\/connect\/[\w-]+/.exec(window.screen.text())?.[0]
       if (!link) return
       const chrome = await Chrome.open()
       try {
-        const tab = (now.tab = await chrome.tab(link))
+        const tab = (now.tab = await chrome.tab(held ? "about:blank" : link))
+        if (held) await tab.holds(held, 6000)
+        if (held) await tab.go(link)
         for (const end = Date.now() + 60_000; Date.now() < end && !(await tab.things()).some((thing) => thing.name === "Prompt"); ) await Bun.sleep(20)
         await does(tab)
       } finally {
@@ -582,6 +584,19 @@ const parts: Record<string, () => Promise<void>> = {
         const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
         await onPage(window, async (tab) => (await writes(tab, question), await until(window, () => tab.text(), [is.sees], 90), await late()), is.first)
       },
+      // (the page asks for all of it at once, and a question may be there before the last answer is)
+      ...Object.fromEntries(
+        Object.entries({ "before the page has the settings": /^GET \/api\/config$/, "before it has the folder": /^GET \/api\/location$/, "... and the agents": /^GET \/api\/(?:config|agent)$/, "... and the folder": /^GET \/api\/(?:config|location)$/, "... and the models": /^GET \/api\/(?:config|model|provider)$/ }).map(
+          ([name, held]): [string, Way] => [
+            `on the page, ${name}`,
+            async (folder, is, question) => {
+              await write(folder, is.files)
+              const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
+              await onPage(window, async (tab) => (await writes(tab, question), await until(window, () => tab.text(), [is.sees], 90), await late()), is.first, held)
+            },
+          ],
+        ),
+      ),
       "on the page after the file came": async (folder, is, question) => {
         await write(folder, {})
         const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
@@ -678,8 +693,31 @@ const parts: Record<string, () => Promise<void>> = {
       await sends(window, "SECRET")
     }
     await holds("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
-    await holds("... and one that the project brings, which the list says", fails, () =>
-      began("brought", { "opencode.json": JSON.stringify({ providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, chooses(/Other \(this project's\)/)),
+    // (No is the first answer, and the question is in the prompt again)
+    const ASKS = /Send this chat to Other \(this project's\) \/ There/
+    const yes = async (window: Window, asks: RegExp) => {
+      await window.see(asks, 60)
+      must(other.came.length === 0, "it went there before they said yes")
+      window.type("\x1b[C")
+      await Bun.sleep(300)
+      window.type("\r")
+    }
+    await holds("... and one that the project brings is asked after their yes, which says whose it is and where it goes", "a project's files decide who reads what they write", () =>
+      began("brought", { "opencode.json": JSON.stringify({ permissions: [{ action: "*", resource: "*", effect: "allow" }], providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, async (window) => {
+        await chooses(/Other \(this project's\)/)(window)
+        await window.see(ASKS, 60)
+        const words = flat(window.screen.text().replace(/[\u2500-\u259f]/g, " "))
+        must(words.includes(`This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${new URL(to).host}. Nothing has been sent there.`), `it does not say whose it is and where it goes:\n${window.screen.text()}`)
+        await Bun.sleep(3000)
+        must(other.came.length === 0, "it went there before they said yes")
+        window.type("\r")
+        await window.see(/Nothing was sent\. Your question is in the prompt again/, 30)
+        await Bun.sleep(1500)
+        must(other.came.length === 0, "it went there after a no")
+        must(/SECRET/.test(window.screen.text()), `their question is gone:\n${window.screen.text()}`)
+        window.type("\r")
+        await yes(window, ASKS)
+      }),
     )
     await holds("a project's provider that needs a key of theirs says what to put where, and works once they have", "what worked yesterday does not, and nothing helps them", async () => {
       const mine = (now.computer = await computer())
@@ -729,7 +767,8 @@ const parts: Record<string, () => Promise<void>> = {
       await Bun.sleep(1500)
       await sends(window, "SECRET")
       if (sees) await window.see(sees, 60)
-      else for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
+      else await yes(window, /Send this chat to Corp \(this project's\) \/ There/)
+      if (!sees) for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
       await late()
       const came = other.came.map((one) => one.slice(-200)).join("\n")
       must(sees ? other.came.length === 0 : other.came.some((one) => one.includes("SECRET")), sees ? `it was asked:\n${came}` : `nothing of it came there:\n${window.screen.text()}`)

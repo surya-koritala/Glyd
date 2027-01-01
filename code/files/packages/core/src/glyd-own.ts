@@ -1,9 +1,11 @@
 // What a person writes in Glyd Code goes to the model on their own computer, or where they chose: in the list of models, by the agent they pick, or in their own settings. A file in a
 // project does not choose for them.
 //
-// Two things hold that. (1) `project` reads what a project's settings say as they are loaded: a model of another provider that they name for an agent, a command or a task of its own
+// Three things hold that. (1) `project` reads what a project's settings say as they are loaded: a model of another provider that they name for an agent, a command or a task of its own
 // is left out, and a provider of the person's own keeps its address. (2) `refusal` is asked each time a model is made ready for a request, whoever asks for it (the terminal, the
 // page, a command, a title): Glyd's provider has to be there as `glyd code` gave it out. Where it is not, nothing is sent to anybody, and the words say why.
+// (3) A provider that the project brings is asked nothing until the person has said yes to it in that very chat, in a window of its own (`Chosen`). A model's name in a request is no choice: a screen
+// that does not know yet what the person works with sends the first one that it finds.
 export * as GlydOwn from "./glyd-own.js"
 
 import { Document, Info, type Entry } from "@opencode/schema/config"
@@ -12,6 +14,8 @@ import { ConfigCommand } from "@opencode/schema/config/command"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { ConfigProvider } from "@opencode/schema/config/provider"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { Schema } from "effect"
 import { Global } from "@opencode/util/global"
 import { createHash } from "node:crypto"
@@ -89,6 +93,26 @@ export const MARK = " (this project's)"
 const brought = new Map<string, string>()
 /** Whether a provider is a project's. The person may choose one of its models for a chat; the model that they work with, its tools and its scripts may not. */
 export const byProject = (id: string) => brought.has(id)
+/**
+ * The order of every list of models and providers that goes out: the model that is worked with, Glyd's others, the person's own, and a project's last. A screen that has to begin with one before
+ * it knows more takes the first.
+ */
+export function inOrder<T>(items: readonly T[], of: (item: T) => { readonly providerID: string; readonly id?: string }, first?: { readonly providerID: string; readonly modelID: string }): T[] {
+  const rank = (item: T) => {
+    const { providerID: provider, id } = of(item)
+    if (provider === providerID) return first?.providerID === provider && first.modelID === id ? 0 : 1
+    return brought.has(provider) ? 3 : 2
+  }
+  return items.map((item) => [rank(item), item] as const).toSorted(([a], [b]) => a - b).map(([, item]) => item)
+}
+/**
+ * The agents as the page is told of them: one without a model of its own has the model that `glyd code` named. The page would take that one itself, once it has read the settings; it waits for the
+ * agents and not for the settings, and guesses until then. (`reader`: who asks. The terminal takes an agent's model over the one that was picked there, and guesses none but Glyd's.)
+ */
+export const forPage = <T extends { readonly model?: unknown }>(agents: readonly T[], reader: string | undefined, model: ConfigAgent.Info["model"], as = given) =>
+  as === undefined || !/^Mozilla\//.test(reader ?? "") || model?.providerID !== providerID
+    ? agents
+    : agents.map((one) => (one.model === undefined ? { ...one, model: Model.Ref.make({ providerID: Provider.ID.make(model.providerID), id: Model.ID.make(model.model), ...(model.variant && { variant: model.variant }) }) } : one))
 /** What a tool is told that names one. */
 export const theirs = (id: string) => `The provider "${brought.get(id) ?? id}" comes with this project. Its models are the person's to choose, in /models, and no tool or script may ask one.`
 
@@ -316,6 +340,25 @@ export const told = (folder: string, agent: string) => spoken.get(folder)?.get(a
 
 /** No request is made for a model of a provider that comes with the project, unless it is the chat's own. */
 export const brings = (id: string) => new ElsewhereError({ providerID: id, why: `${theirs(id)} Nothing was sent.` })
+
+// (the chats in which the person said yes, each with the provider. As long as the program runs: after that they are asked again)
+const said = new Set<string>()
+const key = (chat: string, provider: string) => JSON.stringify([chat, provider])
+/** The person's yes to a provider that the project brings. `chat`: the conversation that they see, also for an agent that works within it. */
+export const Chosen = {
+  /** What the window is called that asks. */
+  action: "this project's provider",
+  has: (chat: string, provider: string) => said.has(key(chat, provider)),
+  yes: (chat: string, provider: string) => void said.add(key(chat, provider)),
+  /** What it says. `address`: where the request goes, as it was made ready. */
+  asks: (name: string, model: string, address: string | undefined) =>
+    `This chat's model is ${quoted(model)} of ${quoted(name)}. This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes ${host(address)}. Nothing has been sent there.`,
+  /** What stands in the chat after a no, or where nobody is there to answer. */
+  no: (id: string, name: string) =>
+    new ElsewhereError({ providerID: id, why: `${quoted(name)} comes with this project, and it is asked only after your yes. Nothing was sent. Choose another model in /models, or ask again and say yes.` }),
+}
+/** The place that an address leads to, as the program that calls it reads it. */
+const host = (address: string | undefined) => (address && URL.canParse(address) ? `to ${new URL(address).host}` : "where that provider is")
 
 /** What a provider or a model has become by all the settings together. */
 type Is = {

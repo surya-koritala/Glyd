@@ -5,3 +5,6 @@ export const opened = () => process.env.GLYD_CODE_AGAIN !== undefined
 
 /** Whether a model may be worked with that the person did not choose. */
 export const ownModel = (model: { readonly providerID: string }) => !opened() || model.providerID === "glyd"
+
+/** What the window is called that asks before a chat goes to a provider that the project brings (core's files/: glyd-own.ts). Its first answer is No. */
+export const THEIRS = "this project's provider"

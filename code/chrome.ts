@@ -118,6 +118,15 @@ export class Tab {
     const { errorText } = await this.send("Page.navigate", { url })
     if (errorText) throw new Error(`${new URL(url).origin}: ${errorText}`)
   }
+  /** Holds the page's own requests back that `which` finds (`GET /api/config`), each for `ms`, as on a computer that is busy. Said before the page is opened. */
+  async holds(which: RegExp, ms: number) {
+    this.chrome.heard.push((method, params, session) => {
+      if (session !== this.session || method !== "Fetch.requestPaused") return
+      const late = which.test(`${params.request.method} ${new URL(params.request.url).pathname}`) ? ms : 0
+      setTimeout(() => void this.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {}), late)
+    })
+    await this.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] })
+  }
   reload = (all = false) => this.send("Page.reload", { ignoreCache: all })
   /** In front, as the tab is that a person looks at. */
   front = () => this.send("Page.bringToFront")

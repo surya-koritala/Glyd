@@ -63,7 +63,7 @@ const sent = Effect.fnUntraced(function* (entries: readonly Entry[]) {
   const models = yield* Model.Service
   const all: { readonly provider: string; readonly says: string }[] = []
   for (const model of yield* models.available()) {
-    const resolved = yield* resolver.resolveModel(model).pipe(Effect.orElseSucceed(() => undefined))
+    const resolved = yield* resolver.resolveModel(model, undefined, true).pipe(Effect.orElseSucceed(() => undefined))
     if (!resolved) continue
     const http = Layer.succeed(
       HttpClient.HttpClient,
