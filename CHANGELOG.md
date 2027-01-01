@@ -74,6 +74,10 @@ every earlier format.
   anew. No rule of yours or of the project's answers that window, and no is the first answer in the terminal. Without your yes nothing is sent, and `glyd code -- run` sends
   nothing there. Such a provider works with the packages `openai-compatible` and `anthropic-compatible`. One that needs a key of yours, or works with another package, stands in
   your own settings, `~/.config/glyd/code/opencode.json`; where only the project names it, Glyd Code says which key it asks for and shows the lines to put there.
+- `glyd code` opens on a slow or very busy computer too: Glyd Code has up to 50 seconds to get ready, and starts as soon as it is. It had five, and where they were not enough `glyd code`
+  did not open and said that Glyd's model is not in the program's list.
+- On Windows, Glyd Code is put in its place after the download also where a virus scanner looks into the new program at that moment: Glyd waits for it, up to a minute.
+  It could end with "Access is denied", and the next `glyd code` asked for the download again.
 
 ## v0.49.0 — 2026-12-31
 
