@@ -147,7 +147,8 @@ impl Chat {
 /// The status and the body of a request to `port` of this computer.
 fn ask(port: u16, method: &str, path: &str, host: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    // (a model on the processor of a computer that builds beside it takes its time)
+    s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let head =
         format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
     s.write_all((head + body).as_bytes()).unwrap();
