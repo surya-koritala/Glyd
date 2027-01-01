@@ -138,7 +138,7 @@ export class Computer {
       XDG_STATE_HOME: path.join(home, ".local", "state"),
       GLYD_NO_UPDATE_CHECK: "1",
       // (on a computer with a graphics card -1 leaves the walk to the processor)
-      ...(process.env.CUDA_VISIBLE_DEVICES && { CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES }),
+      ...(process.env.CUDA_VISIBLE_DEVICES !== undefined && { CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES }),
       // (nobody's own browser is opened)
       SSH_CONNECTION: "a trial",
       ...more,
