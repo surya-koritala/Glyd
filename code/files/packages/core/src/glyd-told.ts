@@ -6,10 +6,8 @@ import { define } from "@opencode/plugin/effect/plugin"
 import { Effect } from "effect"
 import { homedir } from "node:os"
 import { ConfigMarkdown } from "./config/markdown.js"
+import { GlydLine } from "./glyd-line.js"
 import { Location } from "./location.js"
-
-/** What stands in a notice's metadata, by which `run` and mini know it. */
-export const NOTICE = "glyd"
 
 // (by the folder that the agent works in, then by whose lines they are)
 const lines = new Map<string, Map<string, Map<string, string>>>()
@@ -49,7 +47,7 @@ export const Plugin = define({
         fresh.forEach((line) => said.add(`${sessionID} ${line}`))
         // (a chat that an agent opened for another is nobody's to read)
         if ((yield* ctx.session.get({ sessionID })).parentID) return
-        for (const line of fresh) yield* ctx.session.synthetic({ sessionID, text: line, description: line, metadata: { notice: NOTICE }, resume: false })
+        for (const line of fresh) yield* ctx.session.synthetic({ sessionID, text: line, description: line, metadata: { notice: GlydLine.NOTICE }, resume: false })
       }).pipe(Effect.ignore),
     )
   }),

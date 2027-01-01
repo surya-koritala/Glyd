@@ -6,6 +6,7 @@
 // --servable). No graphics card is needed, and nothing is asked of the network: a server on this computer stands in for the Hugging Face Hub (hub.ts), a folder for the release.
 // --old: a folder with an earlier release's files for this system and its installer (install.sh, install.ps1), from which Glyd is updated.
 // Each check has what a person would see were it not so. Where one fails, OUT has the terminal's screen, all that was written to it, the page's picture and the logs.
+import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
@@ -290,6 +291,133 @@ const parts: Record<string, () => Promise<void>> = {
       await ready(again)
       must((await tokens()) === 49_152 && !/instructions are long/.test(again.said()), `the chat length is ${await tokens()}:\n${again.said().slice(0, 800)}`)
       await quits(again)
+    })
+  },
+
+  /**
+   * A chat that becomes too long again and again, with a model that never writes a summary of it: the small one says its one sentence to that too. Every question is answered, and a line says
+   * what was kept. (The line stands over the answer, and the model's sentence in the summary's place over the line.)
+   */
+  async full() {
+    const LINE = /The model wrote no summary of this chat, which had become too long\. /
+    const fails = "a question that ends with an error and no answer, and each one after it too"
+    const words = ["alpha", "bravo", "delta", "gamma", "kilo", "lima", "metro", "oscar"]
+    const long = (turn: number, many = 5000) => `Question ${turn}. ${Array.from({ length: many }, (_, i) => words[(i * 7 + turn) % words.length]).join(" ")}`
+    const room = ["--context", "32768"]
+    /** What is said to a question: the answer alone, or the line with the answer under it. */
+    const told = (text: string) => {
+      const said = flat(text)
+      const line = said.lastIndexOf("The model wrote no summary of this chat")
+      const answer = said.lastIndexOf(ANSWER)
+      return { line: line >= 0, answered: answer >= 0 && answer > line, wrong: /Error:|cannot be reduced|Compaction (?:summary|produced|generation)/.exec(said)?.[0] }
+    }
+    const one = (now.computer = await computer())
+    await one.project("full", {})
+    /** How many turns have ended, by the mark that Glyd Code puts in its own store. (What the person sees of it is looked at after that.) */
+    const over = () => {
+      try {
+        const store = new Database(path.join(one.home, ".local", "share", "glyd", "code", "opencode.db"), { readonly: true })
+        try {
+          return (store.query("select count(*) as many from session_message where type = 'idle'").get() as { many: number }).many
+        } finally {
+          store.close()
+        }
+      } catch {
+        return 0
+      }
+    }
+    /** What stands in the place of the last summary, whole. */
+    const inPlace = () => {
+      const store = new Database(path.join(one.home, ".local", "share", "glyd", "code", "opencode.db"), { readonly: true })
+      try {
+        return String(JSON.parse((store.query("select data from session_message where type = 'compaction' order by rowid desc limit 1").get() as { data: string }).data).summary)
+      } finally {
+        store.close()
+      }
+    }
+    await holds("a chat that is full is answered each time where the model writes no summary of it, and a line says what was kept", fails, async () => {
+      const window = open(one, ["code", SMALL, ...room], "full")
+      await ready(window)
+      let lines = 0
+      for (let turn = 1; turn <= 6; turn++) {
+        const from = window.stream.length
+        window.type(`\x1b[200~${long(turn)}\x1b[201~`)
+        await Bun.sleep(1500)
+        const before = over()
+        window.type("\r")
+        for (const end = Date.now() + 180_000; Date.now() < end && over() === before; ) await Bun.sleep(200)
+        await Bun.sleep(2500)
+        const is = told(window.screen.text())
+        must(is.answered && !is.wrong, `question ${turn} ${is.wrong ? `ends with "${is.wrong}"` : "has no answer"}:\n${window.shown()}`)
+        if (LINE.test(flat(window.said(from)))) lines++
+      }
+      must(lines >= 3, `the chat was too long ${lines} times: this shows nothing\n${window.shown()}`)
+      // (what they asked before is kept, in short: the last one stands beside it as it is)
+      const kept = inPlace()
+      const gone = [1, 2, 3, 4].filter((turn) => !kept.includes(`[User]: Question ${turn}.`))
+      must(gone.length === 0, `of what they asked is gone: question ${gone.join(", ")}. In the summary's place stands:\n${kept.slice(0, 1500)}`)
+      await quits(window)
+      await nothingLeft(one)
+    })
+    await holds("... and with run, which goes on with the same chat and ends well", fails, async () => {
+      let lines = 0
+      for (const turn of [7, 8, 9]) {
+        const window = open(one, ["code", SMALL, ...room, "--", "run", "--continue", long(turn)], "full")
+        const ended = await window.ends(240)
+        const is = told(window.said())
+        must(ended === 0 && is.answered && !is.wrong, `question ${turn} ended with ${ended}:\n${flat(window.said()).slice(-900)}`)
+        if (is.line) lines++
+        await one.left(20)
+      }
+      must(lines >= 1, "the chat was never too long: this shows nothing")
+    })
+    await holds("... and in mini", fails, async () => {
+      const window = open(one, ["code", SMALL, ...room, "--", "mini", "--continue", "--prompt", long(10)], "full")
+      const before = over()
+      for (const end = Date.now() + 240_000; Date.now() < end && over() === before; ) await Bun.sleep(200)
+      await Bun.sleep(2500)
+      // (the chat so far stands over the question)
+      const said = window.said()
+      const is = told(said.slice(said.lastIndexOf("Question 10.")))
+      must(is.line && is.answered && !is.wrong, `it says:\n${flat(said).slice(-900)}`)
+      window.close()
+      await one.left(20)
+    })
+    await holds("... and on the page", fails, async () => {
+      const window = open(one, ["code", SMALL, ...room, "--web"], "full")
+      await window.see(/Ctrl-C here ends Glyd Code\./, 240)
+      const link = /http:\/\/127\.0\.0\.1:\d+\/auth\/connect\/[\w-]+/.exec(window.screen.text())?.[0]
+      must(link !== undefined, `there is no link:\n${window.shown()}`)
+      const chrome = await Chrome.open()
+      try {
+        const tab = (now.tab = await chrome.tab(link!))
+        let lines = 0
+        for (const turn of [11, 12, 13]) {
+          for (const end = Date.now() + 60_000; Date.now() < end && !(await tab.things()).some((thing) => thing.name === "Prompt"); ) await Bun.sleep(50)
+          const box = (await tab.things()).find((thing) => thing.name === "Prompt")
+          must(box !== undefined, `there is no prompt. The page says: ${flat(await tab.text()).slice(0, 500)}`)
+          await tab.clickAt(box!.x, box!.y)
+          await tab.paste(long(turn))
+          await tab.key("Enter")
+          // (its question stands there, then its answer under it)
+          const answered = async () => {
+            const said = flat(await tab.text())
+            const at = said.lastIndexOf(`Question ${turn}.`)
+            return at >= 0 && told(said.slice(at)).answered
+          }
+          for (const end = Date.now() + 120_000; Date.now() < end && !(await answered()); ) await Bun.sleep(200)
+          await Bun.sleep(2500)
+          const said = flat(await tab.text())
+          must((await answered()) && !told(said).wrong, `question ${turn} has no answer. The page says: …${said.slice(-900)}`)
+          if (LINE.test(said)) lines++
+        }
+        must(lines >= 1, "the chat was never too long: this shows nothing")
+      } finally {
+        now.tab = undefined
+        await chrome.close()
+      }
+      window.close()
+      await one.left(20)
     })
   },
 

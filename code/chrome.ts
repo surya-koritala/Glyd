@@ -212,6 +212,9 @@ export class Tab {
     }
   }
 
+  /** A long text at once, as one that is pasted. */
+  paste = (text: string) => this.send("Input.insertText", { text })
+
   /** A key, with the one that programs of this system use for their commands where `command`. */
   async key(name: string, command = false) {
     const { code, n, text } = KEYS[name]!

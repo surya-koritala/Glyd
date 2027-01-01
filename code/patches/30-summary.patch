@@ -1,0 +1,724 @@
+Summaries: where a chat has become too long and no summary of it is written, the turn goes on and is answered all the same: the last summary and what was said since stand in its place, shortened, without the oldest, and one line in the chat says so, which the model does not read (files/: glyd-line.ts). Where the model is not reached at all, or nothing can be made shorter, the turn fails as before and the chat stays whole; so does a summary asked for by /compact. Glyd's own model is asked for its summary without thinking where that can be chosen, without a call, and with an answer that begins with the first heading; any other provider is asked as OpenCode does. After a reply that was thinking alone the next step has the least thinking also where a summary came between, and three such in a row end the turn in words.
+
+diff --git a/packages/cli/src/run/noninteractive.ts b/packages/cli/src/run/noninteractive.ts
+index 7c99f06c..228a730f 100644
+--- a/packages/cli/src/run/noninteractive.ts
++++ b/packages/cli/src/run/noninteractive.ts
+@@ -183,6 +183,7 @@ export async function runNonInteractivePrompt(input: Input) {
+       // (what was left out of the chat is said before its first question: core's glyd-told.ts)
+       if (event.type === "session.inbox.enqueued" && event.data.item.type === "synthetic" && event.data.item.payload.metadata?.notice === "glyd")
+         UI.println(`glyd code: ${event.data.item.payload.description}`)
++      if (event.type === "session.synthetic" && event.data.metadata?.notice === "glyd") UI.println(`glyd code: ${event.data.description}`)
+       // A busy period that ends before this prompt is delivered leaves the prompt queued for good.
+       if (terminal && !state.promoted && terminal.error) state.failure ??= terminal.error
+       if (terminal && state.promoted) state.outcomes.push(terminal)
+diff --git a/packages/core/src/session/compaction.ts b/packages/core/src/session/compaction.ts
+index 47e32878..e37884f9 100644
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -15,6 +15,7 @@ import type { SessionError } from "@opencode/schema/session-error"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { GlydFull } from "@opencode/util/glyd-full"
+ import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
++import { GlydLine } from "../glyd-line.js"
+ import { Agent } from "../agent.js"
+ import { Bus } from "../bus.js"
+ import { Database } from "../database/database.js"
+@@ -92,10 +93,14 @@ type Result = {
+   readonly text: string
+   readonly native?: SessionMessage.Native
+   readonly metadata?: Record<string, unknown>
++  /** The line for the chat where the model wrote no summary (`unsummarized`). */
++  readonly left?: string
+ }
+ 
+ type Failure = {
+   readonly error: SessionError.Error
++  /** Nothing is put in the summary's place: what has to be in the chat is longer than it, or the model is not reached, and would not answer the person either. */
++  readonly stays?: boolean
+ }
+ 
+ type Prepared = Effect.Success<ReturnType<SessionModelRequest.Interface["compaction"]>>
+@@ -122,6 +127,29 @@ type Precomputed = {
+   readonly fiber: Fiber.Fiber<Result, Failure>
+ }
+ 
++/** What stands in the place of a summary that the model did not write (`unsummarized`) takes at most this share of the budget. */
++const UNSUMMARIZED_SHARE = 0.35
++const UNSUMMARIZED = `## Important Context
++- No summary of the conversation so far could be written. What was said stands here in short, without the oldest part. Look at the files for what you miss here.
++`
++const LAST = "The last summary before that:"
++const SINCE = "What was said since, in short:"
++const OLDEST_LEFT = "[what came before is left out]"
++/** How many characters of each of the person's messages, and of all else, are kept there: the first of these with which it has room. */
++const UNSUMMARIZED_CLIPS = [
++  [2_000, 1_000],
++  [2_000, 300],
++  [1_000, 0],
++  [400, 0],
++] as const
++/** What was said as `SessionRecentText` writes it, each message by itself. */
++const entries = (text: string) => text.split(/\n\n(?=\[(?:User|Assistant|Assistant tool call|Shell|Synthetic context)\]: |\[Skill activated: |\[what came before is left out\])/).map((entry) => entry.trim())
++const THEIRS = /^(?:\[Skill activated: [^]*\n)?\[User\]: /
++/** `text` within so many tokens, without its end. */
++const cut = (text: string, most: number) =>
++  Token.estimate(text) <= most ? text : `${text.slice(0, Math.max(0, Math.floor((text.length * most) / Token.estimate(text)) - 20))}\n[the rest is left out]`
++/** The model is not reached at all. The chat stays whole for when it is. */
++const UNREACHED = new Set(["Network", "Authentication", "QuotaExceeded", "RateLimit", "ProviderConfiguration"])
+ const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
+ /** After each "too long" rejection, the next attempt aims at this share of the first rejected request's size. */
+ const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]
+@@ -305,6 +333,20 @@ export const layer = Layer.effect(
+       return { context: model === context.model ? context : { ...context, model }, cap }
+     })
+ 
++    /**
++     * Glyd's model without its thinking, where that can be chosen (`none` under /variants): a summary needs none, and has the room for itself. The choice of how much it thinks goes with it, which
++     * some templates refuse beside that one.
++     */
++    const unthinking = Effect.fnUntraced(function* (context: SessionContext.Loaded) {
++      const { providerID, id, variant } = context.model.ref
++      const none = Model.VariantID.make("none")
++      if (providerID !== "glyd" || variant === none || !(yield* catalog.get(providerID, id))?.variants.some((one) => one.id === none)) return context
++      const model = yield* models
++        .resolve({ ...context.session, model: Model.Ref.make({ providerID, id, variant: none }) }, catalog.available, { kind: "compaction", agent: Agent.ID.make("compaction") })
++        .pipe(Effect.orElseSucceed(() => context.model))
++      return { ...context, model }
++    })
++
+     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
+       const settings = state.get()
+       const context = trigger.context
+@@ -491,7 +533,8 @@ export const layer = Layer.effect(
+     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
+       const messages = context.messages
+       // A compaction just completed; let the runner rebuild the request from it first.
+-      const last = messages.at(-1)
++      // (the line about a summary that was not written comes after it)
++      const last = messages.findLast((message) => !GlydLine.is(message))
+       if (last?.type === "compaction" && last.status === "completed") return false
+       // An encrypted native window estimates as nothing, so wait for a response to measure it.
+       const measured = messages.findLastIndex((message) => hasMeasuredPrompt(message, context.model.ref))
+@@ -535,8 +578,30 @@ export const layer = Layer.effect(
+       const previous = previousCompaction(messages)
+       const prompt = buildPrompt(previous !== undefined, previous?.summary.includes(LEGACY_HEADING) ?? false)
+       const headings = SUMMARY_TEMPLATE.split("\n").filter((line) => line.startsWith("##"))
++      // Glyd's own server alone is asked in this way; another provider, which the person chose, gets the request as it is without it.
++      let held = context.model.ref.providerID === "glyd"
++      /** The answer begins with the first heading, so that it is a summary: some models go on with the task else, and write a tool call in its place. */
++      const hold = (request: TextRequest): TextRequest => ({
++        ...request,
++        toolChoice: { type: "none" },
++        // (a summary is short: one that has used up this much does not come to its end, and the person waits for it)
++        maxTokens: Math.min(request.maxTokens ?? Number.POSITIVE_INFINITY, Math.max(2_048, Math.floor(inputWindow(context.model.limit) / 8))),
++        http: { ...request.http, body: { ...request.http?.body, structured_outputs: { regex: `${headings[0]}\\n[\\s\\S]*` } } },
++      })
++      const ask = (request: TextRequest) => {
++        const plain = stream(context, request, prepared, background)
++        if (!held) return plain
++        return stream(context, hold(request), prepared, background).pipe(
++          Effect.catch((failure) => {
++            // (a model that cannot be held to a form: the server says so with an error 400, and is asked without)
++            if (!(failure instanceof AIError) || failure.reason._tag !== "InvalidRequest") return Effect.fail(failure)
++            held = false
++            return plain
++          }),
++        )
++      }
+       const filled = (text: string) => text.split("\n").some((line) => headings.includes(line.trim()))
+-      const prepared = yield* prepare(context, messages, budget)
++      const prepared = yield* prepare(yield* unthinking(context), messages, budget)
+       // Size the unchanged request with the number that decided to compact: the last response's count plus an
+       // estimate of what came after it. Characters overstate a conversation whose old reasoning the provider drops.
+       // A hook can still make this request larger than that count; the provider then rejects it and it is resent as
+@@ -552,7 +617,7 @@ export const layer = Layer.effect(
+             context.model.limit,
+             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
+           )
+-          const reply = yield* stream(context, prompted, prepared, background)
++          const reply = yield* ask(prompted)
+           if (filled(reply.text)) return reply
+ 
+           const nudged = fitOutput(
+@@ -560,7 +625,7 @@ export const layer = Layer.effect(
+             context.model.limit,
+             size && { ...size, estimated: size.estimated + Token.estimate(prompt) + Token.estimate(NUDGE) },
+           )
+-          const retry = yield* stream(context, nudged, prepared, background)
++          const retry = yield* ask(nudged)
+           if (filled(retry.text)) return retry
+           return yield* Effect.fail<Failure>({
+             error: {
+@@ -595,12 +660,62 @@ export const layer = Layer.effect(
+           text: trigger.reason === "overflow",
+         },
+         background,
++      ).pipe(
++        // The person asked something, and is answered: with no summary the chat goes on all the same, whatever kept the model from writing one. (One that they asked for by `/compact` fails
++        // as it did, and one that is written ahead is written again when it is needed.)
++        Effect.catch((failure) =>
++          !failure.stays && !background && trigger.reason !== "manual"
++            ? Effect.logWarning("no summary was written: the chat goes on with what was said last", { sessionID: context.session.id, error: failure.error }).pipe(
++                Effect.as(unsummarized(context, messages, prepared.request, keepID, budget)),
++              )
++            : Effect.fail(failure),
++        ),
+       )
+       if (!keepID) return result
+       // A compaction hook may choose its own kept range.
+       return { ...result, metadata: { keepID, ...result.metadata } }
+     })
+ 
++    /**
++     * What stands in a summary's place where the model wrote none, made without asking one: the last summary, and what was said since, the person's own messages before all else. Each is shortened
++     * as far as it takes, then what the model said falls out, and at last the oldest of theirs. However often it happens in a row, it is made of all that was said since the last summary.
++     */
++    const unsummarized = (context: SessionContext.Loaded, messages: ReadonlyArray<SessionMessage.Info>, request: TextRequest, keepID: SessionMessage.ID | undefined, budget: number): Result => {
++      const beside = estimateRequest({ system: request.system, tools: request.tools, messages: [] })
++      // (the question that waits for its answer stays whole, also where it is longer than the part that is kept beside a summary)
++      const newest = messages.findLastIndex(isTaskInput)
++      const fits = newest >= 0 && beside + tailTokens({ ...context, messages }, newest) <= (inputWindow(context.model.limit) || Infinity) * 0.85
++      const from = keepID === undefined ? (fits ? newest : messages.length) : messages.findIndex((message) => message.id === keepID)
++      // (beside what has to be in the chat and the part that is kept as it is, so that it is not full again at once)
++      const tail = from < messages.length ? tailTokens({ ...context, messages }, from) : 0
++      const room = Math.max(Math.floor(budget * 0.1), Math.min(Math.floor(budget * UNSUMMARIZED_SHARE), Math.floor(budget * 0.7) - beside - tail))
++
++      const previous = previousCompaction(messages)
++      const [before, since] = previous?.summary.startsWith(UNSUMMARIZED) ? previous.summary.slice(UNSUMMARIZED.length).split(SINCE, 2) : [previous?.summary, undefined]
++      const last = before ? cut(before.replace(LAST, "").trim(), Math.floor(room * 0.4)) : ""
++      const said = [
++        ...entries(since ?? ""),
++        ...entries(previous ? SessionRecentText.kept(previous) : ""),
++        ...messages.slice(previous ? 1 : 0, from).map(SessionRecentText.messageToText),
++      ].filter((entry) => entry && entry !== OLDEST_LEFT)
++      const left = room - Token.estimate(last)
++      const tokens = (all: readonly string[]) => all.reduce((sum, entry) => sum + Token.estimate(entry) + 1, 0)
++      const shortened = (theirs: number, others: number) => said.map((entry) => clip(entry, THEIRS.test(entry) ? theirs : others)).filter(Boolean)
++      let kept: string[] = []
++      for (const [theirs, others] of UNSUMMARIZED_CLIPS) {
++        kept = shortened(theirs, others)
++        if (tokens(kept) <= left) break
++      }
++      const all = kept.length
++      while (kept.length > 0 && tokens(kept) > left) kept.shift()
++      const rest = kept.length < all ? ", without the oldest" : kept.join("") === said.join("") ? "" : ", and the rest in short"
++      return {
++        text: [UNSUMMARIZED, ...(last ? [LAST, last, ""] : []), ...(kept.length > 0 ? [SINCE, [...(kept.length < all ? [OLDEST_LEFT] : []), ...kept].join("\n\n")] : [])].join("\n"),
++        left: `The model wrote no summary of this chat, which had become too long. ${last ? "The last summary, your" : "Your"} messages and the latest part of the chat are kept${rest}.`,
++        ...(from < messages.length && { metadata: { keepID: messages[from]!.id } }),
++      }
++    }
++
+     /**
+      *   endpoint:  [window]                      →  [U U][item]    the provider picks which messages to keep
+      *   trigger:   [window][compaction_trigger]  →  [item]
+@@ -715,6 +830,7 @@ export const layer = Layer.effect(
+           const holds = (length: number) => needs <= calculateCeiling({ ...limit, context: length, input: length }, undefined)
+           const system = prepared.request.system.map((part) => part.text)
+           return yield* Effect.fail<Failure>({
++            stays: true,
+             error: {
+               type: "compaction.failed",
+               message:
+@@ -762,7 +878,7 @@ export const layer = Layer.effect(
+           hook: prepared.retry,
+           retry: cause.isRetryable,
+         })
+-        if (!decision.retry) return yield* Effect.fail<Failure>({ error })
++        if (!decision.retry) return yield* Effect.fail<Failure>({ error, stays: UNREACHED.has(cause.reason._tag) })
+         yield* Effect.sleep(decision.delay)
+       }
+     })
+@@ -1010,6 +1126,8 @@ export const layer = Layer.effect(
+         },
+         { metadata },
+       )
++      // (as glyd-told.ts says what was left out: every way into Glyd Code shows it)
++      if (outcome.left) yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: outcome.left, description: outcome.left, metadata: { notice: GlydLine.NOTICE } })
+       return { status: "completed" }
+     })
+ 
+@@ -1181,13 +1299,14 @@ const flattenMessage = (message: Message, level: number) => {
+     .join("\n")
+ }
+ 
+-/** `value` cut to `TRANSCRIPT_CLIP` characters from its start and end, never splitting a surrogate pair. */
+-const clip = (value: string) => {
+-  if (value.length <= TRANSCRIPT_CLIP) return value
++/** `value` cut to `most` characters from its start and end, never splitting a surrogate pair. */
++const clip = (value: string, most = TRANSCRIPT_CLIP) => {
++  if (most === 0) return ""
++  if (value.length <= most) return value
+   const chars = Array.from(value)
+-  if (chars.length <= TRANSCRIPT_CLIP) return value
+-  const half = TRANSCRIPT_CLIP / 2
+-  const omitted = chars.length - TRANSCRIPT_CLIP
++  if (chars.length <= most) return value
++  const half = most / 2
++  const omitted = chars.length - most
+   return `${chars.slice(0, half).join("")}\n[… ${omitted} characters omitted …]\n${chars.slice(-half).join("")}`
+ }
+ 
+diff --git a/packages/core/src/session/recent-text.ts b/packages/core/src/session/recent-text.ts
+index dd188a89..cc430f73 100644
+--- a/packages/core/src/session/recent-text.ts
++++ b/packages/core/src/session/recent-text.ts
+@@ -1,5 +1,6 @@
+ export * as SessionRecentText from "./recent-text.js"
+ 
++import { GlydLine } from "../glyd-line.js"
+ import type { SessionMessage } from "./message.js"
+ import type { SessionStored } from "./stored.js"
+ 
+@@ -55,6 +56,7 @@ export const messageToText = (message: SessionMessage.Info | SessionStored.User)
+         .join("\n")
+ 
+     case "synthetic":
++      if (GlydLine.is(message)) return ""
+       return `[Synthetic context]: ${message.text}`
+ 
+     case "skill":
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 2100c6bf..aa20b4f8 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -115,6 +115,8 @@ const layer = Layer.effect(
+       // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
+       // that step, which records the next position, before the next handoff can happen.
+       let step = at._tag === "Continue" ? at.step : 1
++      // How many replies in a row were thinking alone. (The history does not have them any more where a summary came between.)
++      const row = { thoughts: 0 }
+       let entering = true
+       // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
+       let hooked = false
+@@ -272,7 +274,7 @@ const layer = Layer.effect(
+         const next = yield* advanceToStep()
+         if (next._tag !== "Ready") return next
+         hooked = false
+-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
++        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, row)
+         step++
+         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
+         entering = false
+@@ -324,6 +326,7 @@ const layer = Layer.effect(
+       step: number,
+       interruption: DrainInput["interruption"],
+       stopReason: DrainInput["stopReason"],
++      row: { thoughts: number },
+     ) {
+       const sessionID = first.session.id
+       let assistantMessageID = SessionMessage.ID.create()
+@@ -361,11 +364,9 @@ const layer = Layer.effect(
+         const estimate = current === checked ? checkedEstimate : SessionCompaction.estimatePrompt(current)
+         yield* compaction.precompute(Effect.succeed(current), estimate)
+         // After a reply that was thinking alone, this one step has the least thinking: with as much again it would end the same way.
+-        const less = onlyThought(
+-          current.messages.findLast((message) => message.type === "user" || message.type === "assistant"),
+-        )
+-          ? yield* context.leastThinking(current)
+-          : undefined
++        const latest = current.messages.findLast((message) => message.type === "user" || message.type === "assistant")
++        const less =
++          onlyThought(latest) || (row.thoughts > 0 && latest?.type !== "user") ? yield* context.leastThinking(current) : undefined
+         const loaded = less === undefined ? current : { ...current, model: less }
+         const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
+         const endsTurnTool =
+@@ -475,6 +476,7 @@ const layer = Layer.effect(
+         retryAttempt = undefined
+         const completed = yield* SessionStep.Outcome.$match(outcome, {
+           Completed: Effect.fnUntraced(function* (outcome) {
++            row.thoughts = 0
+             // The Session is about to go idle, which leaves the background summary time to finish.
+             if (!outcome.needsContinuation)
+               yield* compaction.precompute(
+@@ -519,7 +521,8 @@ const layer = Layer.effect(
+             // Replies that were thinking alone are counted apart: they do not use up the continuations of an answer.
+             const thoughts = streak.filter(onlyThought).length
+             const thought = onlyThought(streak.at(-1))
+-            if (thought && thoughts >= 3) {
++            row.thoughts = thought ? row.thoughts + 1 : 0
++            if (thought && Math.max(thoughts, row.thoughts) >= 3) {
+               const choice = (yield* context.leastThinking(current)) !== undefined
+               return yield* new StepFailedError({
+                 error: {
+diff --git a/packages/core/src/session/runner/to-llm-message.ts b/packages/core/src/session/runner/to-llm-message.ts
+index 4d6113ca..a4796c6a 100644
+--- a/packages/core/src/session/runner/to-llm-message.ts
++++ b/packages/core/src/session/runner/to-llm-message.ts
+@@ -18,6 +18,7 @@ import path from "path"
+ import { fileURLToPath } from "url"
+ import { Mime } from "../../mime.js"
+ import { SessionMessage } from "../message.js"
++import { GlydLine } from "../../glyd-line.js"
+ import { SessionCompactionBackground } from "../compaction-background.js"
+ import { SessionCompactionSubagents } from "../compaction-subagents.js"
+ import { SessionHistory } from "../history.js"
+@@ -400,6 +401,8 @@ function toLLMMessage(
+         }),
+       ]
+     case "synthetic":
++      // (a line for the person: files/: glyd-line.ts)
++      if (GlydLine.is(message)) return []
+       return [Message.make({ id: message.id, role: "user", content: message.text })]
+     case "skill":
+       return [Message.make({ id: message.id, role: "user", content: message.text })]
+diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
+index 08add39e..a58cb47e 100644
+--- a/packages/core/test/session-runner.test.ts
++++ b/packages/core/test/session-runner.test.ts
+@@ -4382,29 +4382,286 @@ describe("SessionRunnerLLM", () => {
+     expect(yield* s.context).not.toContainEqual(expect.objectContaining({ type: "compaction" }))
+   })
+ 
+-  scenario("stops after required automatic compaction fails", function* (s) {
+-    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-before-failed-compaction", 3_950))
++  for (const [never, summary, tries] of [
++    ["calls a tool each time", () => TestLLM.toolCall("call-summary", "echo", { text: "must not execute" }), 2],
++    ["thinks to the end of its room", () => TestLLM.complete({ reason: "length", usage: { outputTokens: 50 } }, StreamEvent.reasoningDelta({ id: "summary-reasoning", text: "Let me think" })), 1],
++    ["writes something else", () => TestLLM.text("Of course.", "no-summary"), 2],
++    ["is refused the request", () => TestLLM.failAfter(providerRejected({ message: "Unsupported parameter: max_output_tokens" })), 1],
++  ] as const)
++    scenario(`answers every question of a chat that is full again and again, where the model ${never} in place of a summary`, function* (s) {
++      yield* s.llm.push(TestLLM.textWithUsage("Oldest answer", "text-oldest", 100))
++      yield* s.runPrompt("OLDEST QUESTION")
++      yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-earlier", 3_950))
++      yield* s.runPrompt("Earlier question ".repeat(180))
++      s.currentModel = compactModel
++      for (const turn of [1, 2, 3, 4, 5, 6]) {
++        s.requests.length = 0
++        s.executions.length = 0
++        const question = `Exact request ${turn} `.repeat(180)
++        for (let i = 0; i < tries; i++) yield* s.llm.push(summary())
++        yield* s.llm.push(TestLLM.textWithUsage(`Answer ${turn}`, `text-${turn}`, 3_950))
++        yield* s.runPrompt(question)
++
++        // the question is answered in the same turn, by a request that has it whole and fits the chat
++        expect(s.requests).toHaveLength(tries + 1)
++        const asked = JSON.stringify(s.requests.at(-1)!.messages)
++        expect(userTexts(s.requests.at(-1)!).at(-1)).toContain(question.trim())
++        expect(asked).not.toContain("The model wrote no summary")
++        expect(asked.split("No summary of the conversation so far could be written")).toHaveLength(2)
++        // (an automatic summary is due at 3,400 of its 4,000 tokens)
++        expect(asked.length / 4).toBeLessThan(3_400)
++        expect(s.executions).toEqual([])
++        // (this is another provider than Glyd: nothing is asked of it that only Glyd's server knows)
++        expect(s.requests.map((request) => [regex(request), request.toolChoice])).toEqual(s.requests.map(() => [undefined, undefined]))
++        const shown = yield* s.messages
++        expect(shown.find((message) => message.type === "assistant")).toMatchObject({ finish: "stop", content: [{ type: "text", text: `Answer ${turn}` }] })
++        // all that the person asked before is still there, in short, each once, in its order
++        const before = ["OLDEST QUESTION", "Earlier question", ...Array.from({ length: turn - 1 }, (_, i) => `Exact request ${i + 1}`)].map((one) => asked.indexOf(`[User]: ${one}`))
++        expect(before.every((at, i) => at > (before[i - 1] ?? 0))).toBe(true)
++        expect(asked.split("[User]: ")).toHaveLength(turn + 3)
++        // and the chat says so, once for each
++        expect(shown.filter((message) => message.type === "compaction")).toHaveLength(turn)
++        const lines = shown.flatMap((message) => (message.type === "synthetic" ? [message] : []))
++        expect(lines).toHaveLength(turn)
++        expect(lines[0]).toMatchObject({ metadata: { notice: "glyd" } })
++        expect(lines[0]!.description).toMatch(/^The model wrote no summary of this chat, which had become too long\. Your messages and the latest part of the chat are kept/)
++      }
++      // (a summary that is written after that takes the place of all of it)
++      yield* s.llm.push(TestLLM.text("## Objective\n- A real one", "text-summary"), TestLLM.text("Last answer", "text-last"))
++      s.requests.length = 0
++      yield* s.runPrompt("Last request ".repeat(180))
++      expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("- A real one")
++      expect(JSON.stringify(s.requests.at(-1)!.messages)).not.toContain("No summary of the conversation")
++    })
++
++  const onGlyd = (s: Scenario, variants = ["none", "high"], limit: ModelLimit = { context: 4_000, output: 50 }, filled = 3_950) =>
++    Effect.gen(function* () {
++      modelLimits.set("glyd-compact", limit)
++      s.currentModel = languageModel({ id: "glyd-compact", provider: "glyd", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) })
++      yield* choose(s, variants)
++      yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", filled))
++      yield* s.runPrompt("Earlier question ".repeat(180))
++      s.requests.length = 0
++      s.resolvedKinds.length = 0
++    })
++  const regex = (request: TextRequest | undefined) => (request?.http?.body?.["structured_outputs"] as { regex: string } | undefined)?.regex
++
++  scenario("asks Glyd's model for a summary that begins as one, with no call and no thinking", function* (s) {
++    yield* onGlyd(s)
++    yield* s.llm.push(TestLLM.text("## Objective\n- All of it", "text-summary"), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Recent exact request ".repeat(180))
++    expect(s.requests).toHaveLength(2)
++    expect(new RegExp(`^${regex(s.requests[0])}$`).test("## Objective\n- All of it\n\n## Next Move")).toBe(true)
++    expect(new RegExp(`^${regex(s.requests[0])}$`).test("<function=read>")).toBe(false)
++    expect(s.requests[0]!.toolChoice).toEqual({ type: "none" })
++    // (the tools stay, as the prompt before them is read once)
++    expect(s.requests[0]!.tools.length).toBe(s.requests[1]!.tools.length)
++    expect(s.resolvedKinds.filter((kind) => kind === "compaction")).toHaveLength(1)
++    // (the question itself goes out as ever)
++    expect([regex(s.requests[1]), s.requests[1]!.toolChoice]).toEqual([undefined, undefined])
++    expect(JSON.stringify(s.requests[1]!.messages)).toContain("- All of it")
++  })
++
++  scenario("has the least thinking after a reply that was thinking alone, also where a summary comes between", function* (s) {
++    yield* onGlyd(s)
++    // (the reply is so long that the chat counts as full: the summary takes it out of the history)
++    const thoughtAway = () =>
++      TestLLM.complete(
++        { reason: "length", usage: { nonCachedInputTokens: 2_000, outputTokens: 1_950 } },
++        StreamEvent.reasoningStart({ id: "thought" }),
++        StreamEvent.reasoningDelta({ id: "thought", text: "Still thinking" }),
++        StreamEvent.reasoningEnd({ id: "thought" }),
++      )
++    yield* s.llm.push(
++      TestLLM.text("## Objective\n- One", "summary-1"),
++      thoughtAway(),
++      TestLLM.text("## Objective\n- Two", "summary-2"),
++      TestLLM.text("Done", "text-final"),
++    )
++    yield* s.runPrompt("Recent exact request ".repeat(180))
++    expect(s.requests).toHaveLength(4)
++    const answers = (yield* s.messages).flatMap((message) => (message.type === "assistant" ? [message] : []))
++    expect(answers[0]).toMatchObject({ finish: "stop", model: { variant: "none" }, content: [{ type: "text", text: "Done" }] })
++    // (the next question is asked as the person chose)
++    yield* s.llm.push(TestLLM.text("And this", "text-next"))
++    yield* s.runPrompt("Short")
++    expect((yield* s.messages).find((message) => message.type === "assistant")).toMatchObject({ model: { variant: "high" } })
++  })
++
++  scenario("ends in words where a model that cannot think less thinks away each reply, also with summaries between", function* (s) {
++    yield* onGlyd(s, [])
++    yield* s.llm.push(TestLLM.text("## Objective\n- 0", "summary-0"))
++    for (let i = 1; i <= 6; i++)
++      yield* s.llm.push(
++        TestLLM.complete(
++          { reason: "length", usage: { nonCachedInputTokens: 2_000, outputTokens: 1_950 } },
++          StreamEvent.reasoningStart({ id: "thought" }),
++          StreamEvent.reasoningDelta({ id: "thought", text: "Still thinking" }),
++          StreamEvent.reasoningEnd({ id: "thought" }),
++        ),
++        TestLLM.text(`## Objective\n- ${i}`, `summary-${i}`),
++      )
++    expect(yield* s.runPrompt("Recent exact request ".repeat(180)).pipe(Effect.flip)).toMatchObject({
++      error: { type: "output-limit", message: "The model used up its room on thinking. Ask for a smaller step." },
++    })
++    expect(s.requests.length).toBeLessThan(8)
++  })
++
++  scenario("gives Glyd's model an eighth of the chat for a summary", function* (s) {
++    yield* onGlyd(s, ["none"], { context: 32_768, output: 32_000 }, 20_000)
++    yield* s.llm.push(TestLLM.text("## Objective\n- All of it", "text-summary"), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Recent exact request")
++    expect(s.requests.map((request) => request.maxTokens)).toEqual([4_096, expect.any(Number)])
++    expect(s.requests[1]!.maxTokens).toBeGreaterThan(4_096)
++  })
++
++  scenario("asks once more without the form where Glyd's model cannot be held to one", function* (s) {
++    yield* onGlyd(s, [])
++    yield* s.llm.push(
++      TestLLM.failAfter(providerRejected({ message: "constrained decoding is not available for this model" })),
++      TestLLM.text("Of course.", "no-summary"),
++      TestLLM.text("## Objective\n- At the second try", "text-summary"),
++      TestLLM.text("Continued", "text-final"),
++    )
++    yield* s.runPrompt("Recent exact request ".repeat(180))
++    expect(s.requests.map((request) => regex(request) !== undefined)).toEqual([true, false, false, false])
++    expect(s.resolvedKinds).not.toContain("compaction")
++    expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("- At the second try")
++  })
++
++  scenario("goes on without a summary where Glyd's model, held to one, does not come to its end", function* (s) {
++    yield* onGlyd(s)
++    // (one is written ahead as the turn before ends, and one when it is needed)
++    const cut = () => TestLLM.complete({ reason: "length", usage: { outputTokens: 50 } }, StreamEvent.textDelta({ id: "summary", text: "## Objective\n- and on" }))
++    yield* s.llm.push(cut(), cut(), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Recent exact request ".repeat(180))
++    expect(s.requests.map((request) => regex(request) !== undefined)).toEqual([true, true, false])
++    expect(JSON.stringify(s.requests[2]!.messages)).toContain("No summary of the conversation so far could be written")
++  })
++
++  scenario("keeps the last summary where the next one is not written", function* (s) {
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
+     yield* s.runPrompt("Earlier question ".repeat(180))
++    s.currentModel = compactModel
++    yield* s.llm.push(TestLLM.text("## Objective\n- KEEP THIS", "text-summary"), TestLLM.textWithUsage("Continued", "text-2", 3_950))
++    yield* s.runPrompt("Second request ".repeat(180))
++    for (const turn of [1, 2]) {
++      s.requests.length = 0
++      yield* s.llm.push(TestLLM.text("Of course.", "no-summary-1"), TestLLM.text("Here it is.", "no-summary-2"), TestLLM.textWithUsage("Continued", "text-3", 3_950))
++      yield* s.runPrompt(`Request ${turn} `.repeat(180))
++      const asked = JSON.stringify(s.requests.at(-1)!.messages)
++      expect(asked.split("KEEP THIS")).toHaveLength(2)
++      expect(asked.length / 4).toBeLessThan(4_000 - 50)
++    }
++    expect((yield* s.messages).find((message) => message.type === "synthetic")).toMatchObject({ description: expect.stringContaining("The last summary, your messages and the latest part") })
++  })
+ 
++  scenario("is not full again at once beside long instructions", function* (s) {
++    s.systemBaseline = "A long instruction. ".repeat(300)
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
++    yield* s.runPrompt("Earlier question ".repeat(180))
++    yield* s.llm.push(TestLLM.textWithUsage("Another answer", "text-second", 3_950))
++    yield* s.runPrompt("Another question ".repeat(180))
+     s.currentModel = compactModel
++    yield* s.llm.push(TestLLM.text("Of course.", "no-summary-1"), TestLLM.text("Here it is.", "no-summary-2"), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Recent exact request ".repeat(100))
+     s.requests.length = 0
+-    yield* s.llm.push(
+-      TestLLM.failAfter(providerRejected({ message: "Unsupported parameter: max_output_tokens" })),
+-      TestLLM.text("Must not run", "text-after-failed-compaction"),
+-    )
++    yield* s.llm.push(TestLLM.text("Short answer", "text-next"))
++    yield* s.runPrompt("Short")
++    expect(s.requests).toHaveLength(1)
++    expect((yield* s.messages).filter((message) => message.type === "compaction")).toHaveLength(1)
++  })
++
++  scenario("keeps the whole chat where the model is not reached for a summary", function* (s) {
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
++    yield* s.runPrompt("Earlier question ".repeat(180))
++    s.currentModel = compactModel
++    const hooks = yield* PluginHooks.Service
++    const held = yield* hooks.register("session", "retry", (event) => Effect.sync(() => void (event.decision = { retry: false })))
++    yield* s.llm.push(Stream.fail(providerUnavailable()))
+     yield* s.admit("Recent exact request ".repeat(180))
+     expect(yield* Effect.exit(s.resume)).toMatchObject({ _tag: "Failure" })
++    expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "failed" })
++    expect((yield* s.messages).some((message) => message.type === "synthetic")).toBe(false)
++    // (and once it is there again, the summary is of all of it)
++    yield* held.dispose
++    s.requests.length = 0
++    yield* s.llm.push(TestLLM.text("## Objective\n- All of it", "text-summary"), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Again")
++    expect(JSON.stringify(s.requests[0]!.messages)).toContain("Earlier question")
++    expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain("- All of it")
++  })
+ 
+-    expect(s.requests).toHaveLength(1)
+-    expect(s.requests[0]?.maxTokens).toBe(50)
+-    expect(yield* s.context).toContainEqual(
+-      expect.objectContaining({
+-        type: "compaction",
+-        status: "failed",
+-        reason: "auto",
+-        error: expect.objectContaining({ message: "Unsupported parameter: max_output_tokens" }),
+-      }),
++  scenario("says what is too long where nothing can be made shorter", function* (s) {
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
++    yield* s.runPrompt("Earlier question ".repeat(180))
++    s.currentModel = compactModel
++    s.requests.length = 0
++    // (every size is refused as too long)
++    for (let i = 0; i < 6; i++) yield* s.llm.push(TestLLM.failAfter(contextOverflow("prompt too long")))
++    s.systemBaseline = "A long instruction. ".repeat(900)
++    yield* s.admit("Recent exact request ".repeat(180))
++    expect(yield* Effect.exit(s.resume)).toMatchObject({ _tag: "Failure" })
++    // (the words about what is too long are the person's help: another request would end with an error that says less)
++    expect((yield* s.messages).filter((message) => message.type === "compaction")).toMatchObject([{ status: "failed", error: { message: expect.stringContaining("cannot be reduced further") } }])
++    expect((yield* s.messages).some((message) => message.type === "synthetic")).toBe(false)
++  })
++
++  scenario("leaves the oldest messages out where all of them are too many, and says so", function* (s) {
++    for (let i = 1; i <= 40; i++) {
++      yield* s.llm.push(TestLLM.textWithUsage("Answered", `text-${i}`, i < 40 ? 100 : 3_950))
++      yield* s.runPrompt(`Wish number ${i}. ${"And some more words to it. ".repeat(10)}`)
++    }
++    s.currentModel = compactModel
++    s.requests.length = 0
++    yield* s.llm.push(TestLLM.text("Of course.", "no-summary-1"), TestLLM.text("Here it is.", "no-summary-2"), TestLLM.text("Continued", "text-final"))
++    yield* s.runPrompt("Recent exact request ".repeat(100))
++    const asked = JSON.stringify(s.requests.at(-1)!.messages)
++    const kept = Array.from({ length: 40 }, (_, i) => i + 1).filter((i) => asked.includes(`Wish number ${i}.`))
++    expect(kept.length).toBeGreaterThan(5)
++    expect(kept).toEqual(Array.from({ length: kept.length }, (_, i) => 41 - kept.length + i))
++    expect(asked).toContain("[what came before is left out]")
++    expect((yield* s.messages).find((message) => message.type === "synthetic")).toMatchObject({ description: expect.stringContaining("are kept, without the oldest.") })
++  })
++
++  scenario("keeps the question whole that waits for its answer, however long it is", function* (s) {
++    modelLimits.set("roomy", { context: 64_000, output: 500 })
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 50_000))
++    yield* s.runPrompt("Earlier question")
++    s.currentModel = testModel("roomy", { context: 64_000, output: 500 })
++    yield* s.llm.push(TestLLM.text("Of course.", "no-summary-1"), TestLLM.text("Here it is.", "no-summary-2"), TestLLM.text("Continued", "text-final"))
++    // (20,000 tokens: more than the 15,000 that stay beside a summary)
++    const question = `${"a long text to read ".repeat(4_000)}WHAT IS IT ABOUT?`
++    yield* s.runPrompt(question)
++    expect(JSON.stringify(s.requests.at(-1)!.messages)).toContain(question)
++    expect((yield* s.messages).find((message) => message.type === "assistant")).toMatchObject({ content: [{ type: "text", text: "Continued" }] })
++  })
++
++  scenario("tries once a turn where what stays is too long all the same, and answers", function* (s) {
++    s.systemBaseline = "A long instruction. ".repeat(900)
++    yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
++    yield* s.runPrompt("Earlier question ".repeat(180))
++    s.currentModel = compactModel
++    s.requests.length = 0
++    yield* s.llm.push(
++      TestLLM.complete({ reason: "length", usage: { outputTokens: 50 } }, StreamEvent.reasoningDelta({ id: "summary-reasoning", text: "Let me think" })),
++      TestLLM.text("Continued", "text-final"),
++      TestLLM.text("Must not run", "text-again"),
+     )
++    yield* s.runPrompt("Recent exact request")
++    expect(s.requests).toHaveLength(2)
++    expect((yield* s.messages).filter((message) => message.type === "compaction")).toHaveLength(1)
++    expect((yield* s.messages).find((message) => message.type === "assistant")).toMatchObject({ content: [{ type: "text", text: "Continued" }] })
++  })
++
++  scenario("a summary that was asked for by /compact and not written is a failure, as before", function* (s) {
++    yield* s.llm.push(TestLLM.text("Earlier answer", "summary-history"))
++    yield* s.runPrompt("Earlier question")
++    yield* s.llm.push(TestLLM.text("Of course.", "no-summary-1"), TestLLM.text("Here it is.", "no-summary-2"))
++    const compact = yield* s.session.compact({ sessionID })
++    yield* s.resume
++    expect((yield* s.messages).find((message) => message.id === compact.id)).toMatchObject({ status: "failed" })
++    expect((yield* s.messages).some((message) => message.type === "synthetic")).toBe(false)
+   })
+ 
+   scenario("forces one compaction and retries after provider context overflow", function* (s) {
+@@ -4846,30 +5103,18 @@ describe("SessionRunnerLLM", () => {
+     expect(s.requests[1]?.maxTokens).toBe(16_000)
+   })
+ 
+-  scenario("publishes the original overflow when recovery summarization fails", function* (s) {
++  scenario("answers after an overflow where the model is refused the summary", function* (s) {
+     yield* setupOverflowRecovery(s)
+     yield* s.llm.push(
+       TestLLM.failAfter(contextOverflow("prompt too long")),
+       TestLLM.failAfter(providerRejected({ message: "summary unavailable" })),
++      TestLLM.text("Recovered", "text-final"),
+     )
+-    yield* s.admit("Continue")
+-    expect((yield* s.resume.pipe(Effect.flip)).message).toBe("prompt too long")
+-
+-    expect(s.requests).toHaveLength(2)
+-    const context = yield* s.context
+-    expect(context).toContainEqual(
+-      expect.objectContaining({
+-        type: "compaction",
+-        status: "failed",
+-        reason: "auto",
+-        error: { type: "provider.invalid-request", message: "summary unavailable" },
+-      }),
+-    )
+-    expect(context.slice(-3)).toMatchObject([
+-      Expected.user("Continue"),
+-      { type: "compaction", status: "failed", reason: "auto" },
+-      { type: "assistant", finish: "error", error: { message: "prompt too long" } },
+-    ])
++    yield* s.runPrompt("Continue")
++    expect(s.requests).toHaveLength(3)
++    expect(JSON.stringify(s.requests[2]!.messages)).toContain("No summary of the conversation so far could be written")
++    expect(userTexts(s.requests[2]!).at(-1)).toContain("Continue")
++    expect(yield* s.context).toContainEqual(expect.objectContaining({ type: "assistant", finish: "stop" }))
+   })
+ 
+   scenario("interrupts overflow recovery while the summary provider is running", function* (s) {
+diff --git a/packages/tui/src/mini/stream-v2.transport.ts b/packages/tui/src/mini/stream-v2.transport.ts
+index caa502e6..321008a8 100644
+--- a/packages/tui/src/mini/stream-v2.transport.ts
++++ b/packages/tui/src/mini/stream-v2.transport.ts
+@@ -1089,6 +1089,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       input.onSessionTitle?.(event.data.title)
+       return
+     }
++    if (event.type === "session.synthetic" && event.data.metadata?.notice === "glyd") {
++      write([{ kind: "system", source: "system", messageID: messageIDFromEvent(event.id), partID: "glyd:notice", text: event.data.description ?? "", phase: "start" }])
++      return
++    }
+     if (event.type === "session.inbox.enqueued") {
+       // (what was left out of the chat, or works otherwise than a project says: core's glyd-told.ts)
+       if (event.data.item.type === "synthetic" && event.data.item.payload.metadata?.notice === "glyd")
