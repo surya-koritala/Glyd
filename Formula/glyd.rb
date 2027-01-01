@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.49.0"
+  version "0.50.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-macos-arm64.tar.gz"
-      sha256 "f668eb85cc0801246ee68716f5a8eafa612489f51ef4d6bfa57ea831a2bff3b8"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.50.0/glyd-v0.50.0-macos-arm64.tar.gz"
+      sha256 "9b64723f93dcf3800e84619fb348737d02581fa03395f1c9ccad1d06719a1e3e"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.49.0.tar.gz"
-      sha256 "5946b81fe3a59d3af9a7a94dc8939f723b2615d3528ecb309850edad3c76db79"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.50.0.tar.gz"
+      sha256 "6f5cae6529e5f7f10777d1852a1adf060d41badd99943d52bb8f0a3377c611e8"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-linux-x86_64.tar.gz"
-      sha256 "f850139ce7411112f8578dc38277b8a5ff74f0a11b0ac14b8417e205fc18aecf"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.50.0/glyd-v0.50.0-linux-x86_64.tar.gz"
+      sha256 "4e2ceb7562b8b0c3851314447a72dd9ee461cd3ee839c282892e34e8fc928034"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.49.0/glyd-v0.49.0-linux-aarch64.tar.gz"
-      sha256 "c62085f509df5251e61c39056f62249c4057fe49aa07ba3dfe2f03abc930e946"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.50.0/glyd-v0.50.0-linux-aarch64.tar.gz"
+      sha256 "087ed23b21feff9815bdb45fac5379b091bb2911dff218cc61d9d6ba18f0eeeb"
     end
   end
 
