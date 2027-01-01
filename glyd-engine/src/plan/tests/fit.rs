@@ -95,9 +95,14 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     assert_eq!((four.kv, four.need()), (4 * f.kv, f.need() + 3 * f.kv));
     assert!(four.text().contains(" for 8192 tokens for each of 4 users in ") && f.text().contains(" for 8192 tokens in "), "{}", four.text());
     // (what helps is less than what was asked: no context below the shortest one tried, no fewer users than one)
-    assert_eq!(host_advice(None, 1), "a smaller model, more memory");
-    assert_eq!(host_advice(Some(1024), 16), "a smaller model, more memory, fewer users (--users 8)");
-    assert_eq!(host_advice(Some(8192), 1), "a smaller model, more memory, less context (--context 2048)");
+    assert_eq!(host_advice(None, 1, false), "a smaller model, more memory; --host-margin GIB keeps less for the system");
+    assert_eq!(host_advice(Some(1024), 16, false), "a smaller model, more memory, fewer users (--users 8); --host-margin GIB keeps less for the system");
+    assert_eq!(host_advice(Some(8192), 1, false), "a smaller model, more memory, less context (--context 2048); --host-margin GIB keeps less for the system");
+    // (a model's server that a service started is given no flag by anybody: the settings file is the way)
+    assert_eq!(
+        host_advice(Some(8192), 2, true),
+        "a smaller model, more memory, fewer users (glyd config set users 1), less context (glyd config set context 2048); glyd config set host_margin GIB keeps less for the system"
+    );
     // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
     let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);
@@ -262,6 +267,8 @@ fn fit_is_the_plan_run_builds() {
             }
             let d = &m.devices[0];
             let gpu = gpu_of(d, 0);
+            // (what is kept for the system is the machine's own, as `fit` takes it: less on a small one)
+            let _margin = MarginFor::machine(&m, &args(&["fit"])).unwrap();
             for level in row.levels_now(model) {
                 let tag = format!("{model}:{level}");
                 let a = args(&["fit", &tag, "--machine", preset]);
@@ -416,6 +423,7 @@ fn fit_and_run_agree_on_every_preset_and_model() {
         let model = dir.to_str().unwrap();
         for preset in Machine::PRESETS {
             let m = Machine::preset(preset).unwrap();
+            let _margin = MarginFor::machine(&m, &args(&["fit"])).unwrap();
             for level in crate::levels::names_now() {
                 let tag = format!("{model}:{level}");
                 let (fit, run) = (planned(&args(&["fit", &tag, "--machine", preset])), run_decides(model, text, level, &m));

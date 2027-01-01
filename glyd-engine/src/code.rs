@@ -924,6 +924,17 @@ pub(crate) fn listed_as(spec: &service::Spec, manifest: &crate::models::Manifest
     here.iter().map(service::local_id).find(|id| service::spec_of(id, manifest, here).is_ok_and(|s| s.arg == spec.arg))
 }
 
+/// Why a model did not load, in the words of its own server, where `why` is a service's that has them from its log: that a program ended, with which status and on which port, says
+/// nothing to the person who asked for a model. The log's place stands under them.
+fn in_its_own_words(why: &str) -> String {
+    let of = || {
+        let (log, said) = why.split_once(" before it was ready; its log, ")?.1.split_once(":\n")?;
+        let own: Vec<&str> = said.lines().skip_while(|l| !l.starts_with("glyd: ")).collect();
+        (!own.is_empty()).then(|| format!("{}\n  Its log: {log}", own.join("\n").trim_start_matches("glyd: ")))
+    };
+    of().unwrap_or_else(|| why.to_string())
+}
+
 /// The model `name` loaded by the service on `port`, and what it says of itself then. `way`: how it is given a yes to the steps of a load (`the_way`).
 fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop> {
     let moving = Moving::start(&format!("reading {name} into memory"));
@@ -939,7 +950,14 @@ fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop
 fn quietly_loaded(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
     let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
     let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
-    got.map_err(|why| if service::for_memory(&why) { Stop::Room(why, 1) } else { Stop::Why(why) })?;
+    got.map_err(|why| {
+        let said = in_its_own_words(&why);
+        if service::for_memory(&why) {
+            Stop::Room(said, 1)
+        } else {
+            Stop::Why(said)
+        }
+    })?;
     let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER)?;
     match up_of(port, name, &info) {
         Some(up) if up.tools => Ok(up),
@@ -1348,7 +1366,10 @@ fn plan_for(w: &Wanted, model: &str, context: Option<usize>, here: bool, room: O
 /// `glyd serve` of `model` as this command starts it: `word` is the person's own of `GLYD_DEGRADE`.
 fn to_serve(exe: &Path, model: &str, start: Start, word: Option<&str>, log: &Path) -> Command {
     let mut c = Command::new(exe);
-    c.args(serve_words(model, start.context, if start.alone { ALONE } else { USERS })).env("GLYD_SERVICE", "0").env("GLYD_WORKER_LOG", log);
+    c.args(serve_words(model, start.context, if start.alone { ALONE } else { USERS }))
+        .env("GLYD_SERVICE", "0")
+        .env("GLYD_WORKER_LOG", log)
+        .env(service::BY_SETTINGS, "1");
     c.envs(told(start, word).map(|v| ("GLYD_DEGRADE", v)));
     c
 }
@@ -1546,6 +1567,50 @@ fn listed_in(cache: &Path, model: &str, manifest: &crate::models::Manifest) -> O
     service::spec_of(model, manifest, &here).ok().map(|s| listed_as(&s, manifest, &here).unwrap_or_else(|| model.to_string()))
 }
 
+/// The person's settings for `model` (of the file, and the variables) that a plan of it takes; with an empty name those for every model.
+fn settings_of(model: &str) -> Result<Vec<(String, Option<String>)>, Stop> {
+    let env = |k: &str| std::env::var(k).ok();
+    let words = Args::from(["serve", model].iter().filter(|w| !w.is_empty()).map(|w| w.to_string()).collect::<Vec<_>>());
+    let file = crate::config::File::load(&Args::from(["serve".to_string()]), &env)?;
+    Ok(crate::config::resolve_with(&words, file, &env, &crate::config::ident)?.args.flags)
+}
+
+/// Before `model` is downloaded: that it loads on this computer in some way, by the plan `glyd fit` makes of the files' heads. Err: it does not, and what helps, in the plan's words.
+/// Where nothing can be said of it (the Hub does not answer, a family that is not known) the download says why.
+fn loads_here(model: &str) -> Result<(), Stop> {
+    let mut flags = settings_of(model)?;
+    if !flags.iter().any(|(f, _)| f == "users") {
+        // (the least that it is started with: `given_here`)
+        flags.push(("users".to_string(), Some(ALONE.to_string())));
+    }
+    let spec = service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() };
+    let moving = Moving::start(&format!("looking whether {model} runs on this computer"));
+    let says = fit_says(&spec, false, None)?;
+    if !says.as_ref().is_some_and(loads_nowhere) {
+        return Ok(());
+    }
+    let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    c.args(service::Processes::fit_words(&spec).into_iter().filter(|w| w != "--json")).envs([
+        ("GLYD_NO_PROBE", "1"),
+        ("GLYD_SERVICE", "0"),
+        (service::BY_SETTINGS, "1"),
+    ]);
+    let out = c.stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
+    drop(moving);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let own: Vec<&str> = said.lines().skip_while(|l| !l.starts_with("glyd: ") || !l.contains("fit")).collect();
+    let why = match own.is_empty() {
+        true => format!("{model} does not fit this computer (glyd fit {model} says what it needs)"),
+        false => own.join("\n").trim_start_matches("glyd: ").to_string(),
+    };
+    Err(Stop::Room(format!("{why}\n  Nothing was downloaded."), 1))
+}
+
+/// Whether `glyd fit` says that nothing of the model loads here, at no level and with no context.
+fn loads_nowhere(v: &Value) -> bool {
+    v["degrade"]["loads"] == false || v.get("plan").is_some_and(Value::is_null)
+}
+
 /// The name a service has for the model that the person names `model`, which is downloaded first where it is not here. None: a service does not take it by its name
 /// (a variant made with `glyd create`).
 fn fetched(model: &str) -> Result<Option<String>, Stop> {
@@ -1565,6 +1630,9 @@ fn fetched(model: &str) -> Result<Option<String>, Stop> {
     let unnamed = crate::hub::unnamed(&crate::hub::hub_cache(), crate::levels::split_tag(&model).0);
     if here.is_some() && !unnamed {
         return Ok(here);
+    }
+    if here.is_none() {
+        loads_here(&model)?;
     }
     let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
     if sig::asked() {
@@ -2086,6 +2154,9 @@ fn open_browser(link: &str) -> bool {
 
 #[cfg(windows)]
 fn open_browser(link: &str) -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
     Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", link]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
@@ -2216,7 +2287,7 @@ fn ready(
     }
     if model.is_none() {
         // (one of this computer's, or one that the person says yes to)
-        let m = model.insert(which::one(&Wanted { whose: Whose::Agent, context, flags: Vec::new() }, &crate::hub::hub_cache(), note)?);
+        let m = model.insert(which::one(&Wanted { whose: Whose::Agent, context, flags: settings_of("")? }, &crate::hub::hub_cache(), note)?);
         if let Some(up) = through(asker, services, Some(m), note)? {
             return service(up);
         }
@@ -2271,11 +2342,11 @@ fn stopped(whose: Whose, stop: Stop) -> i32 {
     let command = whose.command();
     match stop {
         Stop::Why(why) => {
-            eprintln!("{command}: {why}");
+            eprintln!("{}", crate::ui::wrapped(&format!("{command}: {why}")));
             1
         }
         Stop::Code(why, code) | Stop::Room(why, code) => {
-            eprintln!("{command}: {why}");
+            eprintln!("{}", crate::ui::wrapped(&format!("{command}: {why}")));
             code.max(1)
         }
         Stop::CtrlC => {
@@ -2656,6 +2727,31 @@ mod tests {
 
     fn given(window: usize, key: Option<&'static str>) -> Value {
         settings_here(&Given { name: NAME, base: "http://127.0.0.1:8001", window, images: false, thinks: None, key, room: None })
+    }
+
+    #[test]
+    fn why_a_model_does_not_load_is_said_in_its_servers_words_and_known_before_the_download() {
+        let log = "Plan: none\nglyd: Larger does not fit this computer's memory: it needs 6.5 GiB; 4.7 GiB are free.\n  What helps: a smaller model";
+        let ended = |place: &str, log: &str| {
+            format!("the background service on port 49655 answered 503: the worker for stand/Larger ended (exit status: 3) before it was ready; its log, {place}:\n{log}")
+        };
+        for place in ["/x/y.log", "C:\\Users\\me\\y.log"] {
+            let said = in_its_own_words(&ended(place, log));
+            assert_eq!(
+                said,
+                format!("Larger does not fit this computer's memory: it needs 6.5 GiB; 4.7 GiB are free.\n  What helps: a smaller model\n  Its log: {place}")
+            );
+            assert!(crate::service::for_memory(&said));
+        }
+        // (a server that said nothing of its own, and another refusal, stay as they are)
+        for why in [ended("/x/y.log", "thread main panicked"), "the background service on port 1 answered 404: a/x is not downloaded".to_string()] {
+            assert_eq!(in_its_own_words(&why), why);
+        }
+        let host = |plan: Value| json!({"schema": "glyd-plan/1", "plan": plan, "degrade": null});
+        assert!(loads_nowhere(&host(Value::Null)) && loads_nowhere(&json!({"degrade": {"loads": false, "steps": []}})));
+        assert!(
+            !loads_nowhere(&json!({"level": "wren", "context": 4096, "degrade": null})) && !loads_nowhere(&json!({"degrade": {"loads": true, "steps": []}}))
+        );
     }
 
     #[test]

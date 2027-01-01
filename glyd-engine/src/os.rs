@@ -1,6 +1,33 @@
 //! What differs by system, in one place: positioned reads and writes of a file, /proc/meminfo's text, and Windows' own calls (kernel32) for the
 //! engine's Windows paths (src/mapped.rs, src/ffi.rs). Linux and macOS take what they took before; only Windows takes the rest.
 
+/// How many columns the terminal of the standard error has. None: it is none, or does not say.
+#[cfg(unix)]
+pub(crate) fn columns() -> Option<usize> {
+    // SAFETY: a winsize is four numbers, of which nought is one.
+    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ on the standard error's descriptor, with a winsize to fill.
+    (unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut w as *mut libc::winsize) } == 0).then_some(usize::from(w.ws_col))
+}
+
+#[cfg(windows)]
+pub(crate) fn columns() -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    // (CONSOLE_SCREEN_BUFFER_INFO, eleven numbers of 16 bits: the buffer's size, the cursor, the colours, then the window's left, top, right and bottom)
+    extern "system" {
+        fn GetConsoleScreenBufferInfo(console: *mut std::ffi::c_void, info: *mut [i16; 11]) -> i32;
+    }
+    let mut info = [0i16; 11];
+    // SAFETY: the standard error's handle, and room for the whole of the structure.
+    let there = unsafe { GetConsoleScreenBufferInfo(std::io::stderr().as_raw_handle().cast(), &mut info) } != 0;
+    there.then(|| usize::try_from(i32::from(info[7]) - i32::from(info[5]) + 1).ok()).flatten()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn columns() -> Option<usize> {
+    None
+}
+
 /// Positioned reads and writes: pread and pwrite on Unix (std's), ReadFile and WriteFile at an offset on Windows (`seek_read`, `seek_write`: these
 /// also move the file's cursor, and no file of the engine's is read through its cursor while it is read at offsets).
 #[cfg(unix)]

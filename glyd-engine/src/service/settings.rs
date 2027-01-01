@@ -603,7 +603,7 @@ fn default_words(row: &Row, own: bool, agent: bool) -> String {
         "served_model_name" => "the model's own name".into(),
         "max_loaded" => "as many as fit".into(),
         "host_memory" => "whatever is free".into(),
-        "host_margin" => "6 GiB or more".into(),
+        "host_margin" => row.say(&(crate::plan::margin_of(crate::offload::host_total(), None).div_ceil(1 << 30)).to_string()),
         "media_memory" => "up to 4 GiB".into(),
         "max_connections_per_address" => "a quarter of all connections".into(),
         "allowed_media_domains" => "any public site".into(),

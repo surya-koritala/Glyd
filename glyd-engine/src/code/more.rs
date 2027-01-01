@@ -90,7 +90,7 @@ impl Downloads {
         self.looked().before = before;
         let manifest = crate::models::Manifest::load();
         let room = self.room();
-        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
+        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: super::settings_of("").unwrap_or_default() };
         let why = Mutex::new(None);
         let seen = |fits: &which::Fits, e: &crate::models::Entry| {
             if fits.grade() == 0 {
@@ -187,7 +187,7 @@ impl Downloads {
             Stop::CtrlC => "it was stopped".to_string(),
         };
         let room = self.room();
-        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: Vec::new() };
+        let wanted = which::Wanted { whose: which::Whose::Agent, context: None, flags: super::settings_of("").unwrap_or_default() };
         let fits = match which::one_named(&wanted, &name, room).map_err(words)? {
             Ok(fits) => fits,
             Err(why) => return Err(format!("{name} doesn't run on this computer: {why}")),
