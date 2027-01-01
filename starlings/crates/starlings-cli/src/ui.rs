@@ -693,7 +693,21 @@ mod tests {
         }
         assert!(get("/ui/v1/traces", "").starts_with("HTTP/1.1 401"));
         drop(page);
-        assert!(TcpStream::connect(&address).is_err());
+        // (the port is free now, and another test may have it: whoever answers there does not know
+        // this page's key)
+        let known = TcpStream::connect(&address).is_ok_and(|mut client| {
+            let mut reply = String::new();
+            let wait = Some(std::time::Duration::from_secs(2));
+            client.set_read_timeout(wait).is_ok()
+                && write!(
+                    client,
+                    "GET /ui/v1/state HTTP/1.1\r\nHost: {address}\r\nX-Starlings-UI: {key}\r\n\r\n"
+                )
+                .is_ok()
+                && client.read_to_string(&mut reply).is_ok()
+                && reply.starts_with("HTTP/1.1 200")
+        });
+        assert!(!known);
         assert!(Member::open("0.0.0.0:0".parse().unwrap()).is_err());
     }
 
