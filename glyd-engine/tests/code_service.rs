@@ -171,11 +171,13 @@ impl Home {
     }
 }
 
-/// The processes that serve the model of `home`.
+/// The processes that serve the model of `home`. (Glyd starts them by the path the system has for it, which is another than the build's where target/ is a link to a folder elsewhere.)
 fn servers(home: &Home) -> usize {
     let said = Command::new("/bin/ps").args(["-axww", "-o", "state=,args="]).stdin(Stdio::null()).output().unwrap();
-    let serves = format!("{} serve {} ", env!("CARGO_BIN_EXE_glyd-engine"), home.1);
-    String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.starts_with('Z') && l.contains(&serves)).count()
+    assert!(said.status.success(), "{}", String::from_utf8_lossy(&said.stderr));
+    let built = Path::new(env!("CARGO_BIN_EXE_glyd-engine"));
+    let serves = [built, &built.canonicalize().unwrap()].map(|p| format!("{} serve {} ", p.display(), home.1));
+    String::from_utf8_lossy(&said.stdout).lines().filter(|l| !l.starts_with('Z') && serves.iter().any(|s| l.contains(s))).count()
 }
 
 /// The agent's stand-in, started by the script of `Home`: it asks the address it was given what the files `askN` say, one after another, and writes down how each ended.
