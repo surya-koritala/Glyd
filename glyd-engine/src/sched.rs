@@ -3396,7 +3396,7 @@ impl<B: ModelStep> Sched<B> {
             self.be.host_save(&missing)?;
             self.host_keep();
         } else {
-            let pages = self.pager.lookup_in(root, tokens, upto);
+            let pages = self.pager.lookup_in(root, tokens, &[], upto);
             let mut copied = Ok(());
             for (i, &p) in pages.iter().enumerate().skip(from) {
                 if self.store.contains(keys[i]) {
@@ -4948,7 +4948,7 @@ impl<B: ModelStep> Sched<B> {
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.scope);
             let most = head_of(&s).len() / PAGE;
-            let mut hit = self.pager.lookup_in(root, &s.tokens, most);
+            let mut hit = self.pager.lookup_in(root, &s.tokens, &s.shown, most);
             // (and after them, the blocks the host tier holds of it, copied back where that costs less than their recompute)
             if hit.len() < most && self.host.is_some() {
                 self.copy_back(&s, root, most, &mut hit)?;
@@ -5385,7 +5385,7 @@ impl<B: ModelStep> Sched<B> {
             }
             self.host.as_mut().expect("on").rates.back(b.size() as usize, t.elapsed().as_secs_f64());
             let prev = if k == 0 { root } else { names[k - 1] };
-            self.pager.publish_in(p, prev, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
+            self.pager.publish_in(p, prev, &s.tokens[k * PAGE..(k + 1) * PAGE], (k * PAGE, &s.shown), k == 0, (k + 1) * PAGE > s.prompt);
             pages.push(p);
             loaded += 1;
         }
@@ -5825,7 +5825,7 @@ impl<B: ModelStep> Sched<B> {
         }
         while (s.published + 1) * PAGE <= s.done {
             let k = s.published;
-            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
+            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], (k * PAGE, &s.shown), k == 0, (k + 1) * PAGE > s.prompt);
             s.published += 1;
         }
         self.be.verify(&s.pages[..(s.done / PAGE).min(s.pages.len())])?;
@@ -6011,7 +6011,7 @@ impl<B: ModelStep> Sched<B> {
         let s = &mut self.active[i];
         while (s.published + 1) * PAGE <= s.done {
             let k = s.published;
-            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], k == 0, (k + 1) * PAGE > s.prompt);
+            s.chain = self.pager.publish_in(s.pages[k], s.chain, &s.tokens[k * PAGE..(k + 1) * PAGE], (k * PAGE, &s.shown), k == 0, (k + 1) * PAGE > s.prompt);
             s.published += 1;
         }
         Ok(())
@@ -7832,8 +7832,10 @@ pub(crate) mod tests {
         /// It makes a prompt's log-probabilities in its passes (`ModelStep::score`), and those passes: where each begins and its tokens.
         pub scores: bool,
         pub scored: Vec<(usize, usize)>,
-        /// It takes a prompt's images (`ModelStep::images`); its tokens are its prompt's alone, so what tells two images apart is the cache's scope.
+        /// It takes a prompt's images (`ModelStep::images`); its tokens are its prompt's alone, so what tells two images apart is the names of the cache's blocks. `places`: it says where they lie
+        /// (`seen_places`); else they stand before the first token.
         pub sees: bool,
+        pub places: bool,
         /// Its rows may carry drafts (`ModelStep::rides`), this many rows a step at most, and it repeats what it read (`echo_of`): 0, neither.
         pub rides: usize,
     }
@@ -7951,6 +7953,7 @@ pub(crate) mod tests {
                 scores: false,
                 scored: Vec::new(),
                 sees: false,
+                places: false,
                 rides: 0,
             }
         }
@@ -8029,6 +8032,9 @@ pub(crate) mod tests {
             } else {
                 Err(crate::ffi::Error::of(Kind::Request, "this model reads no images".to_string()))
             }
+        }
+        fn shown(&mut self, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<Vec<Shown>> {
+            Ok(if self.places { seen_places(prompt, images) } else { crate::vision::shown_whole(images).into_iter().collect() })
         }
         fn adapter(&mut self, _slot: i32, k: u32) -> Result<()> {
             if k == crate::lora::UNLOADED || self.gone.contains(&k) {
@@ -13359,8 +13365,11 @@ pub(crate) mod tests {
     /// The token an image's places are in the prompts of these tests.
     const PICTURE: u32 = 4500;
 
-    /// Where `images` lie in `prompt`, as a step says it (`vision::Places::shown`).
+    /// Where `images` lie in `prompt`, as a step says it (`vision::Places::shown`): nowhere in a text, whatever its token ids.
     fn seen_places(prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Vec<Shown> {
+        if images.is_empty() {
+            return Vec::new();
+        }
         let wanted: Vec<(usize, u32)> = images.iter().map(|i| (i.tokens(), PICTURE)).collect();
         let at = crate::vision::places_of(prompt, |t| t == PICTURE, &wanted);
         assert_eq!(at.len(), images.len(), "each image has a place");
@@ -16127,8 +16136,8 @@ pub(crate) mod tests {
         Arc::new(crate::vision::Image::made_up(key, 2, 2 * n))
     }
 
-    /// One request with images run to its end: its reply, and the prompt tokens it found in the cache. The reply is held to what the model says of these very images, whatever was found.
-    fn ask_seen(s: &mut Sched<SlotFake>, prompt: &[u32], images: &[Arc<crate::vision::Image>], scope: u64, adapter: u32) -> (Vec<u32>, usize) {
+    /// One request run to its end: its reply of 8 tokens, and the prompt tokens it found in the cache.
+    fn ask_as<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], images: &[Arc<crate::vision::Image>], scope: u64, adapter: u32) -> (Vec<u32>, usize) {
         let (tx, rx) = channel();
         let cached = Arc::new(AtomicU32::new(0));
         s.submit(Submit {
@@ -16146,9 +16155,14 @@ pub(crate) mod tests {
             images: images.to_vec(),
         });
         run(s);
-        let got = collect(&rx).0;
+        (collect(&rx).0, cached.load(Relaxed) as usize)
+    }
+
+    /// `ask_as` of a model that sees. The reply is held to what the model says of these very images, whatever was found.
+    fn ask_seen(s: &mut Sched<SlotFake>, prompt: &[u32], images: &[Arc<crate::vision::Image>], scope: u64, adapter: u32) -> (Vec<u32>, usize) {
+        let (got, found) = ask_as(s, prompt, images, scope, adapter);
         assert_eq!(got, reference(&as_seen(prompt, 0, &seen_places(prompt, images)), 8), "a reply to other images than its own");
-        (got, cached.load(Relaxed) as usize)
+        (got, found)
     }
 
     /// A model that sees, its finished sequences kept or found by their blocks' names alone (`slots`: how many it has), recurrent (its states kept every 32 tokens and at a prompt's end) or not.
@@ -16230,6 +16244,88 @@ pub(crate) mod tests {
                 assert!(up_to(ask_seen(&mut s, &text, &[], 7, 1).1, before, recurrent), "{what}: a text");
             }
         }
+    }
+
+    /// A prompt that was asked with the images `first` in the scope 7 with adapter 1, and what others find of it: each case its name, images, scope and adapter, the tokens in whole blocks that it has in
+    /// common with it, and the most that any way may find: up to the first token that is not its own.
+    struct Table {
+        prompt: Vec<u32>,
+        first: Vec<Arc<crate::vision::Image>>,
+        cases: Vec<(&'static str, Vec<Arc<crate::vision::Image>>, u64, u32, usize, usize)>,
+    }
+
+    /// The table through one way the cache is kept (`make`), which goes on from every `every`-th token; `between`: as many tokens of another prompt come first, so that it is found by its blocks' names
+    /// alone or, where there is a host tier, in the computer's memory. `sees`: its model reads the images, and its reply is held to them.
+    fn walk<B: ModelStep>(t: &Table, (way, every, sees): (&str, usize, bool), between: usize, make: impl Fn() -> Sched<B>) {
+        for (what, images, scope, adapter, blocks, most) in &t.cases {
+            let mut s = make();
+            let says = |of: &[Arc<crate::vision::Image>]| match sees {
+                true => reference(&as_seen(&t.prompt, 0, &seen_places(&t.prompt, of)), 8),
+                false => reference(&t.prompt, 8),
+            };
+            assert_eq!(ask_as(&mut s, &t.prompt, &t.first, 7, 1), (says(&t.first), 0), "{way}: the first");
+            if between > 0 {
+                ask_as(&mut s, &prompt(9, between), &[], 7, 1);
+            }
+            // (prompts priced at 1,000 tokens a second: a copy back from the computer's memory pays)
+            (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+            let (got, found) = ask_as(&mut s, &t.prompt, images, *scope, *adapter);
+            assert!(found <= *most, "{way}, {what}: {found} tokens found, of which {} are another's", found - most);
+            assert!(found >= blocks / every * every, "{way}, {what}: {found} tokens found of {blocks} in common");
+            assert_eq!(got, says(images), "{way}, {what}: its reply");
+            if s.host.is_some() && *blocks == 48 {
+                assert!(s.store.stats.returned > 0, "{way}, {what}: nothing came from the computer's memory");
+            }
+        }
+    }
+
+    /// Who finds what of another's prompt, the same table through every way the cache is kept: a request that shows something else in an image's place finds the blocks before the one that holds that
+    /// image's first token, and none that holds a token of it or comes after; one of another scope or adapter finds nothing. A new way to keep the cache has its line here. (Images are not saved with a
+    /// conversation nor read by another engine: src/server/kvfile.rs, src/server/apart.rs.)
+    #[test]
+    fn every_way_the_cache_is_kept_tells_prompts_apart() {
+        use crate::vision::{Image, Page};
+        // (one file, a page of four tokens, read by its one route and by the other)
+        let page = |fine: bool| {
+            let p = Page::of_tiles(1, 1, 2, Some(2), false);
+            p.decide(fine).unwrap();
+            Arc::new(Image { page: Some(p), ..Image::made_up(1, 4, 4) })
+        };
+        let (a, b, c) = (page(false), picture(2, 4), picture(3, 4));
+        let first = vec![a.clone(), b.clone()];
+        // (the images' tokens are 20 to 23, in the second block of 16, and 40 to 43, in the third)
+        let t = Table {
+            prompt: [&prompt(1, 20)[..], &[PICTURE; 4], &prompt(2, 16)[..], &[PICTURE; 4], &prompt(3, 20)[..]].concat(),
+            first: first.clone(),
+            cases: vec![
+                ("the same", first.clone(), 7, 1, 48, 63),
+                ("another second image", vec![a.clone(), c.clone()], 7, 1, 32, 40),
+                ("another first image", vec![c, b.clone()], 7, 1, 16, 20),
+                ("the first one read another way", vec![page(true), b.clone()], 7, 1, 16, 20),
+                ("each in the other's place", vec![b, a], 7, 1, 16, 20),
+                ("the same token ids and no image", Vec::new(), 7, 1, 16, 20),
+                ("another scope", first.clone(), 8, 1, 0, 0),
+                ("another adapter", first.clone(), 7, 2, 0, 0),
+                ("no adapter", first, 7, 0, 0, 0),
+            ],
+        };
+        let slots = |n: usize, set: fn(&mut SlotFake)| {
+            let mut f = SlotFake::new(n, 2048, 64);
+            (f.sees, f.keeps, f.adapter_slots) = (true, true, Some(2));
+            set(&mut f);
+            Sched::new(f, n)
+        };
+        let pages = |n: usize| {
+            let mut f = Fake::new(n, 32);
+            (f.sees, f.places, f.adapters) = (true, true, 2);
+            Sched::new(f, 1)
+        };
+        walk(&t, ("slots, a conversation kept in its own", PAGE, true), 0, || slots(3, |_| {}));
+        walk(&t, ("slots, by the blocks' names alone", PAGE, true), 200, || slots(1, |_| {}));
+        walk(&t, ("slots, a recurrent model", 32, true), 0, || slots(3, |f| (f.whole_only, f.marking, f.snap_every) = (true, true, 32)));
+        walk(&t, ("slots, from the computer's memory", PAGE, true), 200, || slots(1, |f| f.name_cap = Some(4)).host_tier(1 << 20));
+        walk(&t, ("shared pages", PAGE, false), 0, || pages(64));
+        walk(&t, ("shared pages, from the computer's memory", PAGE, false), 200, || pages(14).host_tier(1 << 20));
     }
 
     /// A request that begins with too little of a kept sequence does not take its slot: fewer than KEEP_LEAST tokens, or less than half of what is kept. It runs in a slot of

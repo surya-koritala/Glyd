@@ -62,7 +62,7 @@ impl Entry {
 /// has this one name whatever holds its keys and values (this cache's 12-bit pages, the description executor's blocks) and whoever is told of it, so the function is part of
 /// what others read: changing it breaks them. A name says what tokens came before as well as the block's own: two blocks of the same name hold the same keys and values (as
 /// far as two runs of the same tokens do), and a prompt's names are found one after another until the first that is not there, which is the longest start that is held.
-pub fn block_hash(parent: u128, toks: &[u32]) -> u128 {
+fn block_hash(parent: u128, toks: &[u32]) -> u128 {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(parent.to_le_bytes());
@@ -100,6 +100,9 @@ pub struct Shown {
 /// The name of the block that is the tokens `toks` from `at` on: `block_hash`'s, and where it holds tokens of `shown`, with what each of those is: its key, its run
 /// (4 bytes little-endian) and where it begins from the block's first token on (8 bytes little-endian, below 0 where it began before). So a block is told apart from
 /// one with another image in that place, as every block after it is by its parent's name, and those before it are named as if there were none.
+///
+/// The one function that names a block outside this file, and it asks what the tokens show: whatever keeps blocks, in slots, in shared pages or off the GPU, has their names from here or from
+/// `block_names`, which goes through it. A name made of the token ids alone would find another image's keys and values in its place.
 pub fn block_hash_at(parent: u128, at: usize, toks: &[u32], shown: &[Shown]) -> u128 {
     use sha2::{Digest, Sha256};
     let mut here = shown.iter().take_while(|s| s.at < at + toks.len()).filter(|s| s.at + s.n > at).peekable();
@@ -147,6 +150,9 @@ pub fn shown_apart(a: &[Shown], b: &[Shown]) -> usize {
 /// The pages of the cache lent to sequences: a free list, the number of holders of every page, and the full pages of sequences that have ended kept by what their tokens were (a chain of keys), so a
 /// prompt that begins with the same tokens finds them. Of the cached pages no one holds, the oldest is the first taken back, a chain's last page before its first.
 /// A page the cache found lost (void) or heavy (a raw layer-page, held in the scarce second extra memory) is out of the cache and is not kept for a later prompt: it is cleared as soon as no one holds it.
+///
+/// No engine keeps its cache in shared pages today: each has a slot a sequence (`ModelStep::slots`). One that does has its pages' names from `lookup_in` and `publish_in` alone, which ask what the
+/// tokens show (`block_hash_at`), and is a way of its own in `sched::tests::every_way_the_cache_is_kept_tells_prompts_apart`.
 pub struct Pager {
     free: Vec<i32>,
     refs: Vec<u32>,
@@ -207,18 +213,20 @@ impl Pager {
     }
 
     /// The run of cached pages `tokens` begins with (at most `max` of them), each now held by the caller.
+    #[cfg(test)]
     pub fn lookup(&mut self, tokens: &[u32], max: usize) -> Vec<i32> {
-        self.lookup_in(0, tokens, max)
+        self.lookup_in(0, tokens, &[], max)
     }
 
     /// `lookup` among the pages of the scope `from` (a request's `cache_salt`, 0 for none): the key its chains begin with, so a chain of one scope is never found by
-    /// another's tokens (`publish` with `prev` the scope for a sequence's first page).
+    /// another's tokens (`publish` with `prev` the scope for a sequence's first page). `shown`: what the tokens show beside their ids (`block_names`), so that a page of an image's tokens, and every one
+    /// after it, is found by a prompt with that image in that place alone.
     #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
-    pub fn lookup_in(&mut self, from: u128, tokens: &[u32], max: usize) -> Vec<i32> {
+    pub fn lookup_in(&mut self, from: u128, tokens: &[u32], shown: &[Shown], max: usize) -> Vec<i32> {
         let mut out = Vec::new();
         let mut prev = from;
-        for chunk in tokens.chunks_exact(PAGE).take(max) {
-            let key = block_hash(prev, chunk);
+        for (b, chunk) in tokens.chunks_exact(PAGE).enumerate().take(max) {
+            let key = block_hash_at(prev, b * PAGE, chunk, shown);
             let Some(&p) = self.cache.get(&key) else { break };
             match &self.entry[p as usize] {
                 Some(e) if e.prev == prev && e.toks[..] == *chunk => {}
@@ -241,13 +249,14 @@ impl Pager {
     }
 
     /// A page written in full with `toks`, after the pages whose chain ends in `prev`: kept under its key (unless the same tokens are cached on another page, or the page is lost or heavy). Returns the key, for the next page's chain.
+    #[cfg(test)]
     pub fn publish(&mut self, page: i32, prev: u128, toks: &[u32]) -> u128 {
-        self.publish_in(page, prev, toks, false, false)
+        self.publish_in(page, prev, toks, (0, &[]), false, false)
     }
 
-    /// `publish`, saying whether the page is its sequence's first block (`prev` its scope's root: a block spilled from it has no parent) and whether it holds a reply's tokens.
-    pub fn publish_in(&mut self, page: i32, prev: u128, toks: &[u32], first: bool, reply: bool) -> u128 {
-        let key = block_hash(prev, toks);
+    /// `publish`, saying at which token of its sequence the page begins and what that one shows beside its tokens' ids (as `lookup_in` finds it), whether the page is its sequence's first block (`prev` its scope's root: a block spilled from it has no parent) and whether it holds a reply's tokens.
+    pub fn publish_in(&mut self, page: i32, prev: u128, toks: &[u32], (at, shown): (usize, &[Shown]), first: bool, reply: bool) -> u128 {
+        let key = block_hash_at(prev, at, toks, shown);
         if !self.heavy[page as usize] && !self.cache.contains_key(&key) && self.entry[page as usize].is_none() {
             let mut t = [0u32; PAGE];
             t.copy_from_slice(toks);
@@ -383,12 +392,12 @@ mod tests {
         let (a, b) = (g.alloc().unwrap(), g.alloc().unwrap());
         let k = g.publish(a, scope, &toks[..PAGE]);
         g.publish(b, k, &toks[PAGE..]);
-        assert!(g.lookup(&toks, 4).is_empty() && g.lookup_in(7, &toks, 4).is_empty());
-        assert_eq!(g.lookup_in(scope, &toks, 4), vec![a, b]);
+        assert!(g.lookup(&toks, 4).is_empty() && g.lookup_in(7, &toks, &[], 4).is_empty());
+        assert_eq!(g.lookup_in(scope, &toks, &[], 4), vec![a, b]);
         // the same tokens with no scope: pages of their own
         let c = g.alloc().unwrap();
         g.publish(c, 0, &toks[..PAGE]);
-        assert_eq!((g.lookup(&toks, 4), g.lookup_in(scope, &toks, 1)), (vec![c], vec![a]));
+        assert_eq!((g.lookup(&toks, 4), g.lookup_in(scope, &toks, &[], 1)), (vec![c], vec![a]));
     }
 
     /// The pages lent out, kept and taken back: a run of cached pages is found by the tokens it was written for, shared pages go back when their last holder does, and the oldest idle page is taken first, a chain's end before its start.
