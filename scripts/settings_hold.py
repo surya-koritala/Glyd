@@ -243,7 +243,9 @@ class Computer:
         while more:
             more = {pid for pid, parent, _ in all_of_them if parent in ours} - ours
             ours |= more
-        servers = [args.split() for pid, _, args in all_of_them if pid in ours and args.startswith(self.glyd + " serve ")]
+        # (a service starts it by the program's own path, which is another than the one given here where a folder of it is a link)
+        names = {self.glyd, os.path.realpath(self.glyd)}
+        servers = [args.split() for pid, _, args in all_of_them if pid in ours and any(args.startswith(name + " serve ") for name in names)]
         assert len(servers) == 1, f"one server of the model was looked for, and there are {len(servers)}: {servers}"
         return servers[0]
 
