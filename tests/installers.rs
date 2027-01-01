@@ -392,15 +392,14 @@ fn install_sh_names_no_gpu_library() {
 }
 
 /// The end of install.sh for a GPU (`ended`), run by sh with a glyd of the test's own: doctor's short form where the release has one, all of doctor where it has
-/// not; then the command to type, `glyd run` only where a GPU answered and nothing is missing (the audit of 2026-12-10: with `--engine=gpu` and no GPU it was
-/// `glyd run granite4.2:3b` all the same). The PATH line comes last, right before that command, and only where typing glyd does not reach the one installed.
+/// not; then one sentence that names no model and holds for every computer. Where typing glyd does not reach the one installed it says what does.
 #[cfg(unix)]
 #[test]
-fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
+fn install_sh_ends_on_what_doctor_finds_in_short_and_one_sentence() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
     assert!(install.contains("\n    ended\n"), "main ends an install for a GPU by `ended`");
-    let funcs = ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "next_is", "ended"].map(|n| sh_function(&install, n)).concat();
+    let funcs = ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "type_glyd", "ended"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-end-{}", std::process::id()));
     let (bin, other) = (dir.join("bin"), dir.join("other"));
     let program = |d: &Path, text: &str| {
@@ -413,50 +412,54 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
         "#!/bin/sh\ncase \"$1 ${2:-}\" in\n  'help doctor') echo \"Usage: glyd doctor $FORMS\" ;;\n  *) echo \"asked: $*\"; exit $MISSING ;;\nesac\n",
     );
     program(&other, "#!/bin/sh\n");
-    let run = |found: &str, path: &str, shell: &str, forms: &str, missing: &str| {
+    let run = |found: &str, path: &str, shell: &str, forms: &str, missing: &str, no_path: &str| {
         let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\nwarn() { printf 'warn: %s\\n' \"$*\"; }\nos=Linux DRIVER_MIN=580\n";
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{head}{funcs}\ncheck_first\nended"))
             .env("PATH", format!("{path}/usr/bin:/bin"))
             .envs([("bin", bin.to_str().unwrap()), ("found", found), ("SHELL", shell), ("FORMS", forms), ("MISSING", missing)])
-            .envs([("HOME", dir.to_str().unwrap()), ("GLYD_NO_PATH", "1")])
+            .envs([("HOME", dir.to_str().unwrap()), ("GLYD_NO_PATH", no_path)])
             .output()
             .expect("sh runs");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let (here, export) = (format!("{}:", bin.display()), format!("export PATH=\"{}:$PATH\"", bin.display()));
-    let gpu = "NVIDIA L4|580.1|8.9";
+    let here = format!("{}:", bin.display());
+    let (gpu, glyd) = ("NVIDIA L4|580.1|8.9", bin.join("glyd").display().to_string());
 
-    let all_well = run(gpu, &here, "/bin/bash", "[--short]", "0");
-    assert!(
-        all_well.starts_with("==> This computer (glyd doctor says all of it):\nasked: doctor --short\n==> Next:\n\n    glyd run granite4.2:3b\n\n"),
-        "{all_well}"
-    );
-    assert!(!all_well.contains("PATH") && !all_well.contains("warn"), "{all_well}");
+    let all_well = run(gpu, &here, "/bin/bash", "[--short]", "0", "1");
+    assert_eq!(all_well, "==> This computer (glyd doctor says all of it):\nasked: doctor --short\n==> Type glyd to start.\n");
     // (a release from before the short form: all of doctor)
-    assert!(run(gpu, &here, "/bin/bash", "", "0").starts_with("==> This computer:\nasked: doctor\n==> Next:\n"));
+    assert_eq!(run(gpu, &here, "/bin/bash", "", "0", "1"), "==> This computer:\nasked: doctor\n==> Type glyd to start.\n");
 
-    // (the folder is not on PATH: the two lines work as they are copied, and what every new terminal needs is for the user's own shell)
-    let copied = format!("==> Next:\n\n    {export}\n    glyd run granite4.2:3b\n\n");
-    let bash = run(gpu, "", "/usr/bin/bash", "[--short]", "0");
-    assert!(bash.contains(&copied) && bash.ends_with(&format!("\n    echo '{export}' >> ~/.bashrc\n")), "{bash}");
-    assert!(run(gpu, "", "/bin/zsh", "[--short]", "0").ends_with(">> ~/.zshrc\n"));
-    let unknown = run(gpu, "", "", "[--short]", "0");
-    assert!(unknown.contains(&copied) && unknown.ends_with("startup file (~/.bashrc for bash, ~/.zshrc for zsh).\n"), "{unknown}");
-    // (another glyd comes first: said, and the same two lines)
-    let second = run(gpu, &format!("{}:{here}", other.display()), "/bin/bash", "[--short]", "0");
-    assert!(second.starts_with("warn: another glyd comes first on your PATH: ") && second.contains(&copied), "{second}");
+    // (the folder is not on PATH, and the startup file is left as it is or is another shell's: the whole path)
+    let whole = format!("==> Type {glyd} to start.\n");
+    for (shell, no_path) in [("/usr/bin/bash", "1"), ("", "")] {
+        let said = run(gpu, "", shell, "[--short]", "0", no_path);
+        assert!(said.ends_with(&whole), "{said}");
+    }
+    // (another glyd comes first: said, and the same)
+    let second = run(gpu, &format!("{}:{here}", other.display()), "/bin/bash", "[--short]", "0", "1");
+    assert!(second.starts_with("warn: another glyd comes first on your PATH: ") && second.ends_with(&whole), "{second}");
+    // (a new terminal finds it by the line that the installer writes, and this one by the path)
+    let new = run(gpu, "", "/bin/bash", "[--short]", "0", "");
+    assert!(new.ends_with(&format!("==> Open a new terminal and type glyd to start. (In this one: {glyd})\n")), "{new}");
 
-    // (something is missing: glyd doctor again, once it is mended; no GPU answered: the driver, and no `glyd run` as if there were one)
-    let missing = run(gpu, &here, "/bin/bash", "[--short]", "1");
-    assert!(missing.contains("\n    glyd doctor\n") && missing.contains("fix: line above") && !missing.contains("glyd run"), "{missing}");
-    let none = run("", &here, "/bin/bash", "[--short]", "0");
-    assert!(
-        none.contains("==> No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend") && none.contains("sudo apt install nvidia-driver-580")
-    );
-    assert!(none.contains("==> Next:\n\n    glyd fit granite4.2:3b\n") && !none.contains("    glyd run"), "{none}");
+    // (something is missing: its fixes come first; no GPU answered: the driver)
+    let missing = run(gpu, &here, "/bin/bash", "[--short]", "1", "1");
+    assert!(missing.ends_with("==> Something is missing: do what each fix: line above says first.\n==> Type glyd to start.\n"), "{missing}");
+    let none = run("", &here, "/bin/bash", "[--short]", "0", "1");
+    assert!(none.contains("==> No NVIDIA GPU answered here (nvidia-smi), so Glyd uses the CPU backend") && none.contains("sudo apt install nvidia-driver-580"));
+    assert!(none.ends_with("==> Type glyd to start.\n"), "{none}");
+    // (with options of the command's own)
+    let words = |args: &str| {
+        let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\n";
+        let text = format!("{head}{}{}type_glyd {args}", sh_function(&install, "glyd_reached"), sh_function(&install, "type_glyd"));
+        let out = std::process::Command::new("/bin/sh").args(["-c", &text]).env("PATH", format!("{here}/usr/bin:/bin")).env("bin", &bin).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(words("' again' 'run --device cpu'"), "==> Type glyd run --device cpu to start again.\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -554,19 +557,25 @@ fn install_sh_uninstall_takes_out_empty_folders_alone() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Both installers go on with `glyd run` for a person alone (a terminal or a window, no CI, not asked to stop), where nothing is missing and the program installed says
-/// that its run needs no name: the words `With no MODEL` in `glyd help run`. install.sh gives it the terminal, as in `curl ... | sh` the input is the script.
+/// Both installers ask a person alone whether to start now (a terminal or a window, no CI, not asked to stop), where nothing is missing and the program installed says
+/// that its run needs no name: the words `With no MODEL` in `glyd help run`. install.sh reads from the terminal, as in `curl ... | sh` the input is the script.
 #[test]
-fn the_installers_go_on_to_a_chat_for_a_person_alone() {
+fn the_installers_ask_a_person_alone_whether_to_start() {
     let sh = script("install.sh");
     let goes = sh_function(&sh, "goes_on");
     for t in ["[ -n \"${brief:-}\" ]", "\"${GLYD_NO_START:-}\" != 1", "[ -z \"${CI:-}\" ]", "(: </dev/tty) 2>/dev/null", "help run", "'With no MODEL'"] {
         assert!(goes.contains(t), "{t}");
     }
-    assert!(sh_function(&sh, "first_chat").contains("\"$bin/glyd\" run \"$@\" </dev/tty || true"));
+    let start = sh_function(&sh, "start_now");
+    assert!(start.contains("printf 'Start now? [Y/n] '") && start.contains("read -r answer </dev/tty") && start.contains("\"$bin/glyd\" \"$@\" </dev/tty || true"));
     assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
     let ps1 = script("install.ps1");
     assert!(ps1.contains("if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {"));
+    assert!(ps1.contains("if ((Read-Host 'Start now? [Y/n]') -match '^\\s*n') { Say \"Type $glyd to start.\"; return }"));
+    // (no installer sends everybody to one model)
+    for text in [&sh, &ps1] {
+        assert!(!text.contains("granite") && !text.contains("glyd ls --all"), "a model's name");
+    }
     // (commands of modules that a Windows PowerShell started by a program of PowerShell 7's does not find)
     for line in ps1.lines().filter(|l| !l.trim_start().starts_with('#')) {
         assert!(!["Get-FileHash", "Expand-Archive", "Add-Type"].iter().any(|c| line.contains(c)), "{line}");
@@ -574,18 +583,17 @@ fn the_installers_go_on_to_a_chat_for_a_person_alone() {
     assert!(ps1.contains("$Brief = -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected"));
 }
 
-/// The end of install.ps1, read as text: the short form where the release has one, doctor's exit code the last there is, and the next command by its path where
-/// typing glyd does not reach the program installed.
+/// The end of install.ps1, read as text: the short form where the release has one, doctor's exit code the last there is, and the sentence of every install, with the
+/// path where typing glyd does not reach the program installed.
 #[test]
-fn install_ps1_ends_on_what_doctor_finds_in_short_and_the_command_to_type() {
+fn install_ps1_ends_on_what_doctor_finds_in_short_and_one_sentence() {
     let ps1 = script("install.ps1");
     let end = &ps1[ps1.find("        $exe = Join-Path $Home_ 'glyd.exe'\n        # (nvidia-smi").expect("the end of the install")..];
     let at = |t: &str| end.find(t).unwrap_or_else(|| panic!("no {t}"));
-    assert!(at("nvidia-smi -L") < at("& $exe doctor --short") && at("& $exe doctor --short") < at("$ready = $LASTEXITCODE -eq 0"));
+    assert!(at("nvidia-smi -L") < at("& $exe doctor --short") && at("& $exe doctor --short") < at("if ($LASTEXITCODE) { Say 'Something is missing"));
     assert!(end.contains("else { Say 'This computer:'; & $exe doctor }") && end.contains("& $exe help doctor | Out-String) -match '--short'"));
     assert!(end.contains("$reached.Source -eq $exe) { 'glyd' }"), "the command works as it is copied");
-    let (run, fit) = (at("$glyd run granite4.2:3b\""), at("$glyd fit granite4.2:3b\""));
-    assert!(at("elseif ($gpu)") < run && run < at("else { \"$glyd fit") && fit < end.rfind("Say 'Next:'").unwrap(), "glyd run only where a GPU answers");
+    assert!(at("elseif (-not $gpu -and -not $Brief)") < end.rfind("        Say \"Type $glyd to start.\"\n").unwrap(), "the sentence is the last");
     assert!(!ps1.contains("marked NO"), "doctor marks no line NO");
 }
 

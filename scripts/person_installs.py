@@ -9,6 +9,7 @@ Each check is a line; the last one counts them, and the exit code is 1 where one
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import as_a_person
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = os.name == "nt"
 checks, failed = 0, 0
+# (a person who sits at it: no runner's variables, and the install may go on)
+ASKED = ("CI", "GITHUB_ACTIONS", "GLYD_NO_START")
 
 
 def check(ok, what, words=""):
@@ -38,7 +41,17 @@ def terminal(command, env, seconds=600):
 def said_well(name, code, words, version):
     # (what a shell says of a script that broke, whatever its exit code)
     broke = [w for w in ("is not recognized", "FullyQualifiedErrorId", "Exception", "command not found", "syntax error", "Traceback") if w in words]
-    check(code == 0 and not broke and f"Glyd {version} is installed" in words and "Next:" in words, f"{name}: installed, and says what to type next", words)
+    check(code == 0 and not broke and f"Glyd {version} is installed" in words and re.search(r"[Tt]ype \S*glyd to start\.", " ".join(words.split())), f"{name}: installed, and its last words say what to type", words)
+
+
+def asked_to_start(name, command, env):
+    """An install over the last one by somebody at the terminal, who says no to starting now."""
+    mine = {k: v for k, v in env.items() if k not in ASKED}
+    said = [("--see", "Start now? [Y/n]"), ("--type", "n\\r")]
+    code, shown, missing = as_a_person.run(command, said, size="120x40", seconds=600, env=mine)
+    words = " ".join(as_a_person.plain(shown).split())
+    after = words.split("Start now?", 1)[-1]
+    check(code == 0 and missing is None and re.search(r"[Tt]ype \S*glyd to start\.", after), f"{name}: a person is asked whether to start now, and a no ends the install", words)
 
 
 # ---- Windows: the user's PATH in the registry
@@ -86,6 +99,7 @@ def on_windows(version, says, env):
             now = path_of_user()
             want = before and (before[0] + home + ";" if before[0].endswith(";") else before[0] + ";" + home)
             check(now is not None and (before is None or now == (want, before[1])), f"{name}{again}: the PATH has one entry more and is as it was besides", f"{before}\n{now}")
+        asked_to_start(name, [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", text.split(";")[0]], mine)
         code, words = terminal([shell, "-NoProfile", "-Command", new], mine, 120)
         check(code == 0 and f"glyd {says}" in words, f"{name}: a new window finds glyd {says}", words)
         code, words = terminal([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "install.ps1"), "-Uninstall"], mine, 300)
@@ -120,6 +134,7 @@ def on_unix(version, says, env):
         for again in ("", ", again over itself"):
             code, words = terminal(["sh", "-c", 'cat "$0" | sh', script], mine)
             said_well(shell + again, code, words, version)
+        asked_to_start(shell, ["sh", "-c", 'cat "$0" | sh', script], mine)
         with open(rc, "rb") as f:
             now = f.read()
         added = now[len(before) :]

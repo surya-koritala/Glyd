@@ -198,8 +198,8 @@ else {
             $card = try { @(([wmisearcher]'SELECT PNPDeviceID FROM Win32_VideoController').Get() | Where-Object { $_.PNPDeviceID -match 'VEN_10DE' }).Count -gt 0 } catch { $false }
             if ($card) {
                 Say 'This computer has an NVIDIA card, but its driver is not installed. Glyd uses the card once it is.'
-                Say 'Next:'
-                Write-Host "`n    Install the driver from https://www.nvidia.com/drivers and restart the computer.`n    Then type: glyd run granite4.2:3b"
+                Say 'First install the driver from https://www.nvidia.com/drivers and restart the computer.'
+                Say 'Type glyd to start.'
                 return
             }
             Say "No graphics card here that Glyd runs on: models run on this computer's processor, which is slow"
@@ -208,29 +208,28 @@ else {
         $reached = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         $path = $exe -replace "'", "''"
         $glyd = if ($reached -and $reached.Source -eq $exe) { 'glyd' } else { "& '$path'" }
-        # A person at the window, nothing missing, and a glyd whose run needs no model's name: on to the chat.
-        $chat = $false
+        # A person at the window, nothing missing, and a glyd whose run needs no model's name: whether to start now.
+        $ask = $false
         if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {
             & $exe doctor --short | Out-Null
-            $chat = $LASTEXITCODE -eq 0
+            $ask = $LASTEXITCODE -eq 0
         }
-        if ($chat) {
+        if ($ask) {
+            Write-Host ''
+            if ((Read-Host 'Start now? [Y/n]') -match '^\s*n') { Say "Type $glyd to start."; return }
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
             Write-Host ''
-            & $exe run
+            & $exe
             Write-Host ''
-            Say "To chat again: $glyd run"
+            Say "Type $glyd to start again."
             return
         }
         # (a few lines and in full only what there is to fix; all of it from a release that has no short form, up to 0.43.0)
         if ((& $exe help doctor | Out-String) -match '--short') { Say 'This computer (glyd doctor says all of it):'; & $exe doctor --short }
         else { Say 'This computer:'; & $exe doctor }
-        $ready = $LASTEXITCODE -eq 0
-        $next, $said = if (-not $ready) { "$glyd doctor", 'Do what each fix: line above says first: this then checks again.' }
-            elseif ($gpu) { "$glyd run granite4.2:3b", "glyd ls --all lists the models of the last six months, and glyd pull MODEL`ndownloads one without running it." }
-            else { "$glyd fit granite4.2:3b", "It says whether that model fits this computer's memory. glyd run granite4.2:3b`nthen runs it on the CPU (correct and slow), or on an NVIDIA GPU once its driver is here." }
-        Say 'Next:'
-        Write-Host "`n    $next`n`n$said"
+        if ($LASTEXITCODE) { Say 'Something is missing: do what each fix: line above says first.' }
+        elseif (-not $gpu -and -not $Brief) { Say 'No graphics card here that Glyd runs on: models run on the CPU backend (correct and slow), or on an NVIDIA GPU once its driver is here.' }
+        Say "Type $glyd to start."
         if ($added -and -not $Brief) { Write-Host "Where glyd is not found, open a new terminal: $Home_ is on your user PATH now." }
     }
     finally {
