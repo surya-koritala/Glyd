@@ -1,0 +1,115 @@
+On the page a question goes with no guess of a model: a new chat waits for the settings and the providers too, and not for the models and the agents alone. What is taken where the settings name no model is one of Glyd's own; another provider's is used where the person picked it in this chat, or their own settings name it. (OpenCode's page takes the last one picked in this browser, else the first of the first provider, which a project can bring.) Where one of the lists does not come, the line says which.
+
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/send.rs b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+index 0fa14a4..6b87c08 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/send.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+@@ -304,11 +304,11 @@ impl App {
+         // session starts.
+         if command.is_none() && matches!(*self.source, Source::Live { .. }) && self.fixture_run.stage.is_none() {
+             if matches!(*self.route, Route::Draft(_)) && !self.draft_dir().is_empty() {
+-                use crate::connect::picker_reads::{DraftChoices, ensure_active};
+-                use crate::connect::{ConnectHost, PickerList};
++                use crate::connect::picker_reads::{DRAFT_NEEDS, DraftChoices, ensure_active};
++                use crate::connect::ConnectHost;
+                 // A deliberate send can recover a failed cold read. A held send only
+                 // re-enters here once both lists are ready, never on another failure.
+-                ensure_active(self, &[PickerList::Models, PickerList::Agents], true, tx);
++                ensure_active(self, &DRAFT_NEEDS, true, tx);
+                 match self.picker_reads().draft_choices(self.draft_dir()) {
+                     DraftChoices::Ready => {}
+                     DraftChoices::Loading if clear_draft => return self.hold_for_catalog(mode, tx),
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/submit.rs b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
+index 7c6308c..bbc0d7a 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/submit.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
+@@ -208,7 +208,15 @@ fn has_model(s: &App) -> bool {
+ }
+ 
+ pub(crate) fn choices_failed(s: &mut App) {
+-    crate::status_toast::say(s, opencode_i18n::t!("rune.send.failed"), opencode_i18n::t!("rune.send.choicesFailed"));
++    use crate::connect::PickerList;
++    // (Glyd: what it is that did not come)
++    let what = match s.picker_reads().draft_missing(s.draft_dir()) {
++        Some(PickerList::Config) => "Glyd Code's settings",
++        Some(PickerList::Providers) => "the list of providers",
++        Some(PickerList::Agents) => "the list of agents",
++        _ => "the list of models",
++    };
++    crate::status_toast::say(s, opencode_i18n::t!("rune.send.failed"), format!("Couldn't load {what}. Your question is still in the box: send it again to retry."));
+ }
+ 
+ /// Each frame: a held send goes through once the session has opened, or ends when its draft,
+diff --git a/packages/desktop/crates/opencode-pickers/src/lib.rs b/packages/desktop/crates/opencode-pickers/src/lib.rs
+index e1a48c8..6288b39 100644
+--- a/packages/desktop/crates/opencode-pickers/src/lib.rs
++++ b/packages/desktop/crates/opencode-pickers/src/lib.rs
+@@ -507,7 +507,11 @@ impl Pickers {
+     /// Borrowed `(provider, id, variant)` form of [`Self::fallback_model`] (zero-allocation when
+     /// `"{provider}:{id}"` is `<= 128` bytes; falls back to a heap `String` via `with_model_key`
+     /// for longer keys).
++    ///
++    /// (Glyd: where the settings name none, or have not come yet, this is a guess, and a guess is a model of this computer. Another provider's is used where the
++    /// person picked it in this chat, or their settings name it)
+     pub fn fallback_model_ref(&self) -> Option<(&str, &str, &str)> {
++        const OURS: &str = "glyd";
+         fn pick(m: &Model) -> (&str, &str, &str) {
+             (m.provider(), m.id(), "")
+         }
+@@ -525,14 +529,11 @@ impl Pickers {
+                     .iter()
+                     .find_map(|k| {
+                         let std_key = self.standard_key_ref(k);
+-                        cat.models.find_key(std_key).filter(|m| connected(m.provider()))
++                        cat.models.find_key(std_key).filter(|m| m.provider() == OURS && connected(m.provider()))
+                     })
+                     .map(pick)
+             })
+-            .or_else(|| match cat.provider_order.is_empty() {
+-                true => cat.models.iter().find(|m| !m.is_speed()).or_else(|| cat.models.first()).map(pick),
+-                false => cat.provider_order.iter().find_map(|p| cat.models.first_for_provider(p.as_str())).map(pick),
+-            })
++            .or_else(|| connected(OURS).then(|| cat.models.first_for_provider(OURS)).flatten().map(pick))
+             .map(|(provider, id, variant)| {
+                 let (provider, id) = self.remembered_speed_parts(provider, id);
+                 (provider, id, variant)
+diff --git a/packages/desktop/features/connect/src/picker_reads.rs b/packages/desktop/features/connect/src/picker_reads.rs
+index f485144..235aeda 100644
+--- a/packages/desktop/features/connect/src/picker_reads.rs
++++ b/packages/desktop/features/connect/src/picker_reads.rs
+@@ -59,6 +59,9 @@ pub enum PickerList {
+     Integrations,
+ }
+ 
++/// (Glyd) What a new chat waits for: the settings and the providers too. Without them the model that is shown is a guess, and a question would go out with it.
++pub const DRAFT_NEEDS: [PickerList; 4] = [PickerList::Providers, PickerList::Config, PickerList::Models, PickerList::Agents];
++
+ impl PickerList {
+     fn plugin_choices(self) -> bool {
+         matches!(self, Self::Providers | Self::Models | Self::Agents)
+@@ -679,6 +682,16 @@ impl PickerReads {
+         !(self.is_default_dir(dir) && !cat.needs_stale_refresh("", max_age, now))
+     }
+ 
++    /// (Glyd) The first of the lists that a new chat needs and that has not come.
++    pub fn draft_missing(&self, dir: &str) -> Option<PickerList> {
++        let use_default = self.is_default_dir(dir);
++        DRAFT_NEEDS.into_iter().find(|&kind| {
++            let catalog = self.catalog(kind);
++            let slot = catalog.slots.get(dir).or_else(|| use_default.then(|| catalog.slots.get("")).flatten());
++            !slot.and_then(CatalogSlot::list).is_some_and(|(list, _)| list.content_id == catalog.projected_cid)
++        })
++    }
++
+     /// The server default is a display fallback, not permission to send with another
+     /// location's model or agent. When `dir` matches this server's own reported default directory,
+     /// the `""` slot represents the exact same location. A refresh with an exact list needn't
+@@ -686,7 +699,7 @@ impl PickerReads {
+     pub fn draft_choices(&self, dir: &str) -> DraftChoices {
+         let mut result = DraftChoices::Ready;
+         let use_default = self.is_default_dir(dir);
+-        for kind in [PickerList::Models, PickerList::Agents] {
++        for kind in DRAFT_NEEDS {
+             let catalog = self.catalog(kind);
+             let Some(slot) = catalog
+                 .slots
