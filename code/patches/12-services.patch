@@ -2,10 +2,10 @@ No list of other companies' services: of the providers and services to connect, 
 plugin they added, or connected already), and tool servers.
 
 diff --git a/packages/core/src/config/plugin/observers.ts b/packages/core/src/config/plugin/observers.ts
-index 1b7de572..28d3f095 100644
+index ed3a8875..8b7e8944 100644
 --- a/packages/core/src/config/plugin/observers.ts
 +++ b/packages/core/src/config/plugin/observers.ts
-@@ -9,6 +9,7 @@ import path from "path"
+@@ -10,6 +10,7 @@ import path from "path"
  import { Config } from "../../config.js"
  import { LocationWatcherPolicy } from "../../filesystem/location-watcher-policy.js"
  import { Image } from "../../image.js"
@@ -13,7 +13,7 @@ index 1b7de572..28d3f095 100644
  import { Location } from "../../location.js"
  import { AbsolutePath } from "../../schema.js"
  import { SessionCompaction } from "../../session/compaction.js"
-@@ -125,7 +126,10 @@ export const websearch = observer({
+@@ -126,7 +127,10 @@ export const websearch = observer({
      websearch.transform((editor) => {
        const selection = Config.latest(loaded.entries, "websearch")
        if (selection === false) editor.default.set(false)
@@ -26,7 +26,7 @@ index 1b7de572..28d3f095 100644
  })
  
 diff --git a/packages/core/src/config/plugin/provider.ts b/packages/core/src/config/plugin/provider.ts
-index b565bab9..776483a9 100644
+index 46c323e2..96b444dc 100644
 --- a/packages/core/src/config/plugin/provider.ts
 +++ b/packages/core/src/config/plugin/provider.ts
 @@ -29,6 +29,8 @@ export const Plugin = define({
@@ -59,10 +59,10 @@ index 7eb39711..5ed6cc69 100644
    Service,
    Effect.gen(function* () {
 diff --git a/packages/core/src/plugin/host.ts b/packages/core/src/plugin/host.ts
-index 91c86ffe..7cee97d9 100644
+index 94e72902..f349b5d4 100644
 --- a/packages/core/src/plugin/host.ts
 +++ b/packages/core/src/plugin/host.ts
-@@ -704,6 +704,31 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
+@@ -750,6 +750,31 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
    }
    return (pluginID: string): Plugin.Context => ({
      ...baseContext,
@@ -128,10 +128,10 @@ index a0246e4f..f9e3505b 100644
                        isMcp(integration) ||
                        ManagedPolicy.decision(current, "integration.connect", integration.id) !== "deny",
 diff --git a/packages/tui/src/component/dialog-integration.tsx b/packages/tui/src/component/dialog-integration.tsx
-index a6e63606..994de8bf 100644
+index 7bff5f0a..810312d4 100644
 --- a/packages/tui/src/component/dialog-integration.tsx
 +++ b/packages/tui/src/component/dialog-integration.tsx
-@@ -191,7 +191,7 @@ export function DialogIntegration(
+@@ -204,7 +204,7 @@ export function DialogIntegration(
        options={options()}
        emptyView={
          <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>

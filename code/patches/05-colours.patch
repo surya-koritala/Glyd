@@ -2,7 +2,7 @@ Colours: Glyd's own theme ("glyd", in files/) is the default, on dark and light 
 one a person has chosen is kept.
 
 diff --git a/packages/tui/src/context/theme.tsx b/packages/tui/src/context/theme.tsx
-index ab12caba..1419a16e 100644
+index 078e0266..b062288b 100644
 --- a/packages/tui/src/context/theme.tsx
 +++ b/packages/tui/src/context/theme.tsx
 @@ -8,6 +8,7 @@ import {
@@ -13,16 +13,7 @@ index ab12caba..1419a16e 100644
    allThemes,
    hasTheme,
    parseTheme,
-@@ -121,7 +122,7 @@ type ThemeContextValue = {
- const [store, setStore] = createStore<State>({
-   mode: "dark",
-   lock: undefined,
--  active: "opencode",
-+  active: "glyd",
-   ready: false,
- })
- const [themeSources, setThemeSources] = createSignal(allThemes())
-@@ -136,6 +137,9 @@ const themeContext = createSimpleContext({
+@@ -130,6 +131,9 @@ const themeContext = createSimpleContext({
      const newDesigns = useNewDesigns()
      const config = configState.data
      const themes = props.source
@@ -31,17 +22,17 @@ index ab12caba..1419a16e 100644
 +    learnColours()
      const cache = useStorageOptional()?.store<{ colors?: TerminalColors }>("system-theme", { initial: {} })
  
-     setStore(
-@@ -144,7 +148,7 @@ const themeContext = createSimpleContext({
-         const mode = lock ?? renderer.themeMode ?? props.mode
-         draft.mode = mode
-         draft.lock = lock
--        draft.active = config.theme?.name || "opencode"
-+        draft.active = config.theme?.name || "glyd"
-         draft.ready = false
-       }),
-     )
-@@ -153,7 +157,7 @@ const themeContext = createSimpleContext({
+     // Per-provider store so mounting a second ThemeProvider in the same process does not reset `ready` and unmount
+@@ -138,7 +142,7 @@ const themeContext = createSimpleContext({
+     const [store, setStore] = createStore<State>({
+       mode: lock ?? renderer.themeMode ?? props.mode,
+       lock,
+-      active: config.theme?.name || "opencode",
++      active: config.theme?.name || "glyd",
+       ready: false,
+     })
+ 
+@@ -146,7 +150,7 @@ const themeContext = createSimpleContext({
        on(
          () => config.theme?.name,
          (name) => {
@@ -50,7 +41,7 @@ index ab12caba..1419a16e 100644
            if (store.active === theme) return
            setStore("active", theme)
            if (theme === "system") refreshPalette()
-@@ -177,7 +181,7 @@ const themeContext = createSimpleContext({
+@@ -170,7 +174,7 @@ const themeContext = createSimpleContext({
          .then((themes) => {
            setCustomThemes(themes)
          })
@@ -59,7 +50,7 @@ index ab12caba..1419a16e 100644
      }
  
      onMount(() => {
-@@ -276,6 +280,7 @@ const themeContext = createSimpleContext({
+@@ -269,6 +273,7 @@ const themeContext = createSimpleContext({
        apply(mode)
      }
      renderer.on(CliRenderEvents.THEME_MODE, handleMode)
@@ -67,7 +58,7 @@ index ab12caba..1419a16e 100644
  
      const handleThemeNotification = (sequence: string) => {
        if (sequence !== "\x1b[?997;1n" && sequence !== "\x1b[?997;2n") return false
-@@ -299,6 +304,7 @@ const themeContext = createSimpleContext({
+@@ -292,6 +297,7 @@ const themeContext = createSimpleContext({
      onCleanup(() => {
        disposed = true
        renderer.off(CliRenderEvents.THEME_MODE, handleMode)
@@ -75,7 +66,7 @@ index ab12caba..1419a16e 100644
        renderer.off(CliRenderEvents.PALETTE, handlePalette)
        renderer.removeInputHandler(handleThemeNotification)
        unsubscribeRefresh?.()
-@@ -315,14 +321,14 @@ const themeContext = createSimpleContext({
+@@ -308,14 +314,14 @@ const themeContext = createSimpleContext({
      const selected = createMemo(() => {
        const sources = available()
        const active = alias(store.active)

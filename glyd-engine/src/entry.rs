@@ -174,6 +174,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             eprintln!("{prog}: {}", e.msg);
         }
     }
+    // (a plan of one model asks the Hub for the same listing again and again, from its name on: src/hub.rs)
+    if a.pos.first().is_some_and(|c| c == "fit") {
+        crate::hub::keep_listings();
+    }
     // `glyd run` with no model named: the one of the last time, one of those here, or one that the person says yes to (src/code/which.rs), its flags looked at first
     let mut opening = crate::cli::Opening::default();
     if a.pos == ["run"] && !a.has("help") && !a.has("version") {

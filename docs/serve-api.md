@@ -1599,7 +1599,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
   (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
   `max_completion_tokens`), a prompt plus that is refused where it is more than the context, not cut short. Without it, a
-  chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
+  chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default). `fit_max_tokens: N` (the engine's own field) has a reply that
+  asks for more than the context has room for made as long as there is room, where that is N tokens or more: its `finish_reason` is then `length` where the room
+  ended it. With less room than N, or without the field, such a request is refused. The Messages and the Responses API make a reply as long as there is room in any
+  case; with the field they refuse one that would have fewer than N tokens. N is a whole number of at least 1; another is refused.
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
 - `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. A draft is

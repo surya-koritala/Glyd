@@ -60,7 +60,7 @@ index c2909eb8..23278484 100755
    const binDir = path.join(outdir, name, "bin")
    // Bun writes external chunk *.map files alongside the compiled binary when splitting + sourcemap are enabled on dev.
 diff --git a/packages/core/package.json b/packages/core/package.json
-index 84fc3d93..44f17bcd 100644
+index 97b333ea..219e58f7 100644
 --- a/packages/core/package.json
 +++ b/packages/core/package.json
 @@ -48,7 +48,7 @@
@@ -73,7 +73,7 @@ index 84fc3d93..44f17bcd 100644
      "#persistent-pty-binary": {
        "workerd": "./src/persistent-pty/binary.workerd.ts",
 diff --git a/packages/core/src/plugin/provider.ts b/packages/core/src/plugin/provider.ts
-index 375fa073..7f7a70ef 100644
+index 8ba3644c..256bc90e 100644
 --- a/packages/core/src/plugin/provider.ts
 +++ b/packages/core/src/plugin/provider.ts
 @@ -9,7 +9,6 @@ import {
@@ -84,7 +84,7 @@ index 375fa073..7f7a70ef 100644
  import { ClaudeContextCapsPlugin } from "./provider/claude-context-caps.js"
  import { CloudflareAIGatewayPlugin } from "./provider/cloudflare-ai-gateway.js"
  import { CloudflareWorkersAIPlugin } from "./provider/cloudflare-workers-ai.js"
-@@ -76,5 +75,4 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
+@@ -77,5 +76,4 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
    XAIPlugin,
    ZenmuxPlugin,
    ClaudeContextCapsPlugin,

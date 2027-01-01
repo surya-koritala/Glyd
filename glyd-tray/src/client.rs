@@ -347,8 +347,8 @@ pub mod tests {
         // (a program with the port and not the secret is sent the challenge alone)
         let port = service("another secret of another account, long enough", 1, |line, _, _| panic!("it was sent {line}"));
         assert_eq!(Client::with_secret(port, SECRET).get("/v1/models"), Err(Failed::Other));
-        let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert_eq!(Client::with_secret(none, SECRET).get("/v1/models"), Err(Failed::Down));
+        // (port 1: the system gives it to no server that asks for any port)
+        assert_eq!(Client::with_secret(1, SECRET).get("/v1/models"), Err(Failed::Down));
     }
 
     #[test]

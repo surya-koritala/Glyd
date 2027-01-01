@@ -225,6 +225,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/experts_hopper.cu");
     println!("cargo:rerun-if-changed=kernels/calibrate.cu");
     println!("cargo:rerun-if-changed=kernels/skinny.cu");
+    println!("cargo:rerun-if-changed=kernels/gguf_rows.cu");
     println!("cargo:rerun-if-changed=kernels/mix_parts.cu");
     println!("cargo:rerun-if-changed=kernels/mix_many.cu");
     println!("cargo:rerun-if-changed=kernels/mix_plain.cu");

@@ -1,5 +1,5 @@
 # OpenCode's own tests that fail in Glyd Code, by what each holds that Glyd Code does otherwise (code/tests.sh). PACKAGE, a tab, the test's name. All were read
-# with OpenCode 2.6.7; a new version's fresh ones are read before they are added.
+# with OpenCode 2.7.0; a new version's fresh ones are read before they are added.
 
 # their Claude Agent, whose SDK is not under a licence we may pass on, is left out
 core	Claude accounts > a failure that is not a limit is shown without trying another account or moving the chat
@@ -23,7 +23,9 @@ core	Claude session > exit code 0 before a result reports failure and allows cle
 core	Claude session > exit code 1 before a result reports failure and allows cleanup
 core	Claude sessions > a logged-out model folder fails with the command to log in to it, and leaves the provider's status
 core	Claude sessions > a missing Claude transcript is rebuilt from history
+core	Claude sessions > a reply keeps running when the plugin is replaced while its location stays loaded
 core	Claude sessions > a turn arriving during idle shutdown waits for the old process, then resumes its session
+core	Claude sessions > an idle session is forgotten, and a turn that arrives while its process stops keeps one process
 core	Claude sessions > cancellation drains past the interrupt receipt before accepting another turn
 core	Claude sessions > cancelled history resumes after a registry restart without replaying the partial reply
 core	Claude sessions > cancelling during startup closes it and does not save a nonexistent session
@@ -50,13 +52,16 @@ core	Claude tool steps > results that do not answer every waiting call stop the 
 core	Claude tool steps > tool images and PDFs reach Claude as image and document content
 core	Claude tool steps > two tool steps keep one turn alive past the idle timeout and match every result to its call
 core	ClaudeAgentPlugin connection > connecting while logged out of claude asks the user to sign in
+core	ClaudeAgentPlugin connection > connecting with an old claude asks the user to update it
 core	ClaudeAgentPlugin connection > connecting with an old claude still lists its models
+core	ClaudeAgentPlugin connection > reconnecting hides stale models until the new probe passes
 core	ClaudeAgentPlugin deleted sessions > deleting a session stops its process and removes what was saved for it
 core	ClaudeAgentPlugin idle subagents > a subagent's process stops once it goes idle with no background work left
 core	ClaudeAgentPlugin models > binds chats to plugin storage, and checks context sizes for models a chat reports without one
 core	ClaudeAgentPlugin models > ignores a malformed saved list and checks claude when already connected
 core	ClaudeAgentPlugin models > keeps every saved model ID usable when Claude Code lists a model under another name
 core	ClaudeAgentPlugin models > keeps the IDs another project folder saved after this one loaded
+core	ClaudeAgentPlugin models > refreshes a saved list when the claude binary stamp is missing or changed
 core	ClaudeAgentPlugin models > refreshes stale context windows on chat start and model switch without another process
 core	ClaudeAgentPlugin models > shows Anthropic's prices for an API key login
 core	ClaudeAgentPlugin models > shows a cloud account its cloud's prices
@@ -66,6 +71,7 @@ core	ClaudeAgentPlugin models > starts without models or a claude run, and conne
 core	ClaudeAgentPlugin provider config > leaves the user's environment alone when nothing is configured
 core	ClaudeAgentPlugin provider config > passes the configured connection to Claude Code, for the login check and for chats
 core	ClaudeAgentPlugin provider config > runs the default folder without naming it, so Claude Code keeps its usual state file
+core	ClaudeAgentPlugin session hooks > passes opencode's instructions to Claude, except the date and environment Claude Code writes itself
 core	login check > closes stuck context discovery without turning it into a login failure
 core	login check > discovers each model's capacity without sending a prompt
 core	login check > keeps the login and other limits when one model reports an invalid capacity
@@ -99,7 +105,7 @@ util	global roots > uses XDG overrides
 # a key that lies in the environment connects nothing by itself
 core	BifrostPlugin > connects from Bifrost's environment variables
 core	GithubCopilotPlugin > loads the account's model list for a COPILOT_GITHUB_TOKEN connection
-core	Integration > projects credential and env connections
+core	GithubCopilotPlugin > offers Auto at startup for a COPILOT_GITHUB_TOKEN connection
 core	KongPlugin > connects from the environment from the first request
 core	LMStudioPlugin > keeps sending the integration's env key after models load
 core	LiteLLMPlugin > discovers with LiteLLM's environment variables from the first request
@@ -153,10 +159,6 @@ core	OpenRouterPlugin > applies legacy referer headers only to openrouter
 core	SessionRunnerLLM > adds session correlation headers to model requests
 core	SessionRunnerLLM recorded > executes one recorded prompt through the recorded HTTP transport
 core	SkillPlugin.Plugin > registers built-in skills
-core	WebFetchTool registration > does not retry ordinary 403 responses
-core	WebFetchTool registration > follows redirects, checking each target against the rules without asking
-core	WebFetchTool registration > registers and fetches an ordinary hostname HTTP URL without rewriting it
-core	WebFetchTool registration > retries Cloudflare challenges with an honest user agent
 core	WebSearchTool registration > asks once and uses the default provider when web search is first enabled
 core	ZenmuxPlugin > applies the exact legacy Zenmux headers
 core	ZenmuxPlugin > merges legacy Zenmux headers with existing headers
@@ -171,7 +173,6 @@ server	enables media_blob by default on dev builds
 server	keeps media_blob off by default on latest builds
 
 # these fail without our patches too on the computer where they were tried (Linux x86-64)
-core	DatabaseMigration > declared schema has no ungenerated migrations
 core	Ripgrep > POSIX filenames > preserves leading and embedded backslashes in search results
 core	Ripgrep > cuts oversized line previews on whole characters
 core	Ripgrep > excludes protected directory trees from catch-all find results
@@ -181,6 +182,7 @@ core	Ripgrep > glob honors hidden=undefined before limit=1
 core	Ripgrep > greps files with include filtering
 core	Ripgrep > greps lines that are not valid UTF-8
 core	Ripgrep > keeps ignored files out of catch-all find results
+core	Ripgrep > matches globs that start with ./
 core	Ripgrep > never includes git metadata
 core	Ripgrep > partial results > keeps matching files when an ignore glob is malformed and a symlink is broken
 core	Ripgrep > returns a bounded preview for matches on oversized lines
@@ -209,6 +211,8 @@ core	search tools > glob treats null and undefined as literal directory names
 core	search tools > globs through an in-location external symlink without external approval
 core	search tools > grep distinguishes a malformed filename glob from an empty search
 core	search tools > handles explicit grep file and directory paths
+core	search tools > reports grep patterns ripgrep refuses to build: a{1000}{1000}{1000}
+core	search tools > reports grep patterns ripgrep refuses to build: foo\nbar
 core	search tools > reports invalid grep regex details
 core	search tools > reports no grep matches
 core	search tools > requires external_directory approval for an explicit external glob path

@@ -90,9 +90,9 @@ pub(crate) use rows::{
 pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{longer_pass, ExpertRow};
 mod held_rows;
-pub(crate) use held_rows::planned as notes_planned;
 #[cfg(feature = "dev")]
 pub(crate) use held_rows::Done as HeldDone;
+pub(crate) use held_rows::{of_one as notes_of_one, planned as notes_planned};
 mod logit_rows;
 pub mod lower;
 pub mod lower_comp;
@@ -1723,6 +1723,13 @@ pub(crate) fn held_as_saved(d: &ModelDesc, k: usize, rows_of: &dyn Fn(&str) -> O
         || matches!(d.first, Op::MtpIn { front: MtpFront::Flash { pairs: Some(p), .. }, .. } if [p.before, p.after].contains(&k))
 }
 
+/// The matrices of `d` the loader packs, of a checkpoint of the tensors `table`: not those held as saved, nor the tables read by rows on the host.
+pub(crate) fn packed_mats<'a>(d: &'a ModelDesc, table: &crate::sizes::Table) -> Vec<&'a Item> {
+    let rows: std::collections::HashMap<&str, usize> = table.rows.iter().filter_map(|r| Some((r.name.as_str(), *r.shape.first()? as usize))).collect();
+    let packed = |k: usize| !held_as_saved(d, k, &|n| rows.get(n).copied()) && !tables::on_host(d, k);
+    (0..d.mats.len()).filter(|&k| packed(k)).map(|k| &d.mats[k]).collect()
+}
+
 /// The small tensors whose operations take them released in FP8 with fp32 block scales (`Part::scales`): a latent attention's kv_b_proj and its indexer's
 /// products (`MlaOp::f8_small`).
 fn f8_small(d: &ModelDesc) -> Vec<usize> {
@@ -2561,6 +2568,8 @@ pub struct Dyn {
     rounds_n: [u64; 3],
     /// The drafter as the start names it, and the most tokens it guesses a round (`say_drafter`).
     drafter_said: Option<(String, usize)>,
+    /// Whether the start has said what the guesses in the steps' rows take: a chat of one user makes its step ready again once its prompt is on the screen.
+    guesses_said: bool,
     pub layout: Layout,
     ropes: Vec<(Buf, Buf)>,
     /// Each ring's bytes into kc and into vc (a ring of keys alone has no room in vc), and the positions it holds.
@@ -2984,6 +2993,14 @@ pub(crate) fn copies_alone(d: &ModelDesc) -> usize {
     } else {
         VERIFY_ROWS - 1
     }
+}
+
+/// Whether a reply alone of `d` is guessed ahead in the steps alone: they take guessed rows through its recurrent states (`rides`), which no round of its own goes back in (`unverifiable_op`: a short
+/// convolution's, Mamba-2's). A server's only sequence then needs the room of several for the states after its guesses, notes or places, and its plan keeps it (`sizing::with_notes`). Not beside experts,
+/// where a reply alone is not guessed ahead in a step (`rows_with_guesses`).
+pub(crate) fn guessed_in_steps_alone(d: &ModelDesc) -> bool {
+    let experts = d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_)));
+    !d.states.is_empty() && !held_alone(d) && !experts && rides(d) && unverifiable_op(d).is_some()
 }
 
 /// Whether guessed tokens ride in the steps of `d` only where its sequences hold rows beside their states: one of its operations takes no places for the states after them (`inputs_ride`).
@@ -4270,6 +4287,7 @@ impl Dyn {
             draft,
             lookup: None,
             drafter_said: None,
+            guesses_said: false,
             rounds_n: [0; 3],
             layout,
             ropes,
@@ -4931,7 +4949,7 @@ impl Dyn {
         {
             return Ok(true);
         }
-        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m)) {
+        if few && self.skinny_takes(p, m) && (own || !self.skinny.lags_by(&p.pack, p.pack.rows as usize, m)) {
             return self.skinny.gemv_wide(s, &p.pack, x, y, m).map(|_| true);
         }
         let most = if own { rows::EXACT_ROWS } else { m };
@@ -5057,7 +5075,7 @@ impl Dyn {
                 Ask::Step => self.step_takes(p, m).is_some(),
                 Ask::Same => m <= self.same_rows_most() || self.first_slices(p, m),
                 Ask::Few => self.skinny_takes(p, m),
-                Ask::Lags => self.skinny.lags(p.pack.rows as usize, p.pack.cols as usize, m),
+                Ask::Lags => self.skinny.lags_by(&p.pack, p.pack.rows as usize, m),
                 Ask::Many => self.many.as_ref().is_some_and(|k| k.takes(&p.pack, m)),
                 Ask::Decoded => !apart && self.decoded_way(p, m)?,
             })
@@ -7440,7 +7458,10 @@ impl Dyn {
             false => self.drafts_alone() || several && crate::sched::ModelStep::draft_rows(self, 1, false) > 1,
         };
         crate::draft::Drafted::of(self.seqs.len(), alone, several, || match self.seqs.len() {
-            // (its recurrent states are not gone back in, and one sequence has no places to keep them in)
+            // (in a step beside experts a reply alone is not: `rows_with_guesses`)
+            0 | 1 if self.has_experts() && rides(&self.big.d) => "beside experts a reply alone is not guessed ahead for".into(),
+            // (its states after each guess had no room beside the one whole context: `sizing::with_notes`)
+            0 | 1 if rides(&self.big.d) => "the GPU has no room left for the model's states after a guess (a shorter --context leaves it)".into(),
             0 | 1 => "this model cannot take a wrong guess back".into(),
             // (the places are an eighth of the pools at most, `places::count`, which a plan of a longer context or of more users makes larger)
             _ => "the conversations' memory is too small for guesses beside them (a longer --context or more --users makes it larger)".into(),

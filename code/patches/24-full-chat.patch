@@ -1,0 +1,33 @@
+A chat that cannot be made shorter, because a project's instructions alone are longer than it: with Glyd's model the words say what is long and the one thing to do.
+
+diff --git a/packages/core/src/session/compaction.ts b/packages/core/src/session/compaction.ts
+index 9a929f9..47e3287 100644
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -13,6 +13,7 @@ import {
+ import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
+ import type { SessionError } from "@opencode/schema/session-error"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
++import { GlydFull } from "@opencode/util/glyd-full"
+ import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+ import { Agent } from "../agent.js"
+ import { Bus } from "../bus.js"
+@@ -709,11 +710,17 @@ export const layer = Layer.effect(
+               ? flattenAndDropOldest(shrink.history, context, Number.POSITIVE_INFINITY)
+               : shrink.history)
+         if (!request) {
++          const { ref, limit } = context.model
++          const needs = estimateRequest(prepared.request)
++          const holds = (length: number) => needs <= calculateCeiling({ ...limit, context: length, input: length }, undefined)
++          const system = prepared.request.system.map((part) => part.text)
+           return yield* Effect.fail<Failure>({
+             error: {
+               type: "compaction.failed",
+               message:
+-                "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
++                ref.providerID === "glyd"
++                  ? yield* Effect.promise(() => GlydFull.words({ model: ref.id, now: limit.context, holds, system }))
++                  : "The compaction request cannot be reduced further without losing the latest exchange or checkpoint",
+             },
+           })
+         }

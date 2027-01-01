@@ -362,7 +362,8 @@ fn a_client_that_leaves_the_front_stops_the_engine() {
 /// An engine that is not there is passed over while another is, and a front with none says so: not ready, and 503 with words that name no address.
 #[test]
 fn a_front_says_whether_an_engine_is_reached() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // (port 1: the system gives it to no server that asks for any port, as the engine and the front here do)
+    let closed = SocketAddr::from(([127, 0, 0, 1], 1));
     let (here, rt) = front(&[closed, engine(Fake::new(64, 32), true, Some(ENGINES_KEY))]);
     let ask = r#"{"prompt":"w1","max_tokens":2,"temperature":0}"#;
     assert_eq!(call(here, "/v1/completions", ask).0, 200);

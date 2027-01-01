@@ -43,7 +43,7 @@ It has the same models by their names, whatever folder it was started in. It nee
 | `--chat-template FILE`, `--chat-template-kwargs JSON`, `--no-think`, `--reasoning-effort-map JSON`, `--reasoning-budget N`, `--reasoning-budget-message TEXT` | The chat template's file and defaults and the default budget of a reply's thinking, passed to each model's `glyd serve` ([its page](serve-api.md) says what each does). A template file that does not parse stops the service's start, with its line. `GET /v1/glyd/info?model=NAME` says what a model is served with. |
 | `--host H` | An address of your choice. One that is not this computer's own needs `GLYD_API_KEY` or `--insecure-no-auth` (else the service does not start), and gives the warning `glyd serve` gives. `--allowed-origins` and `--allowed-hosts` as for `glyd serve`. |
 | `--tls-cert FILE`, `--tls-key FILE`, `--tls-client-ca FILE`, `--tls-client-auth MODE` | HTTPS on the service's port, client certificates checked against an authority, and a renewed certificate loaded on SIGHUP or when the files change, as `glyd serve` has them ([its page](serve-api.md), TLS on the listener). With TLS on, plain HTTP is still taken from this computer's own address (127.0.0.1, ::1), for `glyd ps`, `stop`, `pin` and `run`, except where client certificates are required (`--tls-client-auth required`, the default with `--tls-client-ca`): there every connection shows one, so this computer's commands do not reach the service (stop it with its unit or SIGTERM). A plain request from another address is answered 400 with the address to use. The models' own servers listen on loopback without TLS. |
-| `--allow-pull` | A request that carries the account's secret may pull a model from the Hub (below). Off by default. |
+| `--allow-pull` | A request that carries the account's secret may pull a model from the Hub (below). Off by default. A download that you say yes to on Glyd Code's screen does not need it. |
 | `--allow-remote-manage` | A request that pulls, deletes, loads or unloads a model, pins one or stops the service may come from another computer (it still carries the secret). Off by default. |
 | `--allow-unsigned-local` | An unmodified Ollama client on this computer (`ollama pull`, `ollama rm`, `ollama create`, `ollama cp`) may manage the models without the secret (below). Off by default. |
 
@@ -187,7 +187,7 @@ progress, deletes one, loads and unloads one, and follows every change.
 
 | Request | What it does |
 |---|---|
-| `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.8:27b`, `granite4.2:3b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`. |
+| `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.8:27b`, `granite4.2:3b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`, but for a download that a person says yes to on Glyd Code's screen (below). |
 | `DELETE /api/delete` (Ollama's), `POST /v1/glyd/delete` | `{"model": NAME}`: the model's files taken out of the store (the Hub cache's directories of its repos, and their packed copies), as `glyd rm NAME` does, by the names the store knows. A model that is loaded and idle is unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409). |
 | `POST /v1/glyd/load` | `{"model": NAME, "keep_alive": T}`: the model loaded; the answer comes when it is ready (`{"loaded": true, "secs": ...}`). `keep_alive` as in a request (below). |
 | `POST /v1/glyd/settings` | the settings a screen shows, and a change of one, which is kept in the config file (Glyd Code's own screen asks it): `{"do": "show", "model": NAME}`, `fits` for the longest context, `check` and `save` with `key` and `value`. From this computer's own address alone, whatever `--allow-remote-manage` says. |
@@ -227,6 +227,9 @@ What each of these requests needs (all but the events change what is loaded or s
   in the config file's `[global]`): a request from another address is refused (403) before its secret is read. That holds for `glyd stop`'s unload, the pins and
   the shutdown too.
 - **For a pull, the operator's word**: `--allow-pull` (`GLYD_ALLOW_PULL=1`, `allow_pull = true`). Without it a pull is refused (403) with how to turn it on.
+  One download is fetched all the same: the one that a person says yes to on Glyd Code's screen, in the terminal's list of models or on its page. Their yes is good for that
+  model, once, begun within a minute and no larger than they were shown; going on after a stop takes a new one. It reaches `glyd code` with the key that it gives its screen
+  alone, and `glyd code` signs that request, to `POST /v1/glyd/pull`, for the service. A program or a shell that Glyd Code starts has no such key, and is refused as any other.
 
 A tray app of your account reads the secret file and signs its requests. A request for a model still loads it (and Ollama's `keep_alive: 0` with no prompt still
 unloads it) with the API key alone, as before.
@@ -249,7 +252,7 @@ What it opens, and what it does not:
 - Only from this computer's own address (127.0.0.1, ::1). From another address the secret is needed whatever the flags; `--allow-remote-manage` does not change
   that. A name that DNS points here and another web page's script are refused before, as for every request.
 - A request that sends `X-Glyd-Auth` has it checked: a wrong one is refused.
-- A pull still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
+- A pull by such a client still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
 - Any program or user of this computer that reaches the port can then pull and delete models, as with Ollama. Leave it off on a computer you share.
 
 Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model

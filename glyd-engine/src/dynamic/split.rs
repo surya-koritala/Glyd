@@ -2213,7 +2213,7 @@ pub struct OneGpu {
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
         Some(OneGpuOwn::ScaledAdd) => OneGpu {
-            load: |dir, m, l| super::gemma4::load_placed(dir, m, l.draft, &l.o, l.layered),
+            load: |dir, m, l| super::gemma4::load_placed(dir, m, l.draft, &l.o, l.layered, l.rest),
             drafts: true,
             blocks: true,
             heads: false,
@@ -2291,7 +2291,7 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
 /// config alone: the rings and states its sequences take on the executor, which a plan counts before a file is here (src/plan.rs `sizing::size_dynamic_row`).
 /// The end tokens and the checkpoint's dtypes are not read (none of them changes a ring or a state).
 pub fn lowered_of(c: &crate::runtime::config::ModelConfig, max_pos: usize) -> Result<ModelDesc> {
-    lowered_described(&crate::runtime::describe::describe_config(c)?, c.layers().unwrap_or(0), max_pos)
+    lowered_described(&*crate::runtime::describe::described(c)?, c.layers().unwrap_or(0), max_pos)
 }
 
 /// `lowered_of` of the description `d` of a model of `nl` layers, and of the kinds whose loader is the one-GPU route's alone (`one_gpu_own`): attention whose

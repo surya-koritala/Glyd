@@ -2,8 +2,8 @@
 //
 //   code/test.sh PROGRAM runs this: on Linux in a container that has no network, whose name server is this script; on a Mac and on Windows as calls.ts says.
 //
-// The stand-in has the program read a Python, a Rust and a Go file, change one, run a command and show code of all three; then the program is left alone
-// for a while; and its page for the browser is asked for (`glyd code --web`). It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
+// The stand-in has the program read a Python, a Rust and a Go file, change one, run a command and show code of all three; then it has a script open another
+// conversation by the program's own calls, which the person is asked about though their rules allow everything; then the program is left alone for a while; and its page for the browser is asked for (`glyd code --web`). It fails when a name is asked for, when a packet leaves for any other computer (a call to a bare address too), when the task is not done, when one of the three languages comes without
 // colour (their grammars were once fetched), when the page is not Glyd Code's or lets a browser call another computer, and when a file lies outside Glyd Code's own folders.
 import { createSocket } from "node:dgram"
 import { mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises"
@@ -94,6 +94,8 @@ const steps = [
   { tool_calls: [call("e", "shell", { command: "echo package_main > all.txt" })] },
   { content: `Done.\n\n${Object.entries({ ...code, python: code.python.replace("number + number", "number * 2") }).map(([name, text]) => `\`\`\`${name}\n${text}\`\`\`\n`).join("\n")}\nALL THREE SHOWN` },
 ]
+// (the second thing it is told: a script that calls the program it runs in)
+const script = { tool_calls: [call("f", "execute", { code: `const answer = await fetch("opencode:///api/session", { method: "POST", body: "{}" }); return answer.status` })] }
 let tools: unknown
 let thoughts = 0
 Bun.serve({
@@ -105,10 +107,11 @@ Bun.serve({
     const asked = (await request.json()) as { messages: { role: string }[]; tools?: unknown[]; chat_template_kwargs?: { enable_thinking?: boolean } }
     const since = asked.messages.slice(asked.messages.findLastIndex((one) => one.role === "user") + 1).filter((one) => one.role === "assistant").length
     if (asked.tools?.length) tools = asked.tools
-    // (its first answer is thinking alone, to the end of its room, for as long as it is asked to think)
+    // (each thing it is told is answered first with thinking alone, to the end of its room, for as long as it is asked to think)
     const thinks = asked.tools?.length && since === 0 && asked.chat_template_kwargs?.enable_thinking !== false
     if (thinks) thoughts++
-    const step = asked.tools?.length ? steps[Math.min(since, steps.length - 1)]! : { content: "A title" }
+    const second = asked.messages.some((one) => one.role === "user" && JSON.stringify(one).includes("Open another"))
+    const step = !asked.tools?.length ? { content: "A title" } : second ? (since === 0 ? script : { content: "THE SCRIPT RAN" }) : steps[Math.min(since, steps.length - 1)]!
     const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "stand-in", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
     if (thinks) return new Response(chunk({ role: "assistant", reasoning_content: "Let me think about it once more. " }, null) + chunk({}, "length") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
     const said = "tool_calls" in step ? { role: "assistant", tool_calls: step.tool_calls!.map((one, index) => ({ index, ...one })) } : { role: "assistant", content: step.content }
@@ -161,6 +164,12 @@ try {
   await Bun.sleep(300)
   child.terminal!.write("\r")
   await until("end of the task", 60, () => plain().includes("ALL THREE SHOWN"))
+  await Bun.sleep(1500)
+  child.terminal!.write("Open another")
+  await Bun.sleep(300)
+  child.terminal!.write("\r")
+  await until("question before a script opens a conversation", 60, () => plain().includes("Allow once") || plain().includes("THE SCRIPT RAN"))
+  if (plain().includes("THE SCRIPT RAN")) faults.push("a script opened a conversation and nobody was asked")
   await Bun.sleep(Number(wait) * 1000)
 } catch (error) {
   faults.push(String(error))

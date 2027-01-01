@@ -2,7 +2,7 @@ The page's colours: Glyd's theme is the one it begins with, light and dark, in p
 picture, before the program is there, has the same colours.
 
 diff --git a/packages/desktop/apps/desktop/assets/theme.json b/packages/desktop/apps/desktop/assets/theme.json
-index 5e3819a..9182660 100644
+index 5e3819a9..a9e29ea1 100644
 --- a/packages/desktop/apps/desktop/assets/theme.json
 +++ b/packages/desktop/apps/desktop/assets/theme.json
 @@ -1,23 +1,23 @@
@@ -115,7 +115,7 @@ index 5e3819a..9182660 100644
    "text-text-contrast": "grey-50",
    "text-text-faint": "grey-600",
 diff --git a/packages/desktop/apps/desktop/assets/themes.json b/packages/desktop/apps/desktop/assets/themes.json
-index 2b893a0..cac527c 100644
+index 2b893a01..6f51d6ce 100644
 --- a/packages/desktop/apps/desktop/assets/themes.json
 +++ b/packages/desktop/apps/desktop/assets/themes.json
 @@ -1,19 +1,19 @@
@@ -206,10 +206,10 @@ index 2b893a0..cac527c 100644
     "syntax-diff-delete": "#f17471ff"
    }
 diff --git a/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs b/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
-index 94f704e..c9d6597 100644
+index 7c693073..ee5f4743 100644
 --- a/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
 +++ b/packages/desktop/apps/desktop/src/plugin_host/services/session_peer.rs
-@@ -510,11 +510,11 @@ impl theme_binding::Service for ThemeHost {
+@@ -506,11 +506,11 @@ impl theme_binding::Service for ThemeHost {
          let index = crate::palette::pal(dark).theme;
          // Skip initializing the bundled themes catalog when painting unmodified default `oc-2`.
          if index == 0 && session_view::themes::generation() == 0 {
@@ -224,7 +224,7 @@ index 94f704e..c9d6597 100644
                  })
              })
 diff --git a/packages/desktop/apps/web/boot.js b/packages/desktop/apps/web/boot.js
-index 724830f..09b2919 100644
+index a9ace1cf..9c4409a0 100644
 --- a/packages/desktop/apps/web/boot.js
 +++ b/packages/desktop/apps/web/boot.js
 @@ -146,7 +146,7 @@ const LEGACY_SW_CACHE_RE = /^rune-v2-[0-9a-f]{12}$/;
@@ -237,7 +237,7 @@ index 724830f..09b2919 100644
    'opencode.global.dat:rune.settings',
    'opencode.global.dat:theme',
 diff --git a/packages/desktop/apps/web/index.html b/packages/desktop/apps/web/index.html
-index ddbbd44..bc7abeb 100644
+index d8765fb9..a6d9c6e6 100644
 --- a/packages/desktop/apps/web/index.html
 +++ b/packages/desktop/apps/web/index.html
 @@ -23,8 +23,8 @@
@@ -317,14 +317,14 @@ index ddbbd44..bc7abeb 100644
    }
    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; }
 diff --git a/packages/desktop/apps/web/pwa/manifest.webmanifest b/packages/desktop/apps/web/pwa/manifest.webmanifest
-index 14f60a9..72bac9d 100644
+index 14f60a98..da1d8c70 100644
 --- a/packages/desktop/apps/web/pwa/manifest.webmanifest
 +++ b/packages/desktop/apps/web/pwa/manifest.webmanifest
 @@ -1 +1 @@
 -{"id":"./","name":"OpenCode","short_name":"OpenCode","start_url":"./","scope":"./","display":"standalone","display_override":["standalone","minimal-ui"],"orientation":"any","background_color":"#fafafa","theme_color":"#fafafa","user_preferences":{"color_scheme_dark":{"background_color":"#080808","theme_color":"#080808"}},"shortcuts":[{"name":"New session","short_name":"New","url":"./"}],"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"icons/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
 +{"id":"./","name":"OpenCode","short_name":"OpenCode","start_url":"./","scope":"./","display":"standalone","display_override":["standalone","minimal-ui"],"orientation":"any","background_color":"#f4f6f5","theme_color":"#f4f6f5","user_preferences":{"color_scheme_dark":{"background_color":"#070909","theme_color":"#070909"}},"shortcuts":[{"name":"New session","short_name":"New","url":"./"}],"icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-192.png","sizes":"192x192","type":"image/png","purpose":"maskable"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"},{"src":"icons/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
 diff --git a/packages/desktop/crates/opencode-ui/build_themes.rs b/packages/desktop/crates/opencode-ui/build_themes.rs
-index 2129140..c044605 100644
+index 21291407..c0446051 100644
 --- a/packages/desktop/crates/opencode-ui/build_themes.rs
 +++ b/packages/desktop/crates/opencode-ui/build_themes.rs
 @@ -15,7 +15,7 @@ use crate::{
@@ -337,10 +337,10 @@ index 2129140..c044605 100644
  
  struct ThemeSpan {
 diff --git a/packages/desktop/crates/opencode-ui/src/theme_swatch.rs b/packages/desktop/crates/opencode-ui/src/theme_swatch.rs
-index 30539d4..665ba9b 100644
+index 874a9f96..6b3dd527 100644
 --- a/packages/desktop/crates/opencode-ui/src/theme_swatch.rs
 +++ b/packages/desktop/crates/opencode-ui/src/theme_swatch.rs
-@@ -107,7 +107,7 @@ const BUNDLED_SWATCHES: [BundledSwatch; 47] = [
+@@ -108,7 +108,7 @@ const BUNDLED_SWATCHES_INIT: [BundledSwatch; 47] = [
      swatch(199, 7, band(0x272822, 0x31332c, 0x3a3b35, 0xa6e22e, 0xf92672), band(0xeee8d9, 0xfdf8ec, 0xe6e0d1, 0x5e8b00, 0xd91c5c)), // monokai
      swatch(206, 8, band(0x011627, 0x0c2436, 0x183042, 0x82aaff, 0xf78c6c), band(0xe0dfe7, 0xefeff5, 0xd8d8df, 0x4876d6, 0xaa0982)), // nightowl
      swatch(214, 4, band(0x2e3440, 0x363c48, 0x3d434f, 0x88c0d0, 0xd57780), band(0xdcdfe5, 0xeceff4, 0xd4d7de, 0x5e81ac, 0xbf616a)), // nord
@@ -350,7 +350,7 @@ index 30539d4..665ba9b 100644
      swatch(230, 10, band(0x1e222a, 0x292d36, 0x333740, 0x61afef, 0xe06c75), band(0xe4e6eb, 0xf4f6fa, 0xdcdee3, 0x4d85f9, 0xd85462)), // onedarkpro
      swatch(240, 4, band(0x0a0a0a, 0x171717, 0x212121, 0xec5b2b, 0xfff7f1), band(0xefefef, 0xffffff, 0xe7e7e7, 0xec5b2b, 0xc94d24)), // orng
 diff --git a/packages/desktop/crates/opencode-ui/src/themes/bundle.rs b/packages/desktop/crates/opencode-ui/src/themes/bundle.rs
-index f7bf73b..e589a38 100644
+index f7bf73bd..e589a384 100644
 --- a/packages/desktop/crates/opencode-ui/src/themes/bundle.rs
 +++ b/packages/desktop/crates/opencode-ui/src/themes/bundle.rs
 @@ -80,7 +80,7 @@ fn load() -> Option<Arc<str>> {
@@ -363,7 +363,7 @@ index f7bf73b..e589a38 100644
          tokens: Tokens::Asset { json: AssetJson::Static(DEFAULT_OC2_JSON), read: RwLock::new(None) },
      }))
 diff --git a/packages/desktop/crates/opencode-ui/src/themes/web.rs b/packages/desktop/crates/opencode-ui/src/themes/web.rs
-index 84b0614..690c035 100644
+index 4b8ee34c..40038a9c 100644
 --- a/packages/desktop/crates/opencode-ui/src/themes/web.rs
 +++ b/packages/desktop/crates/opencode-ui/src/themes/web.rs
 @@ -79,7 +79,7 @@ fn default_oc2_tokens() -> Tokens {
@@ -385,10 +385,10 @@ index 84b0614..690c035 100644
              .collect(),
      )
 diff --git a/packages/desktop/features/settings/src/pages/appearance.rs b/packages/desktop/features/settings/src/pages/appearance.rs
-index 4a5bfd5..00aab45 100644
+index 9f4dc54c..c839adfe 100644
 --- a/packages/desktop/features/settings/src/pages/appearance.rs
 +++ b/packages/desktop/features/settings/src/pages/appearance.rs
-@@ -350,7 +350,7 @@ fn view_inner(s: &dyn SettingsHost, ops: &dyn AppearanceOps, p: &Pal) -> El {
+@@ -356,7 +356,7 @@ fn view_inner(s: &dyn SettingsHost, ops: &dyn AppearanceOps, p: &Pal) -> El {
      }
      let (current_theme, current_theme_name) = themes
          .get(opencode_ui::themes::index(&st.theme))

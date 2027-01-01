@@ -1,0 +1,630 @@
+The first steps on the page: the box waits until the model and the folder are known; a model stands under its plain name with the one that commands take beside it; the way to
+more models is at the foot of the list; thinking says what it is; the controls have our colours; and in the settings what everybody uses comes first, the rest with a plain line.
+
+diff --git a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
+index 0cbb943a..099a043a 100644
+--- a/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
++++ b/packages/desktop/apps/desktop/src/session/composer/pickers/mod.rs
+@@ -247,11 +247,12 @@ impl PickerHost for App {
+ 
+     fn picker_model_actions(&self) -> Vec<ModelAction> {
+         // (Glyd Code offers nobody's service by itself: those that the person has set up are in the settings, under Providers)
+-        vec![ModelAction::Manage]
++        vec![ModelAction::Connect, ModelAction::Manage]
+     }
+     fn picker_model_action(&mut self, action: ModelAction, tx: &mut Tx) {
+         if action == ModelAction::Connect {
+-            self.open_connect(None, false, tx);
++            self.close_picker(false);
++            crate::plugin_host::run_command(self, "glyd.models", tx);
+         }
+     }
+     fn picker_open_unpaid(&mut self, tx: &mut Tx) -> bool {
+diff --git a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+index 3181d0b9..f6007129 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+@@ -104,7 +104,7 @@ impl ToolbarModelMeta {
+                 let effort: Cow<'static, str> = if model::is_default_effort(&model.variant) {
+                     Cow::Borrowed(t!("common.default"))
+                 } else {
+-                    Cow::Owned(model::effort_label(&model.variant))
++                    Cow::Owned(model::thinks_label(&model.variant))
+                 };
+                 narrow::text_w(effort.as_ref(), UI)
+             });
+diff --git a/packages/desktop/apps/desktop/src/shell/view/draft.rs b/packages/desktop/apps/desktop/src/shell/view/draft.rs
+index 26812ae4..a346bbfc 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/draft.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/draft.rs
+@@ -105,6 +105,29 @@ fn draft_heading() -> El {
+         .child(rune::text(label).color(rune::Color::TRANSPARENT).nowrap())
+ }
+ 
++/// Glyd Code: whether the first look at the models is still out. Until it is back the box would name no model and no folder, though both are chosen: the
++/// place of the box says what is waited for. Eight seconds at the most, so that a server that does not say leaves the box as it is.
++fn looking(s: &App) -> bool {
++    thread_local!(static SINCE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) });
++    if !s.live() || s.composer_ext.pickers.models_loaded() {
++        SINCE.set(None);
++        return false;
++    }
++    let now = *s.now_ms;
++    let since = SINCE.get().unwrap_or(now);
++    SINCE.set(Some(since));
++    now - since < 8_000
++}
++
++/// What stands in the place of the box until then, as tall as it is.
++fn looking_box(p: &Pal) -> El {
++    col().key("draft-composer").w_full().mt(32.0).gap(4.0).child(
++        row().key("draft-looking").role("status").w_full().h(126.0).center().gap(10.0)
++            .child(opencode_ui::widgets::loader().build(&opencode_ui::palette::kit(p)))
++            .child(rune::text("One moment: Glyd looks up the model and the folder").font(UI).color(p.muted)),
++    )
++}
++
+ /// The new-session page, as Desktop's `new-session/view.tsx`: the wordmark about a quarter of
+ /// the way down, the composer 32 below it with where the session will start under that, and the
+ /// wordmark's Easter egg (`egg`) about them while it's out.
+@@ -154,7 +177,11 @@ pub(crate) fn draft_page(s: &App, p: &Pal, panel_sz: (f32, f32)) -> El {
+             slot.last_draft_multiline_fade.set(false);
+         }
+     }
+-    let wrap = rune::region_with("draft-composer", (composer_stamp(s, p), show_folder), || {
++    let looks = looking(s);
++    let wrap = rune::region_with("draft-composer", (composer_stamp(s, p), show_folder, looks), || {
++        if looks {
++            return looking_box(p);
++        }
+         let primary = if missing {
+             crate::location_missing::panel(s, p).max_w(880.0)
+         } else if !egg
+diff --git a/packages/desktop/crates/opencode-i18n/locales/official/en.json b/packages/desktop/crates/opencode-i18n/locales/official/en.json
+index b82870c8..f9fea0fb 100644
+--- a/packages/desktop/crates/opencode-i18n/locales/official/en.json
++++ b/packages/desktop/crates/opencode-i18n/locales/official/en.json
+@@ -1924,11 +1924,11 @@
+   "settings.extensions.console.manage": "Manage {{name}} in Console",
+   "settings.extensions.console.replaced": "Replaces OpenCode Console",
+   "settings.extensions.console.temporary": "Switches temporarily control MCP connections for the current project, not your Console preferences. Server configuration changes can reconnect them.",
+-  "settings.extensions.description": "Manage extensions available on this server",
++  "settings.extensions.description": "What the agent can use beside its own tools: tool servers (MCP), plugins and skills",
+   "settings.extensions.manageConfig": "Manage in opencode.json",
+   "settings.extensions.plugins.loadFailed": "Could not load plugins",
+   "settings.extensions.sources.loadFailed": "Could not load extension sources",
+-  "settings.extensions.tab.mcps": "MCPs",
++  "settings.extensions.tab.mcps": "Tool servers (MCP)",
+   "settings.extensions.tab.plugins": "Plugins",
+   "settings.extensions.tab.skills": "Skills",
+   "settings.general.notifications.agent.description": "Show system notification when the agent is complete or needs attention",
+@@ -2002,7 +2002,7 @@
+   "settings.general.sounds.questions.description": "Play sound when the agent asks a question",
+   "settings.general.sounds.questions.title": "Questions",
+   "settings.helpFeedback": "Help & feedback",
+-  "settings.models.description": "Choose which models appear in model picker",
++  "settings.models.description": "Choose which models are in the list where you pick one",
+   "settings.models.disableAll": "Disable all models",
+   "settings.models.enableAll": "Enable all models",
+   "settings.models.title": "Models",
+@@ -2085,7 +2085,7 @@
+   "settings.providers.connected.environmentDescription": "Connected from your environment variables",
+   "settings.providers.console.available.one": "{{count}} provider available",
+   "settings.providers.console.available.other": "{{count}} providers available",
+-  "settings.providers.description": "Connect and manage model providers",
++  "settings.providers.description": "Where models come from. Those of this computer need no account; add a company's here if you have an account with it",
+   "settings.providers.disconnect.consoleDescription.one": "Your sign-in will be removed and {{count}} provider from {{workspace}} will no longer be available.",
+   "settings.providers.disconnect.consoleDescription.other": "Your sign-in will be removed and {{count}} providers from {{workspace}} will no longer be available.",
+   "settings.providers.disconnect.description": "Its saved credentials will be removed and its models will no longer be available.",
+@@ -2097,7 +2097,7 @@
+   "settings.providers.tag.custom": "Custom",
+   "settings.providers.tag.environment": "Environment",
+   "settings.providers.tag.other": "Other",
+-  "settings.providers.title": "Providers",
++  "settings.providers.title": "Model services",
+   "settings.roles.description": "Choose models for subagents and background tasks",
+   "settings.roles.sameAsSession": "Same as session",
+   "settings.roles.section.background": "Background",
+@@ -2122,8 +2122,8 @@
+   "settings.search.result": "{{title}}, {{scope}}, {{page}}",
+   "settings.search.result.unscoped": "{{title}}, {{page}}",
+   "settings.search.results": "Settings results",
+-  "settings.section.server": "Server",
+-  "settings.server.description": "Manage this server’s connection and preferences",
++  "settings.section.server": "Connection",
++  "settings.server.description": "The program that this page talks to. It runs on the computer where you started Glyd Code",
+   "settings.server.preferences.websearch.description": "Select the search provider agents use to search the web",
+   "settings.server.preferences.websearch.title": "Third-party search",
+   "settings.server.section.connection": "Connection",
+@@ -2134,7 +2134,7 @@
+   "settings.server.unreachable.edit": "Edit server",
+   "settings.server.unreachable.retry": "Retry",
+   "settings.server.unreachable.title": "Can't reach {{server}}",
+-  "settings.servers.description": "Manage server connections",
++  "settings.servers.description": "The program that this page talks to. It runs on the computer where you started Glyd Code",
+   "settings.servers.hidden": "Hidden",
+   "settings.shortcuts.addKey": "Add a key",
+   "settings.shortcuts.conflict.description": "{{keybind}} is already assigned to {{titles}}.",
+@@ -2162,7 +2162,7 @@
+   "settings.tab.projects": "Projects",
+   "settings.tab.servers": "Servers",
+   "settings.tab.shortcuts": "Shortcuts",
+-  "settings.tab.workspaces": "Worktrees",
++  "settings.tab.workspaces": "Project copies (worktrees)",
+   "settings.timeline.advanced": "Advanced",
+   "settings.timeline.advanced.description": "Set placement and details for each activity category.",
+   "settings.timeline.category.commentary": "Commentary",
+@@ -2231,7 +2231,7 @@
+   "settings.workspaces.deleteWithoutSessions.confirm.one": "This will permanently delete {{count}} worktree without linked sessions.",
+   "settings.workspaces.deleteWithoutSessions.confirm.other": "This will permanently delete {{count}} worktrees without linked sessions.",
+   "settings.workspaces.deleteWithoutSessions.warning": "Worktrees with unmerged changes or active locations will be kept.",
+-  "settings.workspaces.description": "Review worktrees and manage disk usage",
++  "settings.workspaces.description": "Separate copies of a project, so that the agent can work in one while you work in another",
+   "settings.workspaces.empty": "No worktrees yet",
+   "settings.workspaces.empty.description": "Worktrees created in OpenCode will appear here",
+   "settings.workspaces.filter.all": "All projects",
+diff --git a/packages/desktop/crates/opencode-kit/src/model/mod.rs b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+index e9ff7d52..f1089892 100644
+--- a/packages/desktop/crates/opencode-kit/src/model/mod.rs
++++ b/packages/desktop/crates/opencode-kit/src/model/mod.rs
+@@ -220,6 +220,15 @@ pub fn effort_label(s: &str) -> String {
+     s.split(['-', '_']).filter(|w| !w.is_empty()).map(capitalize).collect::<Vec<_>>().join(" ")
+ }
+ 
++/// Glyd Code: how much a model thinks, as it stands beside its name, where a bare "Medium" reads like a size.
++pub fn thinks_label(s: &str) -> String {
++    match s {
++        "none" => "thinking off".into(),
++        "thinking" => "thinking on".into(),
++        _ => format!("thinks: {}", effort_label(s).to_lowercase()),
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum ToolStatus {
+     Pending,
+diff --git a/packages/desktop/crates/opencode-pickers/src/lib.rs b/packages/desktop/crates/opencode-pickers/src/lib.rs
+index 2ca51a71..e1a48c8e 100644
+--- a/packages/desktop/crates/opencode-pickers/src/lib.rs
++++ b/packages/desktop/crates/opencode-pickers/src/lib.rs
+@@ -79,7 +79,7 @@ pub enum ModelAction {
+ 
+ impl ModelAction {
+     pub fn label(self) -> &'static str {
+-        match self { Self::Connect => opencode_i18n::t!("command.provider.connect"), Self::Manage => opencode_i18n::t!("dialog.model.manage") }
++        match self { Self::Connect => "Get more models for this computer", Self::Manage => opencode_i18n::t!("dialog.model.manage") }
+     }
+ }
+ 
+diff --git a/packages/desktop/crates/opencode-pickers/src/presets/tune.rs b/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
+index 73668c62..37629549 100644
+--- a/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
++++ b/packages/desktop/crates/opencode-pickers/src/presets/tune.rs
+@@ -4,7 +4,7 @@
+ use opencode_kit::model::effort_label;
+ use opencode_ui::palette::{Elevate as _, Pal};
+ use rune::{
+-    Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, icon, row, spacer, text,
++    Align, Color, El, Side, Spring, TextStyle, Transition, Tx, col, el, icon, row, spacer, text,
+ };
+ use rune_theme_opencode::icons as ic;
+ 
+@@ -27,10 +27,21 @@ const MARGIN: f32 = 8.0;
+ const LEVEL_PAD_CHARS: f32 = 3.0;
+ const FOOTNOTE: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0);
+ 
++/// Glyd Code: a model that thinks or does not is switched on and off.
++fn thinking_label(level: &str) -> Option<&'static str> {
++    match level {
++        "none" => Some("Off"),
++        "thinking" => Some("On"),
++        _ => None,
++    }
++}
++
+ #[inline(never)]
+ fn level_button_face(p: &Pal, level: &str, on: bool, crowded: bool) -> El {
+-    let label = short_effort_label(level, crowded);
+-    let tip = effort_label(level);
++    let (label, tip) = match thinking_label(level) {
++        Some(word) => (word.to_owned(), word.to_owned()),
++        None => (short_effort_label(level, crowded), effort_label(level)),
++    };
+     let key_name = format!("preset-level-{level}");
+     let btn = row()
+         .key(key_name)
+@@ -66,6 +77,12 @@ fn level_button_face(p: &Pal, level: &str, on: bool, crowded: bool) -> El {
+ #[inline(never)]
+ fn tune_bar_frame(p: &Pal, buttons: Vec<El>, speed: Option<El>) -> El {
+     let has_levels = !buttons.is_empty();
++    // (Glyd Code says what the levels are of)
++    let name = has_levels.then(|| text("Thinking").key("model-presets-thinking").font(SMALL_MED).color(p.text).nowrap());
++    let about = has_levels.then(|| {
++        text("Thinks before it answers: better for hard questions, slower for easy ones.")
++            .key("model-presets-thinking-about").font(SMALL).color(p.muted).wrap().w_full().px(16.0).pb(10.0)
++    });
+     let mut level_track = row()
+         .key("model-presets-levels")
+         .role("group")
+@@ -89,9 +106,11 @@ fn tune_bar_frame(p: &Pal, buttons: Vec<El>, speed: Option<El>) -> El {
+                 .padding(8.0)
+                 .gap(6.0)
+                 .center_y()
++                .children(name.map(|n| el().pl(8.0).child(n)))
+                 .child(if has_levels { level_track } else { spacer() })
+                 .children(speed),
+         )
++        .children(about)
+ }
+ 
+ pub(super) fn tune_bar<S: PickerHost>(s: &S, p: &Pal, row_item: &Row<'_>, offered: &[Speed], menu_w: f32) -> El {
+diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view.rs b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
+index 4a8f4f1e..d94df72b 100644
+--- a/packages/desktop/crates/opencode-pickers/src/presets/view.rs
++++ b/packages/desktop/crates/opencode-pickers/src/presets/view.rs
+@@ -5,7 +5,7 @@ mod details;
+ mod rows;
+ mod sections;
+ 
+-use opencode_kit::model::{Model, ModelRef, effort_label};
++use opencode_kit::model::{Model, ModelRef, thinks_label};
+ use opencode_ui::palette::{Elevate as _, Pal};
+ use opencode_ui::popover as pop;
+ use opencode_ui::style::UI;
+@@ -150,7 +150,7 @@ fn trigger_label<'a>(pk: &'a Pickers, sel: &'a ModelRef) -> TriggerLabel<'a> {
+         provider: full.and_then(|name| visible_provider(pk, sel, name)),
+         full,
+         go: crate::go_badge::is_go(&sel.provider),
+-        effort: (item.is_some() && !variant.is_empty()).then(|| effort_label(variant)),
++        effort: (item.is_some() && !variant.is_empty()).then(|| thinks_label(variant)),
+         speed,
+     }
+ }
+@@ -283,6 +283,7 @@ mod layer_ops {
+         fn search_header(&self, p: &Pal, active_desc: String) -> El;
+         fn list_section(&self, p: &Pal, args: ListSectionArgs<'_, '_>) -> El;
+         fn tune_bar(&self, p: &Pal, row: &Row<'_>, offered: &[Speed], menu_w: f32) -> El;
++        fn more_models(&self, p: &Pal) -> Option<El>;
+         fn wire_surface(&self, surface: El) -> El;
+         fn speed_submenu(&self, p: &Pal, args: SpeedSubmenuArgs<'_, '_>) -> El;
+     }
+@@ -318,6 +319,15 @@ mod layer_ops {
+         fn tune_bar(&self, p: &Pal, row: &Row<'_>, offered: &[Speed], menu_w: f32) -> El {
+             tune::tune_bar::<S>(self, p, row, offered, menu_w)
+         }
++        fn more_models(&self, p: &Pal) -> Option<El> {
++            let action = crate::ModelAction::Connect;
++            self.picker_model_actions().contains(&action).then(|| {
++                super::more_models_face(p, action.label()).on_press(move |s: &mut S, tx: &mut rune::Tx| {
++                    tx.instant();
++                    s.picker_model_action(action, tx);
++                })
++            })
++        }
+         fn wire_surface(&self, surface: El) -> El {
+             surface.on_press(|_: &mut S| {})
+         }
+@@ -335,6 +345,15 @@ mod layer_ops {
+     }
+ }
+ 
++/// The last line of the list: the models that are not on this computer yet.
++fn more_models_face(p: &Pal, label: &'static str) -> El {
++    col().key("model-presets-more").w_full().child(rune::hairline(p.border_muted).w_full()).child(
++        row().key("model-presets-more-button").role("button").label_static(label).preserve_focus_on_press(true).w_full().h(36.0).px(15.0).gap(8.0).center_y().hover(p.hover)
++            .child(rune::icon(&rune_theme_opencode::icons::PLUS, 16.0).color(p.icon_muted))
++            .child(text(label).font(SMALL).color(p.text)),
++    )
++}
++
+ #[inline(never)]
+ fn layer_inner(
+     s: &dyn preset_ops::PresetOps,
+@@ -413,6 +432,7 @@ fn layer_inner(
+             .child(search_bar)
+             .child(list_body)
+             .children(tune)
++            .children(ops.more_models(p))
+     });
+ 
+     let surface = ops
+diff --git a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
+index 2e8740b4..deea9620 100644
+--- a/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
++++ b/packages/desktop/crates/opencode-pickers/src/presets/view/rows.rs
+@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
+ use std::ops::Range;
+ use std::rc::Rc;
+ 
+-use opencode_kit::model::effort_label;
++use opencode_kit::model::thinks_label;
+ use opencode_search::case_fold::{contains_fold, lower_query};
+ use opencode_ui::palette::Pal;
+ use opencode_ui::virtual_key::{with_prefixed_key, with_u64_key};
+@@ -38,6 +38,16 @@ pub(super) struct PresetRowData<'a> {
+     pub(super) total: usize,
+ }
+ 
++/// What stands beside a model's name: its provider where the heading does not say it. Glyd Code: a model of this computer has a plain name, and beside it the one that commands take.
++fn beside<'d>(d: &'d PresetRowData<'_>) -> Option<&'d str> {
++    command_name(d).or(d.provider)
++}
++
++/// The name that commands take, of a model of this computer that has a plain one.
++fn command_name<'d>(d: &'d PresetRowData<'_>) -> Option<&'d str> {
++    (d.r.model.provider() == "glyd").then(|| d.r.model.id()).filter(|id| *id != &*d.r.model.name)
++}
++
+ #[inline(never)]
+ fn preset_row_hash(
+     type_id: TypeId,
+@@ -129,20 +139,22 @@ fn preset_row_inner(
+         .shrink()
+         .child(name_el);
+     if let Some(variant) = d.r.preset.variant.as_deref() {
+-        let eff = effort_label(variant);
++        let eff = thinks_label(variant);
+         name_group = name_group.child(text(eff).font(ROW_TEXT).color(super::effort_ink(p)));
+     }
+     if let Some(sp) = d.r.preset.speed.as_deref() {
+         name_group = name_group.child(speed_mark(p, sp, bolts_of(sp, d.offered)));
+     }
+-    if let Some(provider) = d.provider {
++    if let Some(provider) = beside(d) {
++        // (Glyd Code: a plain name keeps its room, and the command's name beside it gives way first)
++        let gives_way = if command_name(d).is_some() { 1000.0 } else { 1.0 };
+         name_group = name_group.child(
+             text(["·  ", provider].concat())
+                 .key("preset-provider")
+                 .font(ROW_TEXT)
+                 .color(p.faint)
+                 .truncate_fade()
+-                .shrink()
++                .shrink_by(gives_way)
+                 .help_when_truncated(provider)
+                 .help_above(),
+         );
+@@ -255,12 +267,12 @@ fn preset_row_inner(
+     }
+     let mut row_label = offer_name(&d.r.model.name, d.offer).to_owned();
+     if let Some(variant) = d.r.preset.variant.as_deref() {
+-        crate::view::push_label_part(&mut row_label, &effort_label(variant));
++        crate::view::push_label_part(&mut row_label, &thinks_label(variant));
+     }
+     if let Some(sp) = d.r.preset.speed.as_deref() {
+         crate::view::push_label_part(&mut row_label, &speed_name(Some(sp)));
+     }
+-    if let Some(provider) = d.provider {
++    if let Some(provider) = beside(d) {
+         row_label.push_str(", ");
+         row_label.push_str(provider);
+     }
+diff --git a/packages/desktop/crates/opencode-pickers/src/view.rs b/packages/desktop/crates/opencode-pickers/src/view.rs
+index f2c08025..0c875826 100644
+--- a/packages/desktop/crates/opencode-pickers/src/view.rs
++++ b/packages/desktop/crates/opencode-pickers/src/view.rs
+@@ -4,7 +4,7 @@
+ use std::borrow::Cow;
+ use std::rc::Rc;
+ 
+-use opencode_kit::model::{ModelRef, capitalize, effort_label, is_default_effort};
++use opencode_kit::model::{ModelRef, capitalize, is_default_effort, thinks_label};
+ use opencode_ui::focus::FocusExt;
+ use opencode_ui::palette::Pal;
+ use opencode_ui::popover::{self as pop, MENU, Opt};
+@@ -570,7 +570,7 @@ pub fn effort_trigger<S: PickerHost>(s: &S, p: &Pal, variant: &str, chevron: boo
+     let label = if default {
+         Cow::Borrowed(opencode_i18n::t!("common.default"))
+     } else {
+-        Cow::Owned(effort_label(variant))
++        Cow::Owned(thinks_label(variant))
+     };
+     let button = trigger(s, p, Kind::Effort, &label, p.muted, chevron);
+     let shown = opencode_ui::style::hover_none()
+diff --git a/packages/desktop/crates/opencode-pickers/src/view/embedded.rs b/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
+index 80eab91f..5795a5d3 100644
+--- a/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
++++ b/packages/desktop/crates/opencode-pickers/src/view/embedded.rs
+@@ -1,6 +1,6 @@
+ //! Picker triggers anchored to a secondary (embedded) composer such as a `/btw` side thread.
+ 
+-use opencode_kit::model::effort_label;
++use opencode_kit::model::thinks_label;
+ use opencode_ui::palette::Pal;
+ use opencode_ui::popover as pop;
+ use rune::{El, Tx};
+@@ -42,7 +42,7 @@ pub fn embedded<S: PickerHost>(s: &S, p: &Pal, scope: &str, selection: &Selectio
+         let label = if is_default_effort(&m.variant) {
+             opencode_i18n::t!("common.default").to_owned()
+         } else {
+-            effort_label(&m.variant)
++            thinks_label(&m.variant)
+         };
+         items.push(bind(trigger(s, p, Kind::Effort, &label, p.muted, true), Kind::Effort));
+     }
+diff --git a/packages/desktop/crates/opencode-ui/src/palette.rs b/packages/desktop/crates/opencode-ui/src/palette.rs
+index b2663a29..020369d8 100644
+--- a/packages/desktop/crates/opencode-ui/src/palette.rs
++++ b/packages/desktop/crates/opencode-ui/src/palette.rs
+@@ -759,9 +759,7 @@ fn kit_from(p: &Pal) -> Kit {
+     // The kit's controls ring in the app's `border-focus` (`assets/theme.json`), the same as
+     // `crate::focus`, in the default theme too.
+     k.c.border_focus = p.v2.border_focus;
+-    if p.theme == 0 {
+-        return k;
+-    }
++    // (Glyd Code: in the default theme too, whose colours are ours and not the kit's own)
+     let c = &mut k.c;
+     (c.page, c.bg_base, c.bg_deep, c.layer_01, c.layer_02, c.layer_03, c.layer_04) = (p.bg_deep, p.bg_base, p.bg_deep, p.layer1, p.layer2, p.layer3, p.q.layer4);
+     (c.bg_contrast, c.bg_accent, c.bg_button_neutral, c.bg_icon_button_contrast) = (p.contrast, p.bg_accent, p.q.neutral, p.q.submit);
+diff --git a/packages/desktop/crates/session-view/src/turn_errors.rs b/packages/desktop/crates/session-view/src/turn_errors.rs
+index 67700104..794a07b8 100644
+--- a/packages/desktop/crates/session-view/src/turn_errors.rs
++++ b/packages/desktop/crates/session-view/src/turn_errors.rs
+@@ -760,7 +760,7 @@ fn switched_divider_inner(
+     }
+     words = words.child(faint(p, "label", label));
+     if let Some(v) = variant {
+-        words = words.child(dot("dot")).child(text(effort_label(v)).key("variant").font(UI).color(p.faint));
++        words = words.child(dot("dot")).child(text(opencode_kit::model::thinks_label(v)).key("variant").font(UI).color(p.faint));
+     }
+     crate::compaction::divider_of_inner(p, words, run)
+ }
+diff --git a/packages/desktop/features/settings/src/pages/providers/view.rs b/packages/desktop/features/settings/src/pages/providers/view.rs
+index 46e1d79b..c4d5a094 100644
+--- a/packages/desktop/features/settings/src/pages/providers/view.rs
++++ b/packages/desktop/features/settings/src/pages/providers/view.rs
+@@ -188,7 +188,7 @@ pub(super) fn confirmation_any<H: 'static>(host: &dyn Any, p: &Pal, cx: &Cx<H>)
+ }
+ 
+ fn source(i: Option<&Integration>) -> &'static str {
+-    let Some(i) = i else { return t!("settings.providers.tag.other") };
++    let Some(i) = i else { return "On this computer" };
+     match i.connections.iter().find(|c| c.credential) {
+         Some(c) if c.method == "key" => t!("provider.connect.method.apiKey"),
+         Some(_) => t!("settings.providers.tag.account"),
+diff --git a/packages/desktop/features/settings/src/shell.rs b/packages/desktop/features/settings/src/shell.rs
+index 70293520..351887a3 100644
+--- a/packages/desktop/features/settings/src/shell.rs
++++ b/packages/desktop/features/settings/src/shell.rs
+@@ -68,11 +68,12 @@ pub fn groups(s: &dyn SettingsHost) -> Vec<Vec<Page>> {
+ /// Like [`groups`], reusing a pre-fetched `plugin_pages` slice.
+ pub(crate) fn groups_with(s: &dyn SettingsHost, plugin_pages: &[PluginPageMeta]) -> Vec<Vec<Page>> {
+     let client = vec![Page::General, Page::Appearance, Page::Notifications, Page::Shortcuts];
+-    let mut server = vec![Page::Providers, Page::Models];
++    // (Glyd Code: its own page and what everybody uses come first, and what needs a word of explanation last)
++    let mut server = vec![Page::Models];
+     if is_builtin_page_visible(s, &Page::Roles) {
+         server.push(Page::Roles);
+     }
+-    server.extend([Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers]);
++    server.extend([Page::Projects, Page::Extensions]);
+     let mut plugins = Vec::new();
+     let mut last = Vec::new();
+     for p in plugin_pages {
+@@ -84,8 +85,8 @@ pub(crate) fn groups_with(s: &dyn SettingsHost, plugin_pages: &[PluginPageMeta])
+             plugins.push(Page::Plugin(p.id.clone()));
+         }
+     }
+-    last.extend([Page::Experimental, Page::About]);
+-    [client, server, plugins, last].into_iter().filter(|group| !group.is_empty()).collect()
++    last.extend([Page::Providers, Page::Worktrees, Page::Servers, Page::Experimental, Page::About]);
++    [plugins, client, server, last].into_iter().filter(|group| !group.is_empty()).collect()
+ }
+ 
+ /// Whether a built-in Settings page is included in [`groups_with`].
+diff --git a/packages/desktop/plugins/context/locales/en.json b/packages/desktop/plugins/context/locales/en.json
+index fe625faf..f5197292 100644
+--- a/packages/desktop/plugins/context/locales/en.json
++++ b/packages/desktop/plugins/context/locales/en.json
+@@ -37,14 +37,14 @@
+   "category.codeMode": "Code Mode",
+   "category.files": "Files",
+   "category.skills": "Skills",
+-  "category.agentsGlobal": "AGENTS.md (global)",
+-  "category.agentsGlobalShort": "Global AGENTS",
+-  "category.agentsGlobalCount.one": "AGENTS.md ({{count}} global)",
+-  "category.agentsGlobalCount.other": "AGENTS.md ({{count}} global)",
+-  "category.agentsLocal": "AGENTS.md (project)",
+-  "category.agentsLocalShort": "Project AGENTS",
+-  "category.agentsLocalCount.one": "AGENTS.md ({{count}} dir)",
+-  "category.agentsLocalCount.other": "AGENTS.md ({{count}} dirs)",
++  "category.agentsGlobal": "Your notes to the agent (AGENTS.md)",
++  "category.agentsGlobalShort": "Your notes",
++  "category.agentsGlobalCount.one": "Your notes to the agent ({{count}})",
++  "category.agentsGlobalCount.other": "Your notes to the agent ({{count}})",
++  "category.agentsLocal": "The project's notes to the agent (AGENTS.md)",
++  "category.agentsLocalShort": "Project notes",
++  "category.agentsLocalCount.one": "The project's notes to the agent ({{count}})",
++  "category.agentsLocalCount.other": "The project's notes to the agent ({{count}})",
+   "category.mcp": "MCP instructions",
+   "category.mcpShort": "MCP",
+   "category.toolCatalog": "Tool catalog",
+diff --git a/packages/tui/src/component/dialog-variant.tsx b/packages/tui/src/component/dialog-variant.tsx
+index b2811fb6..04ed1828 100644
+--- a/packages/tui/src/component/dialog-variant.tsx
++++ b/packages/tui/src/component/dialog-variant.tsx
+@@ -23,7 +23,8 @@ export function DialogVariant() {
+       .filter((variant) => variant !== "default")
+       .map((variant) => ({
+         value: variant,
+-        title: variant,
++        // (a model that thinks or does not: "thinking" and "none")
++        title: variant === "none" ? "off" : variant === "thinking" ? "on" : variant,
+         onSelect: () => {
+           dialog.clear()
+           local.model.variant.set(variant)
+@@ -34,7 +35,7 @@ export function DialogVariant() {
+   return (
+     <DialogSelect<string>
+       options={options()}
+-      title={"Select variant"}
++      title={"How much the model thinks"}
+       renderFilter={!newDesigns()}
+       current={local.model.variant.current() ?? "default"}
+       flat={true}
+diff --git a/packages/tui/src/component/prompt/metadata.tsx b/packages/tui/src/component/prompt/metadata.tsx
+index c835e0bf..05599d10 100644
+--- a/packages/tui/src/component/prompt/metadata.tsx
++++ b/packages/tui/src/component/prompt/metadata.tsx
+@@ -1,6 +1,7 @@
+ import { RGBA, TextAttributes, type BoxRenderable } from "@opentui/core"
+ import { useTerminalDimensions } from "../../util/terminal-dimensions"
+ import { createMemo, createSignal, Show } from "solid-js"
++import { GlydName } from "@opencode/util/glyd-name"
+ import { useTheme } from "../../context/theme"
+ import { Locale } from "../../util/locale"
+ import { stringWidth } from "../../util/string-width"
+@@ -33,7 +34,7 @@ export function PromptMetadataRow(props: {
+       auto: props.auto,
+       model: props.model,
+       provider: props.provider,
+-      variant: props.variant,
++      variant: props.variant && GlydName.thinks(props.variant),
+       limit: props.limit?.text,
+     })
+   })
+diff --git a/packages/tui/test/command-selection.test.tsx b/packages/tui/test/command-selection.test.tsx
+index 7f3084ef..c260715d 100644
+--- a/packages/tui/test/command-selection.test.tsx
++++ b/packages/tui/test/command-selection.test.tsx
+@@ -75,7 +75,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     // DialogSelect focuses its filter on a timer; typing earlier is dropped and Enter picks "Default".
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Select variant") &&
++        frame.includes("How much the model thinks") &&
+         frame.includes("low") &&
+         setup.renderer.currentFocusedRenderable instanceof InputRenderable,
+     )
+@@ -84,7 +84,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     setup.mockInput.pressEnter()
+     await setup.waitForFrame(
+       (frame) =>
+-        frame.includes("Plan · second model Demo · low") &&
++        frame.includes("Plan · second model Demo · thinks: low") &&
+         setup.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+     )
+     await setup.mockInput.typeText("/review selected input")
+@@ -94,7 +94,7 @@ test("custom commands commit the captured agent, model and variant before execut
+     expect(mutations).toEqual([{ type: "agent", body: { agent: "plan" } }])
+ 
+     // A later local edit must not change the in-flight command's selection.
+-    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · low"))
++    await waitForFrame(setup, (frame) => frame.includes("Plan · second model Demo · thinks: low"))
+     setup.mockInput.pressKey("F7")
+     await waitForFrame(setup, (frame) => frame.includes("high"))
+     agent.resolve(new Response(null, { status: 204 }))
+diff --git a/packages/tui/test/component/dialog-variant.test.tsx b/packages/tui/test/component/dialog-variant.test.tsx
+index fdc46c78..5c9883ac 100644
+--- a/packages/tui/test/component/dialog-variant.test.tsx
++++ b/packages/tui/test/component/dialog-variant.test.tsx
+@@ -11,7 +11,7 @@ test("variant picker can explicitly reset an agent variant", async () => {
+   })
+   expect(setup.local.model.variant.current()).toBe("high")
+   setup.dialog.replace(() => <DialogVariant />)
+-  await setup.waitForFrame((frame) => frame.includes("Select variant") && frame.includes("Default"))
++  await setup.waitForFrame((frame) => frame.includes("How much the model thinks") && frame.includes("Default"))
+   // The dialog paints before its deferred filter focus is ready for typing.
+   if (!(setup.renderer.currentFocusedRenderable instanceof InputRenderable))
+     await once(setup.renderer, CliRenderEvents.FOCUSED_RENDERABLE)

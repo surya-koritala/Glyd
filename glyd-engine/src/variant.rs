@@ -670,7 +670,7 @@ pub fn show_cmd(a: &crate::args::Args) -> i32 {
     }
     match crate::service::hub_model(name, &m) {
         Ok((repo, level)) => {
-            let here = crate::models::scan(&crate::hub::hub_cache(), &m).iter().any(|l| l.repo == repo);
+            let here = crate::models::scan(&crate::hub::hub_cache(), &m).iter().any(|l| l.repo == repo && l.part.is_none());
             println!(
                 "{name}: the model {repo}{}, {}",
                 level.map(|l| format!(" at level {l}")).unwrap_or_default(),

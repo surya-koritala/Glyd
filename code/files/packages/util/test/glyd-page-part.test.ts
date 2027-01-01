@@ -1,0 +1,137 @@
+import { expect, mock, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import path from "node:path"
+
+// The page's own part of Glyd (packages/desktop/plugins/glyd) beside stand-ins for the page: its settings are drawn with every group open and every button pressed, by a person who
+// says yes, by one who says no, and with a Glyd that refuses. It is a script that only the built page runs, so nothing else would see it stop.
+const dir = path.join(import.meta.dir, "../../desktop/plugins/glyd")
+const texts: Record<string, string> = JSON.parse(readFileSync(path.join(dir, "locales/en.json"), "utf8"))
+
+type Node = { readonly args: readonly any[] }
+const isNode = (value: unknown): value is Node => typeof value === "object" && value !== null && Array.isArray((value as any).args)
+
+let begin: (ctx: unknown) => void = () => {}
+const drawing = new Set(["init.js", "settings.js"].flatMap((name) => [...readFileSync(path.join(dir, name), "utf8").matchAll(/\bui\.(\w+)\(/g)].map((one) => one[1]!)))
+mock.module("@opencode/ui", () => Object.fromEntries([...drawing].map((name) => [name, (...args: unknown[]) => ({ args })])))
+mock.module("@opencode/plugin", () => ({ defineWindow: (start: typeof begin) => (begin = start) }))
+
+const signal = () => {
+  const heard: ((...args: unknown[]) => void)[] = []
+  return { Connect: (one: (typeof heard)[number]) => void heard.push(one), Fire: (...args: unknown[]) => heard.forEach((one) => one(...args)) }
+}
+
+const row = (part: string, key: string, more: object = {}) => ({
+  key, part, flag: "--flag", title: key, text: "What it does.", choices: null, entry: "a number", value: null, shown: "1", source: "default", held: null, default: "1", changed: false, ...more,
+})
+const group = (id: string) => ({ id, title: id, text: "What is in it.", rows: [row(id, `${id}_set`, { source: "Set in your settings file", changed: true }), row(id, `${id}_held`, { held: "Not here." })] })
+const first = { id: "model", title: "This model: m", text: "", first: true, rows: [row("model.own", "context"), row("model.own", "level", { choices: [{ value: "wren", label: "Small" }] })] }
+
+/** What Glyd says to each question of the page. */
+const answers: Record<string, (asked: any) => unknown> = {
+  show: () => ({ parts: [first, group("answers"), group("network")], all: "All settings", back: "All back", last: "Kept.", try: { title: "Find the best", text: "Tries.", label: "Try them" } }),
+  fits: () => ({ context: { words: "Up to 65,536 fit." } }),
+  file: () => ({ changed: false }),
+  load: () => ({ words: "loaded" }),
+  unload: () => ({ words: "out" }),
+  check: () => ({ ask: true, again: true, words: "To change this", ways: [{ when: "after", label: "Save" }] }),
+  save: () => ({ words: "Saved", again: true }),
+  defaults: (asked) => (asked.yes ? { words: "done", again: true } : { words: "These go back", label: "All back" }),
+  models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }] }),
+  remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove it" }),
+  own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace it" }),
+  more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped" } }),
+  look: () => ({ id: "org/x", title: "X", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/x" }),
+  pull: () => ({}),
+  try: (asked) => (asked.answer ? { words: "Written" } : { running: asked.begin === true, found: !asked.begin, words: ["1 of 4"], choices: [{ when: "1", label: "Use 1" }] }),
+}
+
+test("the page's settings of Glyd are drawn, and every button of theirs does its work", async () => {
+  const wrong: string[] = []
+  const told = (where: string) => (error: any) => void wrong.push(`${where}: ${error?.stack ?? error}`)
+  const run = async (where: string, work: () => unknown) => {
+    try {
+      await work()
+    } catch (error) {
+      told(where)(error)
+    }
+  }
+  ;(globalThis as any).task = { spawn: (work: () => unknown) => void run("task", work), wait: () => Bun.sleep(1) }
+  let mode = "yes"
+  let taken = 0
+  let typed = 0
+  const asked = new Set<string>()
+  const pages: any[] = []
+  const slots: any[] = []
+  const speeds: unknown[] = []
+  const commands: any[] = []
+  const nothing = () => {}
+  const services: Record<string, unknown> = {
+    I18n: {
+      Number: String,
+      T: (key: string, values: Record<string, unknown> = {}) => {
+        if (texts[key] === undefined) wrong.push(`${key}: no such text`)
+        return String(texts[key]).replace(/\{\{(\w+)\}\}/g, (_, name) => (values[name] === undefined && wrong.push(`${key}: no ${name}`), String(values[name])))
+      },
+    },
+    Server: {
+      Connected: signal(),
+      OnEvent: signal,
+      RpcAsync: async (id: string, method: string, input: unknown) => {
+        if (id === "glyd") return { ok: true, json: { output: method === "models" ? [{ id: "m", level: "wren", here: true, state: "ready", window: 65_536, held: 4e9, cards: 1, card: 5e10 }] : { now: 42.4, last: 40 } } }
+        asked.add(method)
+        const refused = mode === "refused" && !["show", "file", "models", "more"].includes(method)
+        return { ok: true, json: { output: refused ? { trouble: "no" } : { said: answers[method]!(input) } } }
+      },
+    },
+    Sessions: { Routed: () => ({ busy: true, providerId: "glyd" }), RoutedChanged: signal() },
+    Composer: { Model: () => ({ providerId: "glyd", modelId: "m", variant: "thinking" }), PickerChanged: signal(), TextChanged: signal(), SetText: nothing, Focus: nothing, SetModel: nothing },
+    Models: { List: () => ["m", "helper"].map((modelId) => ({ providerId: "glyd", modelId, name: `${modelId}, small` })) },
+    Dialog: {
+      AnyOpen: () => false,
+      AlertAsync: async () => {},
+      ConfirmAsync: async () => mode !== "no",
+      // (whoever is refused gives up after a while)
+      PromptAsync: async () => (mode === "no" || (mode === "refused" && typed++ % 3 === 2) ? null : "typed"),
+      SelectAsync: async (one: { options: { value: string }[] }) => (mode === "no" ? null : one.options[taken++ % one.options.length]!.value),
+    },
+    Toast: { Success: nothing, Info: nothing, Error: nothing },
+    Layout: { OpenSettings: nothing },
+    Theme: { AnswerSpeed: (on?: boolean) => (speeds.push(on), on ?? true) },
+  }
+  const disposing = signal()
+  require(path.join(dir, "init.js"))
+  begin({
+    GetService: (name: string) => services[name],
+    CreateSignal: signal,
+    Disposing: disposing,
+    AddSlot: (one: unknown) => slots.push(one),
+    AddCommand: (one: unknown) => commands.push(one),
+    AddSettingsPage: (one: unknown) => (pages.push(one), { Withdraw: nothing }),
+  })
+  await Bun.sleep(30)
+  const drawn = (target?: string) => pages.at(-1).render({}, { target })
+  const presses = (node: unknown): (readonly [string, () => unknown])[] => {
+    if (Array.isArray(node)) return node.flatMap(presses)
+    if (!isNode(node)) return []
+    const props = node.args[0] ?? {}
+    const own = [props.onPress, props.onToggle, props.onChange && (() => props.onChange(props.options ? { value: props.options[0].value } : { checked: !props.checked }))].filter((one) => typeof one === "function")
+    return [...own.map((one) => [String(props.key), one] as const), ...node.args.flatMap(presses)]
+  }
+  let pressed = 0
+  for (mode of ["yes", "no", "refused"])
+    for (let round = 0; round < 4; round++)
+      for (const [key, press] of new Map([...presses(drawn()), ...slots.flatMap((slot) => presses(slot.render({}, {})))])) {
+        pressed++
+        await run(key, press)
+        await Bun.sleep(3)
+      }
+  // (what a search finds leads to a row that can be drawn, and each command runs)
+  for (const entry of pages.at(-1).entries) await run(entry.id, () => drawn(entry.id))
+  for (const command of commands) await run(command.id, () => command.run())
+  await Bun.sleep(50)
+  disposing.Fire()
+  expect(wrong).toEqual([])
+  expect(pressed).toBeGreaterThan(100)
+  expect(speeds).toContain(false)
+  expect([...asked].sort()).toEqual(Object.keys(answers).sort())
+}, 60_000)

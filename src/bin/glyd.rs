@@ -86,7 +86,19 @@ fn print_usage() {
     eprintln!("{}", usage());
 }
 
-/// What `glyd` alone and `glyd help` say: the few commands to start with (`cmdtable::first_screen`), by whether an engine is here to run a model.
+/// What `glyd` alone opens for a person at a terminal: a chat with the model of the last time, or with the one that this computer runs best, downloaded after one yes. The one place that
+/// says it.
+fn opens() -> &'static [&'static str] {
+    &["run"]
+}
+
+/// Whether a person is there to read and to answer: the three standard streams are a terminal's.
+fn at_a_terminal() -> bool {
+    use std::io::IsTerminal;
+    io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+}
+
+/// What `glyd` alone where no person is at a terminal, and `glyd help`, say: the few commands to start with (`cmdtable::first_screen`), by whether an engine is here to run a model.
 fn first_screen() -> String {
     glyd::cmdtable::first_screen(LINKED || find_engine().is_some())
 }
@@ -606,6 +618,10 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "engine")]
     if env::args_os().next().is_some_and(|a| Path::new(&a).file_stem().is_some_and(|s| s == "glyd-engine")) {
         glyd_engine::entry::main("glyd-engine", args[1..].to_vec(), None);
+    }
+    // (a person at a terminal is led to a chat, `opens`; anything else that starts `glyd` alone has the list of commands, as `glyd help` prints it)
+    if args.len() == 1 && at_a_terminal() && (LINKED || find_engine().is_some()) {
+        args.extend(opens().iter().map(|w| w.to_string()));
     }
     if args.len() == 1 {
         // (on standard error: `glyd` in a pipe, its flags forgotten, writes no help into the file)

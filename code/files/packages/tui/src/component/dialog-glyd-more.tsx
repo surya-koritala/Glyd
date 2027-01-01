@@ -1,37 +1,37 @@
+import { GlydMore } from "@opencode/util/glyd-more"
+import { GlydName } from "@opencode/util/glyd-name"
 import { createSignal, onCleanup, Show } from "solid-js"
 import { useTheme } from "../context/theme"
-import { DialogConfirm } from "../ui/dialog-confirm"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
-import { pull, size, type More, type Where } from "../util/glyd"
+import { download, size, type Chosen, type More } from "../util/glyd"
+import { DialogGlydWays } from "./dialog-glyd-ways"
 import { Spinner } from "./spinner"
 
-/** A model that is not on this computer: what its download is, which begins when the person says so. `onYes` is called then, and nothing is downloaded before. */
+/**
+ * A model that is not on this computer: what its download is, which begins when the person says so. `onYes` is called then, and nothing is downloaded before. (It stays until what
+ * follows takes its place: a window that closes itself first leaves the next one with no box to give the keys back to.)
+ */
 export function DialogGlydMore(props: { model: More; onYes: () => void }) {
   const dialog = useDialog()
-  const license = () => (props.model.license ? `, license ${props.model.license}` : "")
   return (
-    <DialogConfirm
-      title={`Download ${props.model.id}?`}
-      message={
-        `${props.model.repo}, released ${props.model.released}${license()}. It runs ${props.model.runs}.\n` +
-        `${size(props.model.bytes)} to download into ${props.model.into}, which takes about ${props.model.takes}.`
-      }
-      label={{ confirm: "download", cancel: "not now" }}
-      // (the dialog closes itself after an answer: what follows it is opened after that)
-      onConfirm={() => queueMicrotask(props.onYes)}
-      onCancel={() => dialog.clear()}
+    <DialogGlydWays
+      title={`Download ${GlydName.plain(props.model.id)}?`}
+      words={GlydMore.about(props.model)}
+      ways={[{ when: "yes", label: "Download" }]}
+      onWay={() => props.onYes()}
+      onNo={() => dialog.clear()}
     />
   )
 }
 
 /** The download as it comes. `onHere` is called when the model is on this computer; closed before that, the download stops, and what came of it is kept. */
-export function DialogGlydPull(props: { at: Where; onHere: () => void }) {
+export function DialogGlydPull(props: { at: Chosen; onHere: () => void }) {
   const theme = useTheme().surface("dialog")
   const [come, setCome] = createSignal<readonly [here: number, all: number]>()
   const [trouble, setTrouble] = createSignal<string>()
   const closed = new AbortController()
   onCleanup(() => closed.abort())
-  void pull(props.at, closed.signal, (here, all) => setCome([here, all])).then((said) => {
+  void download(props.at, closed.signal, (here, all) => setCome([here, all])).then((said) => {
     if (closed.signal.aborted) return
     if (said) return setTrouble(said.trouble)
     props.onHere()

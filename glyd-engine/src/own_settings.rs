@@ -34,7 +34,7 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// `text` written to `at` in one step, for this account's eyes alone where the file is new.
-fn write(at: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write(at: &Path, text: &str) -> std::io::Result<()> {
     let dir = at.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let made = dir.join(format!(".settings.{}", crate::service::random_hex(8)));
@@ -182,6 +182,8 @@ const QUIET: Duration = Duration::from_secs(60);
 
 struct Underway {
     since: Instant,
+    /// The longest it keeps a look silent (None: as long as it is made).
+    most: Option<Duration>,
     /// Whether the program that asked for the change has gone.
     left: Box<dyn FnMut() -> bool + Send>,
     of: std::sync::Arc<()>,
@@ -240,8 +242,17 @@ impl Kept {
     /// To be held while a change from the person's screen goes into the file: the file has it before `changed_here` says so, and until then a look would take it for
     /// another program's. A look is silent no longer than that, nor once the program that asked for the change has `left`, nor for longer than `QUIET`.
     pub(crate) fn changing(&self, left: impl FnMut() -> bool + Send + 'static) -> Changing<'_> {
+        self.made(Some(QUIET), Box::new(left))
+    }
+
+    /// `changing`, while `glyd tune` writes what the person chose: it lasts as long as that does, or until the program that asked has `left`.
+    pub(crate) fn choosing(&self, left: impl FnMut() -> bool + Send + 'static) -> Changing<'_> {
+        self.made(None, Box::new(left))
+    }
+
+    fn made(&self, most: Option<Duration>, left: Box<dyn FnMut() -> bool + Send>) -> Changing<'_> {
         let of = std::sync::Arc::new(());
-        self.underway().push(Underway { since: Instant::now(), left: Box::new(left), of: of.clone() });
+        self.underway().push(Underway { since: Instant::now(), most, left, of: of.clone() });
         Changing(self, of)
     }
 
@@ -251,7 +262,7 @@ impl Kept {
         let mut known = self.known();
         let now = read(&self.path);
         // (asked after the file was read: a change that is in it already is one that is still being made, or `known` has it)
-        if self.underway().iter_mut().any(|u| u.since.elapsed() < QUIET && !(u.left)()) {
+        if self.underway().iter_mut().any(|u| u.most.is_none_or(|m| u.since.elapsed() < m) && !(u.left)()) {
             return None;
         }
         let now = match now {
@@ -561,6 +572,14 @@ mod tests {
         assert!(kept.look().is_some());
         let asker = gone.clone();
         let _third = kept.changing(move || asker.load(SeqCst));
+        assert_eq!(kept.look(), None);
+        // (what `glyd tune` writes takes as long as it takes)
+        let (tune, asker) = (kept.choosing(|| false), gone.clone());
+        kept.underway().iter_mut().for_each(|u| u.since = Instant::now().checked_sub(2 * QUIET).unwrap());
+        assert_eq!(kept.look(), None);
+        drop(tune);
+        assert!(kept.look().is_some());
+        let _tune = kept.choosing(move || asker.load(SeqCst));
         assert_eq!(kept.look(), None);
         gone.store(true, SeqCst);
         assert!(kept.look().is_some(), "whoever asked has gone");

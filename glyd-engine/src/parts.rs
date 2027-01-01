@@ -86,7 +86,14 @@ fn splits(family: Family, level: Layout) -> bool {
 /// The tables of a split level, from the closest to the release to the one that takes the least memory, for a GPU that would hold the whole model by one of them (`sizing::rest_is_short`): the family's own;
 /// the same with the LM head and the embedding at the level, which take the most memory for the least; and with every kind of part at the level but those no table names (an n-gram embedding's matrices,
 /// the residual streams' mixers), which take almost none and whose errors every later layer reads. None for a family at whose split level the steps were not measured.
-pub fn steps(family: Family, level: Layout) -> Vec<Parts> {
+///
+/// `by_token`: the model's layers read a table by token (`kinds::PerLayerIn::own`). At four bits its attention and its embedding are at six where the GPU has the room, and at the level where
+/// it has not: they are a small part of its weights, and about half of what four bits move its scores comes from them.
+pub fn steps(family: Family, level: Layout, by_token: bool) -> Vec<Parts> {
+    if by_token && level == Layout::Int4 {
+        let own = Parts::of_family(family, false, level);
+        return vec![own.with(Part::Attention, Layout::Int6).with(Part::Embedding, Layout::Int6), own];
+    }
     if family != Family::Qwen4 || !splits(family, level) {
         return Vec::new();
     }
@@ -240,6 +247,12 @@ impl Parts {
             self.own[i] = Some(layout);
         }
         self
+    }
+
+    /// The table in the name of a packed copy's directory (`store::packed_dir_by`): the kinds that are not at the rest's level, each with its own.
+    pub fn tag(&self) -> String {
+        let of = NAMED.iter().zip(&self.own).filter_map(|((_, name), l)| l.filter(|l| *l != self.rest).map(|l| format!("+{name}.{}", word(l))));
+        of.collect()
     }
 
     /// The layout `part` is held in.
@@ -480,12 +493,24 @@ mod tests {
             assert_eq!(Parts::all(level).to_say(Family::Qwen4, true, level), None, "{level:?}");
         }
         // (its steps for a GPU without the room: each at more bits than the next in the parts it names, what no table names at six in all of them)
-        let all = steps(Family::Qwen4, Layout::Int4);
+        let all = steps(Family::Qwen4, Layout::Int4, false);
         assert_eq!(all[0], Parts::of_family(Family::Qwen4, true, Layout::Int4));
         let six = |t: &Parts| NAMED.iter().map(|x| x.0).filter(|&x| t.at(x) == Layout::Int6).collect::<Vec<_>>();
         assert_eq!(six(&all[1]), [Part::Shared, Part::Attention, Part::Recurrent]);
         assert!(six(&all[2]).is_empty() && all.len() == 3 && all.iter().all(|t| t.at(Part::Other) == Layout::Int6));
-        assert!(steps(Family::Qwen4, Layout::Int5).is_empty() && steps(Family::NemotronH, Layout::Int4).is_empty());
+        assert!(steps(Family::Qwen4, Layout::Int5, false).is_empty() && steps(Family::NemotronH, Layout::Int4, false).is_empty());
+        // (a model whose layers read a table by token: the attention and the embedding at six bits, then none; at no other level, and not one trained to four bits. Its copies in the cache are apart)
+        let table = steps(Family::Gemma4, Layout::Int4, true);
+        assert_eq!(table.iter().map(six).collect::<Vec<_>>(), [vec![Part::Attention, Part::Embedding], vec![]]);
+        assert!(every().all(|p| table[1].at(p) == Layout::Int4) && table[0].at(Part::Mlp) == Layout::Int4);
+        assert_eq!((table[0].tag().as_str(), table[1].tag().as_str()), ("+attention.kestrel+embedding.kestrel", ""));
+        let said = table[0].to_say(Family::Gemma4, false, Layout::Int4).unwrap();
+        assert!(Parts::of_save(&manifest(&format!(r#", "parts": "{said}""#)), Layout::Int4).unwrap().unwrap().same_as(&table[0]), "{said}");
+        assert_eq!(table[1].to_say(Family::Gemma4, false, Layout::Int4), None);
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4H, Layout::Tiered] {
+            assert!(steps(Family::Gemma4, level, true).is_empty(), "{level:?}");
+        }
+        assert!(steps(Family::Gemma4, Layout::Int4, false).is_empty());
         // (a save that says none is as it was made, every part of Qwen4's at wren in four bits; one made by the family's table now says so)
         assert_eq!(Parts::silent(Family::Qwen4, true, Layout::Int4).one(), Some(Layout::Int4));
         assert_eq!(Parts::silent(Family::NemotronH, true, Layout::Int4), Parts::of_family(Family::NemotronH, true, Layout::Int4));

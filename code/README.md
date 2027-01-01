@@ -8,7 +8,7 @@ This folder is no copy of their source. It says which version of it is taken, wh
 |---|---|
 | `pin` | OpenCode's version, its commit and the sha256 of its source; Bun's version and its sums |
 | `patches/` | our changes to their files, in order, each with one purpose, said in its first lines |
-| `files/` | files of our own that go beside theirs: the theme, the panels, what asks Glyd for its models |
+| `files/` | files of our own that go beside theirs: the theme, the panels, what asks Glyd for its models, and the tool that reads a web page, from OpenCode 2.6.7 |
 | `colours.ts`, `colours.tsv` | the grammars that colour code, built in (OpenCode fetches them while it runs), each with its source and licence |
 | `build.sh`, `source.sh` | fetches, checks, patches, builds and packs the program |
 | `page.sh`, `page.sum` | builds the page that `glyd code --web` opens, apart from the program: once for each state of what it is made of (`page.sh key`), and kept; the sum it must have |
@@ -38,4 +38,4 @@ failing test before it goes into its list, and what the version calls by itself:
 **A release** builds, tries and signs the program for each system and keeps it beside Glyd's own files (`.github/workflows/release.yml`), while `released.txt` says
 yes. Were it to say no, a release would have none of it, and `glyd code` would open the OpenCode that is installed.
 `gh workflow run release.yml --ref BRANCH -f task=glyd-code` does the builds and the trials alone. The page is kept and is built again only
-where `page.sh key` has changed or the kept file is gone. Two builds of one key are the same file, byte for byte; `page.sum` has the sum that a release's page must have.
+where `page.sh key` has changed or the kept file is gone. Two builds of one key have the same files, byte for byte; `page.sum` has the sum of them that a release's page must have (`page.sh of FILE`).

@@ -927,6 +927,13 @@ jobs:
       - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
         if: matrix.linked
         run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
+      # (no model on the computer, a terminal, and a stand-in for the Hub with a small random model: the question, a no, another model than the first, the chat, the next start, and the list.
+      # The time to the question is a person's on their own computer; here it only has to come)
+      - name: The first start of a newcomer (`glyd` alone at a terminal)
+        if: matrix.linked
+        run: |
+          cargo run --profile ci -q -p glyd-engine -- logitsmodel qwen35 "$RUNNER_TEMP/small" --servable
+          python3 scripts/first_start.py target/ci/glyd "$RUNNER_TEMP/small" --within 60
       # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
       # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every
       # /v1/glyd/info field of the older in the newer, the same requests answered with the older's keys)
@@ -2095,13 +2102,14 @@ jobs:
   # 7 on a slow one of these machines, past the 20 minutes the step had. Free for a public repository; never the owner's Mac (no
   # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Built as the other Rust jobs are (the reference is the CPU's own
   # arithmetic, unoptimized most of the tests' time). The build and the tests have a step and a limit each: 20 minutes and 10 on
-  # 2026-12-27, when the small models of every kind had come. Where `changes` says the backend or what it runs changed.
+  # 2026-12-27, when the small models of every kind had come. On 2026-12-31 the build took 21 to 26 minutes on three of these machines and more than the 35 it had
+  # on a fourth, and the tests up to 35: each step's limit is at least twice its longest run. Where `changes` says the backend or what it runs changed.
   metal:
     name: Metal backend (GitHub's macOS)
     needs: changes
     if: needs.changes.outputs.metal == 'true'
     runs-on: macos-15
-    timeout-minutes: 155
+    timeout-minutes: 220
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2124,10 +2132,10 @@ jobs:
           SWIFT
           swift "$RUNNER_TEMP/device.swift"
       - name: The Metal backend's tests are built
-        timeout-minutes: 35
+        timeout-minutes: 60
         run: cargo test --profile ci -p glyd-engine --lib --no-run
       - name: The Metal backend's tests
-        timeout-minutes: 40
+        timeout-minutes: 75
         run: cargo test --profile ci -p glyd-engine --lib -- runtime::metal a_macs_worker_describes --test-threads=1 --nocapture
       # (the program itself, as a person starts it: `serve` of small random models on the Metal device, and of one it lacks a kind of on the processor)
       - name: The program is built, with its development commands
@@ -2148,7 +2156,7 @@ jobs:
     needs: [changes, mac-route]
     if: needs.changes.outputs.platforms == 'true'
     runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !contains(format(' {0} ', vars.MACOS_FALLBACK), format(' {0} ', github.run_id)) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && (vars.AWS_CI == 'on' || vars.AWS_PLATFORMS == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.pool) || matrix.os }}  # (macOS as mac-route says, the pools while AWS_CI is on; never the project's machines for a fork)
-    timeout-minutes: 90
+    timeout-minutes: 150  # (twice the longest: macOS, 70 minutes on 2026-12-31)
     strategy:
       fail-fast: false
       matrix:

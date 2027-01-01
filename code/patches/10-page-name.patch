@@ -2,7 +2,7 @@ The page's name and mark: Glyd's penguin and "Glyd Code" where OpenCode's mark, 
 based on, by whom, and that it is not theirs. (The name in the texts is changed by rule: page-names.ts.)
 
 diff --git a/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs b/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
-index e5ef8cc..e408797 100644
+index e5ef8cca..e408797e 100644
 --- a/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
 +++ b/packages/desktop/apps/desktop/src/shell/navigation/layout_editor.rs
 @@ -121,18 +121,18 @@ fn icon_item(p: &Pal, layout: &RowLayout, fi: FormItem, glyph: &'static rune::Ic
@@ -29,16 +29,51 @@ index e5ef8cc..e408797 100644
          RowItem::Subagents => (sample.subagents > 0).then(|| text(plural!("navigation.running", sample.subagents)).font(SUB_META).color(p.faint)),
      }
 diff --git a/packages/desktop/apps/desktop/src/surfaces/egg.rs b/packages/desktop/apps/desktop/src/surfaces/egg.rs
-index cffee32..4f35116 100644
+index 541bddd2..4f351160 100644
 --- a/packages/desktop/apps/desktop/src/surfaces/egg.rs
 +++ b/packages/desktop/apps/desktop/src/surfaces/egg.rs
-@@ -100,61 +100,24 @@ mod web {
+@@ -8,33 +8,6 @@ use opencode_kernel::Slot;
+ 
+ pub(crate) static EGG: Slot<Egg> = Slot::new();
+ 
+-const WORDMARK_COUNTER_BIT: u8 = 0x80;
+-
+-const fn wordmark_entry(x: u8, y: u8, w: u8, h: u8, counter: bool) -> [u8; 4] {
+-    assert!(h < WORDMARK_COUNTER_BIT);
+-    [x, y, w, if counter { h | WORDMARK_COUNTER_BIT } else { h }]
+-}
+-
+-/// Shared 40-rect `234×42` OpenCode wordmark in `[x, y, w, h | counter_bit]` layout (`160 B`),
+-/// pinned in `.rodata` for the `wasm32` draft wordmark and `connect_screen` (which lives in the
+-/// lazy `connect_servers` split chunk).
+-pub(crate) static WORDMARK_RECTS: [[u8; 4]; 40] = [
+-    wordmark_entry(0, 6, 24, 6, false), wordmark_entry(0, 12, 6, 24, false), wordmark_entry(18, 12, 6, 24, false), wordmark_entry(6, 30, 12, 6, false), wordmark_entry(6, 18, 12, 12, true),
+-    wordmark_entry(30, 6, 24, 6, false), wordmark_entry(30, 12, 6, 30, false), wordmark_entry(48, 12, 6, 24, false), wordmark_entry(36, 30, 12, 6, false), wordmark_entry(36, 18, 12, 12, true),
+-    wordmark_entry(60, 6, 24, 6, false), wordmark_entry(60, 12, 6, 24, false), wordmark_entry(78, 12, 6, 12, false), wordmark_entry(66, 18, 12, 6, false), wordmark_entry(66, 30, 18, 6, false), wordmark_entry(66, 24, 18, 6, true),
+-    wordmark_entry(90, 6, 18, 6, false), wordmark_entry(90, 12, 6, 24, false), wordmark_entry(108, 12, 6, 24, false), wordmark_entry(96, 18, 12, 18, true),
+-    wordmark_entry(120, 6, 24, 6, false), wordmark_entry(120, 12, 6, 18, false), wordmark_entry(120, 30, 24, 6, false), wordmark_entry(126, 18, 18, 12, true),
+-    wordmark_entry(150, 6, 24, 6, false), wordmark_entry(150, 12, 6, 24, false), wordmark_entry(168, 12, 6, 24, false), wordmark_entry(156, 30, 12, 6, false), wordmark_entry(156, 18, 12, 12, true),
+-    wordmark_entry(180, 6, 18, 6, false), wordmark_entry(198, 0, 6, 36, false), wordmark_entry(180, 12, 6, 24, false), wordmark_entry(186, 30, 12, 6, false), wordmark_entry(186, 18, 12, 12, true),
+-    wordmark_entry(210, 6, 24, 6, false), wordmark_entry(210, 12, 6, 24, false), wordmark_entry(228, 12, 6, 12, false), wordmark_entry(216, 18, 12, 6, false), wordmark_entry(216, 30, 18, 6, false), wordmark_entry(216, 24, 18, 6, true),
+-];
+-
+-/// Unpacks one [`WORDMARK_RECTS`] entry into `(x, y, w, h, counter)` in `234×42` units.
+-#[inline]
+-pub(crate) fn wordmark_rect([x, y, w, h]: [u8; 4]) -> (f32, f32, f32, f32, bool) {
+-    (f32::from(x), f32::from(y), f32::from(w), f32::from(h & !WORDMARK_COUNTER_BIT), (h & WORDMARK_COUNTER_BIT) != 0)
+-}
+-
+ #[cfg(not(target_arch = "wasm32"))]
+ mod native {
+     pub use opencode_feature_egg::*;
+@@ -127,53 +100,24 @@ mod web {
  
      pub mod view {
          use opencode_ui::palette::Pal;
 -        use rune::{El, el, row};
 +        use rune::{El, row};
  
+-        use super::super::{WORDMARK_RECTS, wordmark_rect};
          use crate::App;
  
 -        /// The flat new-session OpenCode wordmark (`new-session/view.tsx:105-113`,
@@ -76,18 +111,9 @@ index cffee32..4f35116 100644
          }
 -
 -        fn logo_at(k: f32, stem: rune::Color, weak: rune::Color) -> El {
--            const RECTS: [(f32, f32, f32, f32, bool); 40] = [
--                (0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true),
--                (30., 6., 24., 6., false), (30., 12., 6., 30., false), (48., 12., 6., 24., false), (36., 30., 12., 6., false), (36., 18., 12., 12., true),
--                (60., 6., 24., 6., false), (60., 12., 6., 24., false), (78., 12., 6., 12., false), (66., 18., 12., 6., false), (66., 30., 18., 6., false), (66., 24., 18., 6., true),
--                (90., 6., 18., 6., false), (90., 12., 6., 24., false), (108., 12., 6., 24., false), (96., 18., 12., 18., true),
--                (120., 6., 24., 6., false), (120., 12., 6., 18., false), (120., 30., 24., 6., false), (126., 18., 18., 12., true),
--                (150., 6., 24., 6., false), (150., 12., 6., 24., false), (168., 12., 6., 24., false), (156., 30., 12., 6., false), (156., 18., 12., 12., true),
--                (180., 6., 18., 6., false), (198., 0., 6., 36., false), (180., 12., 6., 24., false), (186., 30., 12., 6., false), (186., 18., 12., 12., true),
--                (210., 6., 24., 6., false), (210., 12., 6., 24., false), (228., 12., 6., 12., false), (216., 18., 12., 6., false), (216., 30., 18., 6., false), (216., 24., 18., 6., true),
--            ];
 -            let mut logo = el().size(78.0 * 3.0 * k, 14.0 * 3.0 * k).dir(rune::Direction::Ltr);
--            for (x, y, w, h, counter) in RECTS {
+-            for &packed in &WORDMARK_RECTS {
+-                let (x, y, w, h, counter) = wordmark_rect(packed);
 -                logo = logo.child(
 -                    el().absolute(x * k, y * k).size(w * k, h * k).fill(if counter { weak } else { stem }),
 -                );
@@ -107,7 +133,7 @@ index cffee32..4f35116 100644
  }
  
 diff --git a/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs b/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
-index a9a4877..2bd6059 100644
+index 58daf46b..2bd60593 100644
 --- a/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
 +++ b/packages/desktop/apps/desktop/src/workspace/servers/connect_screen/view.rs
 @@ -1,5 +1,5 @@
@@ -117,30 +143,29 @@ index a9a4877..2bd6059 100644
  //! availability hints, live QR scanner view, and selectable `opencode pair` footer pill.
  
  use opencode_i18n::t;
-@@ -31,28 +31,9 @@ fn scan_error_words(e: ScanError) -> &'static str {
+@@ -11,7 +11,6 @@ use super::super::machine::{self, Error, Event, Field, Method};
+ use super::{CONNECT_SCREEN, Mode, ScreenEvent, dispatch_form, dispatch_screen, submit_form};
+ use crate::App;
+ use crate::palette::{Pal, kit};
+-use crate::surfaces::egg::{WORDMARK_RECTS, wordmark_rect};
+ 
+ fn error_words(e: &Error) -> String {
+     match e {
+@@ -32,19 +31,9 @@ fn scan_error_words(e: ScanError) -> &'static str {
      }
  }
  
 -/// 160 pt OpenCode wordmark matching `@opencode/ui/wordmark` (`screen.css:19-23`).
 +/// Glyd's penguin and name over the form.
  fn brand_wordmark(p: &Pal) -> El {
--    const RECTS: [(f32, f32, f32, f32, bool); 40] = [
--        (0., 6., 24., 6., false), (0., 12., 6., 24., false), (18., 12., 6., 24., false), (6., 30., 12., 6., false), (6., 18., 12., 12., true),
--        (30., 6., 24., 6., false), (30., 12., 6., 30., false), (48., 12., 6., 24., false), (36., 30., 12., 6., false), (36., 18., 12., 12., true),
--        (60., 6., 24., 6., false), (60., 12., 6., 24., false), (78., 12., 6., 12., false), (66., 18., 12., 6., false), (66., 30., 18., 6., false), (66., 24., 18., 6., true),
--        (90., 6., 18., 6., false), (90., 12., 6., 24., false), (108., 12., 6., 24., false), (96., 18., 12., 18., true),
--        (120., 6., 24., 6., false), (120., 12., 6., 18., false), (120., 30., 24., 6., false), (126., 18., 18., 12., true),
--        (150., 6., 24., 6., false), (150., 12., 6., 24., false), (168., 12., 6., 24., false), (156., 30., 12., 6., false), (156., 18., 12., 12., true),
--        (180., 6., 18., 6., false), (198., 0., 6., 36., false), (180., 12., 6., 24., false), (186., 30., 12., 6., false), (186., 18., 12., 12., true),
--        (210., 6., 24., 6., false), (210., 12., 6., 24., false), (228., 12., 6., 12., false), (216., 18., 12., 6., false), (216., 30., 18., 6., false), (216., 24., 18., 6., true),
--    ];
 -    let w = 160.0_f32;
 -    let k = w / 234.0;
 -    let h = 42.0 * k;
 -    let stem: Color = p.text.alpha(if p.dark { 0.28 } else { 0.22 });
 -    let weak: Color = p.text.alpha(if p.dark { 0.12 } else { 0.08 });
 -    let mut logo = el().key("server-connect-brand").role("img").label("OpenCode").size(w, h).dir(Direction::Ltr);
--    for (x, y, rw, rh, counter) in RECTS {
+-    for &packed in &WORDMARK_RECTS {
+-        let (x, y, rw, rh, counter) = wordmark_rect(packed);
 -        logo = logo.child(el().absolute(x * k, y * k).size(rw * k, rh * k).fill(if counter { weak } else { stem }));
 -    }
 -    row().w_full().justify_center().mb(16.0).child(logo)
@@ -149,7 +174,7 @@ index a9a4877..2bd6059 100644
  
  #[allow(deprecated)]
 diff --git a/packages/desktop/crates/opencode-kit/src/model/mod.rs b/packages/desktop/crates/opencode-kit/src/model/mod.rs
-index c8c107b..81b1e95 100644
+index fb512262..e9ff7d52 100644
 --- a/packages/desktop/crates/opencode-kit/src/model/mod.rs
 +++ b/packages/desktop/crates/opencode-kit/src/model/mod.rs
 @@ -117,33 +117,18 @@ impl ProjectIcon {
@@ -189,7 +214,7 @@ index c8c107b..81b1e95 100644
  pub struct Tokens {
      pub input: u64,
 diff --git a/packages/desktop/crates/opencode-ui/src/lib.rs b/packages/desktop/crates/opencode-ui/src/lib.rs
-index fbdaf25..6f1bf95 100644
+index fbdaf258..6f1bf959 100644
 --- a/packages/desktop/crates/opencode-ui/src/lib.rs
 +++ b/packages/desktop/crates/opencode-ui/src/lib.rs
 @@ -15,6 +15,7 @@ mod field_selection;
@@ -201,7 +226,7 @@ index fbdaf25..6f1bf95 100644
  pub mod inline;
  pub mod keycap;
 diff --git a/packages/desktop/crates/opencode-ui/src/provider_mark.rs b/packages/desktop/crates/opencode-ui/src/provider_mark.rs
-index ad7606b..db5e632 100644
+index b765bbc2..621b674f 100644
 --- a/packages/desktop/crates/opencode-ui/src/provider_mark.rs
 +++ b/packages/desktop/crates/opencode-ui/src/provider_mark.rs
 @@ -18,6 +18,9 @@ pub static GOOGLE_AI_PLAN: Icon = Icon {
@@ -215,11 +240,11 @@ index ad7606b..db5e632 100644
      provider_icons::named(id)
  }
 diff --git a/packages/desktop/crates/opencode-ui/src/widgets.rs b/packages/desktop/crates/opencode-ui/src/widgets.rs
-index 84858f1..90742bd 100644
+index 9af07577..9daeb29e 100644
 --- a/packages/desktop/crates/opencode-ui/src/widgets.rs
 +++ b/packages/desktop/crates/opencode-ui/src/widgets.rs
-@@ -103,13 +103,6 @@ pub fn status_row(p: &Pal, key: &str, label: &str) -> El {
-         .child(text(label.to_owned()).font(BODY).color(p.muted))
+@@ -117,13 +117,6 @@ pub fn status_row(p: &Pal, key: &str, label: &str) -> El {
+         .child(text(label).font(BODY).color(p.muted))
  }
  
 -/// `opencode-logo.tsx`: OpenCode's mark, which Desktop draws for the `opencode` provider.
@@ -232,7 +257,7 @@ index 84858f1..90742bd 100644
  /// The dialog's own close cross (`overlays/dialog/dialog.tsx`): a 1 pt stroke corner to corner.
  pub static DIALOG_CLOSE: Icon = Icon {
      name: "dialog-close",
-@@ -117,11 +110,11 @@ pub static DIALOG_CLOSE: Icon = Icon {
+@@ -131,11 +124,11 @@ pub static DIALOG_CLOSE: Icon = Icon {
      body: r#"<path d="M12.4446 3.55469L3.55566 12.4436M3.55566 3.55469L12.4446 12.4436" stroke="currentColor" stroke-linejoin="round"/>"#,
  };
  
@@ -247,10 +272,10 @@ index 84858f1..90742bd 100644
      if id == "google-ai-plan" {
          return icon(&crate::provider_mark::GOOGLE_AI_PLAN, 16.0).color(color);
 diff --git a/packages/desktop/features/settings/src/pages/about.rs b/packages/desktop/features/settings/src/pages/about.rs
-index 848da34..d945d98 100644
+index 2501869e..ff08e4f9 100644
 --- a/packages/desktop/features/settings/src/pages/about.rs
 +++ b/packages/desktop/features/settings/src/pages/about.rs
-@@ -1,25 +1,17 @@
+@@ -1,11 +1,6 @@
 -//! Settings › About (`settings/about/about.tsx`): the version (pressing it copies it), the
 -//! licence, the wordmark, the credits with the count of other contributors, where it was first
 -//! published and illustrated, the site, the trademark, the typefaces, the third-party notices,
@@ -264,7 +289,9 @@ index 848da34..d945d98 100644
  pub mod notices;
  #[cfg(target_arch = "wasm32")]
  pub mod split_bridge;
- 
+@@ -13,15 +8,12 @@ pub mod split_bridge;
+ #[cfg(target_arch = "wasm32")]
+ use std::any::Any;
  use std::cell::Cell;
 -#[cfg(not(debug_assertions))]
 -use std::sync::OnceLock;
@@ -279,7 +306,7 @@ index 848da34..d945d98 100644
  
  pub use self::notices::NoticesState;
  #[cfg(not(target_arch = "wasm32"))]
-@@ -44,55 +36,14 @@ const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
+@@ -46,55 +38,14 @@ const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
  /// `FALLBACK_OTHER_CONTRIBUTORS`, until GitHub answers.
  pub const FALLBACK_OTHERS: u32 = 935;
  
@@ -337,8 +364,8 @@ index 848da34..d945d98 100644
  fn open_notices(host: &mut dyn SettingsHost, tx: &mut Tx) {
      notices::open(host, tx);
  }
-@@ -101,21 +52,6 @@ fn wire_external_link<H: SettingsHost + 'static>(el: El) -> El {
-     el.on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx))
+@@ -149,21 +100,6 @@ fn wire_external_link<H: AboutHost>(el: El) -> El {
+     })
  }
  
 -fn credit_line(p: &Pal, key: &str, words: String, entries: &[(String, String)], wire_link: fn(El) -> El) -> El {
@@ -359,33 +386,31 @@ index 848da34..d945d98 100644
  pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
      #[cfg(target_arch = "wasm32")]
      {
-@@ -130,7 +66,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
- fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+@@ -187,7 +123,7 @@ fn view_any<H: 'static>(host: &dyn Any, p: &Pal) -> El {
+ fn view_impl<H: AboutHost>(s: &dyn SettingsHost, p: &Pal) -> El {
      let info = s.about_info();
-     let version = if info.version.is_empty() { crate::build_version().to_owned() } else { info.version };
+     let version = if info.version.is_empty() { build_version().to_owned() } else { info.version };
 -    let label = t!("settings.about.version", version = version);
 +    let label = format!("Based on OpenCode {version}");
      let copied = s.is_copied("settings-about-version");
      let copy = label.clone();
      let version_button = row()
-@@ -154,14 +90,19 @@ fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
-         .on_press(move |s: &mut H, tx: &mut Tx| copy_version(s, &copy, tx))
+@@ -213,15 +149,19 @@ fn view_impl<H: AboutHost>(s: &dyn SettingsHost, p: &Pal) -> El {
+         })
          .child(text(label).font(BODY).color(p.muted).group_color(p.text));
      let link_hover = LinkPaint::new().color(p.text).underline(p.text);
 -    let site_words = t!("settings.about.website");
--    let site = text(site_words)
--        .key("settings-about-site")
--        .dir(rune::Direction::Ltr)
--        .font(BODY)
--        .color(p.faint)
--        .link(Link::new(0..site_words.len(), "https://opencode.ai").role("link").label(site_words).hover(link_hover))
--        .on_link(|s: &mut H, url: &str, tx: &mut Tx| crate::open_external(s, url, tx));
+-    let site = wire_external_link::<H>(
+-        text(site_words)
+-            .key("settings-about-site")
 +    let site = |key: &'static str, words: &'static str, url: &'static str| {
 +        text(words)
 +            .key(key)
-+            .dir(rune::Direction::Ltr)
-+            .font(BODY)
-+            .color(p.faint)
+             .dir(rune::Direction::Ltr)
+             .font(BODY)
+             .color(p.faint)
+-            .link(Link::new(0..site_words.len(), "https://opencode.ai").role("link").label(site_words).hover(link_hover)),
+-    );
 +            .link(Link::new(0..words.len(), url).role("link").label(words).hover(link_hover))
 +    };
 +    let sites = row()
@@ -396,7 +421,7 @@ index 848da34..d945d98 100644
      let notices_words = t!("settings.about.notices.title");
      let notices = row()
          .key(notices::TRIGGER_KEY)
-@@ -183,34 +124,19 @@ fn view_impl<H: SettingsHost + 'static>(s: &H, p: &Pal) -> El {
+@@ -245,34 +185,19 @@ fn view_impl<H: AboutHost>(s: &dyn SettingsHost, p: &Pal) -> El {
                          .group_opacity(0.0, 1.0),
                  ),
          );
@@ -440,7 +465,7 @@ index 848da34..d945d98 100644
      let heading = el()
          .key("settings-about-heading")
          .absolute(0.0, 0.0).w(1.0).h(1.0).clip_soft(0.0)
-@@ -226,47 +152,27 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
+@@ -288,47 +213,27 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
          .pb(80.0)
          .gap(24.0)
          .items_center()
@@ -456,10 +481,7 @@ index 848da34..d945d98 100644
                  .gap(16.0)
 -                .child(credit_line(p, "writers", t!("settings.about.writtenByNames", names = opencode_i18n::list(&writers)), &writer_links, wire_link))
 -                .child(credit_line(p, "illustrators", t!("settings.about.illustratedByNames", names = opencode_i18n::list(&ILLUSTRATORS)), &illustrator_links, wire_link)),
-+                .child(line("whose", WHOSE))
-+                .child(line("credit", CREDIT))
-+                .child(line("trademark", t!("settings.about.trademark"))),
-         )
+-        )
 -        .child(
 -            col()
 -                .w_full()
@@ -467,7 +489,10 @@ index 848da34..d945d98 100644
 -                .gap(16.0)
 -                .child(line("published", t!("settings.about.firstPublished"), false))
 -                .child(line("illustrated", t!("settings.about.firstIllustrated"), false)),
--        )
++                .child(line("whose", WHOSE))
++                .child(line("credit", CREDIT))
++                .child(line("trademark", t!("settings.about.trademark"))),
+         )
 -        .child(site)
 +        .child(sites)
          .child(
@@ -495,7 +520,7 @@ index 848da34..d945d98 100644
          );
      col().key("settings-about").w_full().px(24.0).items_center().child(content)
  }
-@@ -275,17 +181,6 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
+@@ -337,17 +242,6 @@ fn build_about_page(s: &dyn SettingsHost, p: &Pal, others: u32, parts: [El; 3],
  const TARGET: [u8; 8] = [0, 1, 2, 3, 4, 0, 5, 2];
  /// The letters a scramble draws from: o, p, e, n, c, d.
  const CHOICES: u8 = 6;
@@ -513,7 +538,7 @@ index 848da34..d945d98 100644
  /// A scramble's step (`tick * 75` ms).
  const TICK: f64 = 0.075;
  
-@@ -304,8 +199,6 @@ pub struct Wordmark {
+@@ -366,8 +260,6 @@ pub struct Wordmark {
      /// Preserved across `Clone` so `poll`'s scratch clone keeps the same runtime wake slot.
      wake_key: WakeKey,
      wake_armed: Cell<bool>,
@@ -522,7 +547,7 @@ index 848da34..d945d98 100644
  }
  
  #[derive(Clone, Copy, Debug, PartialEq)]
-@@ -329,8 +222,6 @@ impl Default for Wordmark {
+@@ -391,8 +283,6 @@ impl Default for Wordmark {
              clock: Cell::new(0.0),
              wake_key: WakeKey::new(NEXT_ABOUT_WAKE_KEY.fetch_add(2, Ordering::Relaxed)),
              wake_armed: Cell::new(false),
@@ -531,7 +556,7 @@ index 848da34..d945d98 100644
          }
      }
  }
-@@ -338,8 +229,9 @@ impl Default for Wordmark {
+@@ -400,8 +290,9 @@ impl Default for Wordmark {
  impl Wordmark {
      pub fn activate(&mut self, active: bool, now: f64) {
          self.clock.set(now);
@@ -543,7 +568,7 @@ index 848da34..d945d98 100644
          self.letters = TARGET;
      }
  
-@@ -473,18 +365,11 @@ pub(super) fn request_brush_on_open(waker: Option<rune::Waker>) {
+@@ -535,18 +426,11 @@ pub(super) fn request_brush_on_open(waker: Option<rune::Waker>) {
  }
  
  #[cfg(target_arch = "wasm32")]
@@ -563,7 +588,7 @@ index 848da34..d945d98 100644
      if notices::poll(s) {
          changed = true;
      }
-@@ -493,171 +378,3 @@ fn poll_web_assets(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
+@@ -555,171 +439,3 @@ fn poll_web_assets(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
      }
      changed
  }
@@ -737,7 +762,7 @@ index 848da34..d945d98 100644
 -}
 diff --git a/packages/desktop/features/settings/src/pages/about/brush_native.rs b/packages/desktop/features/settings/src/pages/about/brush_native.rs
 deleted file mode 100644
-index 712de24..0000000
+index 712de24e..00000000
 --- a/packages/desktop/features/settings/src/pages/about/brush_native.rs
 +++ /dev/null
 @@ -1,41 +0,0 @@

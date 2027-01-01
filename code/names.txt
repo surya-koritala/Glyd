@@ -19,6 +19,7 @@ Could not read the OpenCode update information
 Event watches are off for this OpenCode Console workspace.
 Fix the issue above, then run opencode upgrade again.
 Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
+Free usage limit reached. Switch to an OpenCode Go model to keep going.
 Git Bash is required to update OpenCode
 Glyd Code command line interface. Based on OpenCode (MIT). Not made by or affiliated with t
 Install Git for Windows or set OPENCODE_GIT_BASH_PATH, then run opencode upgrade again.

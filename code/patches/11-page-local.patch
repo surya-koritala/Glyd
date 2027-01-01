@@ -1,8 +1,37 @@
 The page calls nobody but the server it came from: that server's own rule for the browser refuses every other host, the plugins for hosted accounts are
 left out, and so are the links to OpenCode's sites, its news and its hosted plans. (A provider that a person adds is asked by the server, as in the terminal.)
 
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index ab76a40d..27ca8c24 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -177,8 +177,10 @@ function isRouteNotFound(error: unknown) {
+ // Artifact previews render HTML and PDF files from blob: URLs; without frame-src and object-src they fall back to
+ // default-src 'self' and are blocked. On password-protected servers media elements cannot carry the Authorization
+ // header, so video and audio load through the authenticated API into blob: URLs and need media-src blob:.
++// Glyd Code's page asks this server and no other: the browser itself refuses every call out, one that a model's answer would make it do (a picture's
++// address) among them.
+ function csp(hash = "") {
+-  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
++  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
+ }
+ 
+ function cspForHtml(body: string) {
+diff --git a/packages/cli/test/web-ui.test.ts b/packages/cli/test/web-ui.test.ts
+index 3bb06954..758d4db4 100644
+--- a/packages/cli/test/web-ui.test.ts
++++ b/packages/cli/test/web-ui.test.ts
+@@ -274,7 +274,7 @@ describe("web UI", () => {
+           const fallback = yield* Effect.promise(() => fetch(`${origin}/workspace/example`))
+           expect(yield* Effect.promise(() => fallback.text())).toContain("embedded")
+           expect(fallback.headers.get("content-security-policy")).toContain("default-src 'self'")
+-          expect(fallback.headers.get("content-security-policy")).toContain("connect-src * data: blob:")
++          expect(fallback.headers.get("content-security-policy")).toContain("connect-src 'self' data: blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("worker-src 'self' blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("frame-src 'self' blob:")
+           expect(fallback.headers.get("content-security-policy")).toContain("object-src 'self' blob:")
 diff --git a/packages/desktop/apps/desktop/embed_plugins.rs b/packages/desktop/apps/desktop/embed_plugins.rs
-index 02845d1..52e3e42 100644
+index 02845d15..52e3e429 100644
 --- a/packages/desktop/apps/desktop/embed_plugins.rs
 +++ b/packages/desktop/apps/desktop/embed_plugins.rs
 @@ -3,8 +3,8 @@
@@ -17,7 +46,7 @@ index 02845d1..52e3e42 100644
  const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
  const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
 diff --git a/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs b/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
-index 068236a..1868a8f 100644
+index 66fe90b3..659105d3 100644
 --- a/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
 +++ b/packages/desktop/apps/desktop/src/dialogs/settings/mod.rs
 @@ -15,7 +15,6 @@ pub(crate) use split::{
@@ -85,8 +114,23 @@ index 068236a..1868a8f 100644
  }
  
  /// `--about-trace <file>` (proof runs): records wordmark letters on each tick while moving.
+diff --git a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
+index bbc1cc42..05ea0de8 100644
+--- a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
++++ b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
+@@ -30,6 +30,10 @@ pub(super) fn maybe_push(_: &App, _: &Pal, _: &mut Vec<El>) {}
+ /// logging one deduplicated diagnostic line naming every gating state.
+ #[cfg(not(target_arch = "wasm32"))]
+ pub(super) fn maybe_push(app: &App, p: &Pal, sections: &mut Vec<El>) {
++    // (the page comes with the program that serves it, and it is Glyd that brings a newer one)
++    if cfg!(target_arch = "wasm32") {
++        return;
++    }
+     if crate::plugin_host::has_live_settings_section(app, "updater", "general") {
+         return;
+     }
 diff --git a/packages/desktop/apps/desktop/src/shell/commands/mod.rs b/packages/desktop/apps/desktop/src/shell/commands/mod.rs
-index d076759..888841d 100644
+index d0767598..888841d3 100644
 --- a/packages/desktop/apps/desktop/src/shell/commands/mod.rs
 +++ b/packages/desktop/apps/desktop/src/shell/commands/mod.rs
 @@ -426,7 +426,7 @@ pub fn register_shell_commands(b: &mut KernelBuilder<App>) {
@@ -99,10 +143,10 @@ index d076759..888841d 100644
          .describe(opencode_i18n::key!("rune.command.feedback.description"))
          .slash("feedback"),
 diff --git a/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs b/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
-index 5a68db8..aaedbe3 100644
+index 6ec86814..843fc9e4 100644
 --- a/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
 +++ b/packages/desktop/apps/desktop/src/shell/menus/app_menu.rs
-@@ -19,12 +19,11 @@ const KEY: &str = "app-menu";
+@@ -21,12 +21,11 @@ const KEY: &str = "app-menu";
  /// The menu's width (`.desktop-app-menu`).
  const W: f32 = 160.0;
  
@@ -118,7 +162,7 @@ index 5a68db8..aaedbe3 100644
  
  /// What an item does.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -139,8 +138,7 @@ const MENUS: [(&str, opencode_i18n::Key, &[Row]); 6] = [
+@@ -141,8 +140,7 @@ const MENUS: [(&str, opencode_i18n::Key, &[Row]); 6] = [
          it(opencode_i18n::key!("desktop.menu.closeWindow"), Act::CloseWindow, Keys::None),
      ]),
      ("Help", opencode_i18n::key!("desktop.menu.help"), &[
@@ -129,7 +173,7 @@ index 5a68db8..aaedbe3 100644
          it(opencode_i18n::key!("plugin.updater.menu.check"), Act::CheckForUpdates, Keys::None),
          None,
 diff --git a/packages/desktop/apps/desktop/src/shell/menus/menubar.rs b/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
-index 9e3e9ba..5f95886 100644
+index 9e3e9bac..5f958860 100644
 --- a/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
 +++ b/packages/desktop/apps/desktop/src/shell/menus/menubar.rs
 @@ -339,8 +339,7 @@ fn go() -> Vec<MenuItem<App>> {
@@ -143,7 +187,7 @@ index 9e3e9ba..5f95886 100644
          MenuItem::separator().menu("Help"),
          act_item(m, "Help/ShareFeedback", t!("desktop.menu.shareFeedback"), Act::Open(FEEDBACK_URL)),
 diff --git a/packages/desktop/apps/desktop/src/shell/view/home/projects.rs b/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
-index d9cfcde..55a4ffe 100644
+index 60f1a9c7..336007c3 100644
 --- a/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
 +++ b/packages/desktop/apps/desktop/src/shell/view/home/projects.rs
 @@ -82,7 +82,7 @@ pub(super) fn utility(p: &Pal, stacked: bool) -> El {
@@ -156,7 +200,7 @@ index d9cfcde..55a4ffe 100644
      if stacked {
          return col()
 diff --git a/packages/desktop/apps/web/sw.js b/packages/desktop/apps/web/sw.js
-index ca525f2..d59f8f2 100644
+index ca525f2b..d59f8f20 100644
 --- a/packages/desktop/apps/web/sw.js
 +++ b/packages/desktop/apps/web/sw.js
 @@ -15,7 +15,7 @@ const DIGESTS = __DIGESTS__;
@@ -169,7 +213,7 @@ index ca525f2..d59f8f2 100644
  const INDEX_KEY = new URL('./', scope);
  const WASM_KEY = new URL('app_bg.wasm', scope);
 diff --git a/packages/desktop/features/connect/src/unpaid.rs b/packages/desktop/features/connect/src/unpaid.rs
-index 5a613ef..082df04 100644
+index 9275b0d1..fff34685 100644
 --- a/packages/desktop/features/connect/src/unpaid.rs
 +++ b/packages/desktop/features/connect/src/unpaid.rs
 @@ -24,8 +24,7 @@ const TITLE: TextStyle = TextStyle::new(15.0, 530.0).lh(16.0).tracking(-0.13);
@@ -183,7 +227,7 @@ index 5a613ef..082df04 100644
      ("anthropic", "Anthropic"),
      ("google", "Google"),
 diff --git a/packages/desktop/features/narrow/src/tabs.rs b/packages/desktop/features/narrow/src/tabs.rs
-index 7f25bd7..aebab49 100644
+index 7f25bd77..aebab495 100644
 --- a/packages/desktop/features/narrow/src/tabs.rs
 +++ b/packages/desktop/features/narrow/src/tabs.rs
 @@ -64,7 +64,7 @@ fn press_settings(host: &mut dyn NarrowHost, tx: &mut Tx) {
@@ -196,7 +240,7 @@ index 7f25bd7..aebab49 100644
  
  fn pick_tab(host: &mut dyn NarrowHost, uid: &str, tx: &mut Tx) {
 diff --git a/packages/desktop/features/settings/src/pages/general.rs b/packages/desktop/features/settings/src/pages/general.rs
-index f529f7d..070f604 100644
+index f529f7dc..070f6040 100644
 --- a/packages/desktop/features/settings/src/pages/general.rs
 +++ b/packages/desktop/features/settings/src/pages/general.rs
 @@ -314,7 +314,7 @@ fn help_feedback_link_face(p: &Pal) -> El {
@@ -209,7 +253,7 @@ index f529f7d..070f604 100644
  }
  
 diff --git a/packages/desktop/features/tips/src/queue.rs b/packages/desktop/features/tips/src/queue.rs
-index 9d06641..e009ea5 100644
+index 9d066411..e009ea5d 100644
 --- a/packages/desktop/features/tips/src/queue.rs
 +++ b/packages/desktop/features/tips/src/queue.rs
 @@ -74,9 +74,11 @@ impl Tip {
@@ -228,10 +272,10 @@ index 9d06641..e009ea5 100644
      }
  }
 diff --git a/packages/desktop/scripts/web.ps1 b/packages/desktop/scripts/web.ps1
-index b9035c7..9a2c4a8 100644
+index b7f05858..89ef6f1b 100644
 --- a/packages/desktop/scripts/web.ps1
 +++ b/packages/desktop/scripts/web.ps1
-@@ -797,10 +797,8 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
+@@ -1047,10 +1047,8 @@ fs.writeFileSync(path.join(nextDir, 'split-manifest.json'), JSON.stringify(manif
      New-Item -ItemType Directory -Force (Join-Path $next 'spell') | Out-Null
      Copy-Item (Join-Path $root 'apps/web/spell/*') (Join-Path $next 'spell') -Include '*.aff', '*.dic', '*.LICENSE.txt'
      Copy-Item (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') $next
@@ -243,47 +287,3 @@ index b9035c7..9a2c4a8 100644
      # Every locale's messages but English, which the module carries; the page fetches the one it shows.
      & $js (Join-Path $PSScriptRoot 'web-i18n.mjs') (Join-Path $next 'i18n')
      if ($LASTEXITCODE) { throw "web-i18n failed ($LASTEXITCODE)" }
-diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
-index ab76a40..27ca8c2 100644
---- a/packages/cli/src/services/web-ui.ts
-+++ b/packages/cli/src/services/web-ui.ts
-@@ -177,8 +177,10 @@ function isRouteNotFound(error: unknown) {
- // Artifact previews render HTML and PDF files from blob: URLs; without frame-src and object-src they fall back to
- // default-src 'self' and are blocked. On password-protected servers media elements cannot carry the Authorization
- // header, so video and audio load through the authenticated API into blob: URLs and need media-src blob:.
-+// Glyd Code's page asks this server and no other: the browser itself refuses every call out, one that a model's answer would make it do (a picture's
-+// address) among them.
- function csp(hash = "") {
--  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
-+  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
- }
- 
- function cspForHtml(body: string) {
-diff --git a/packages/cli/test/web-ui.test.ts b/packages/cli/test/web-ui.test.ts
-index 3bb0695..758d4db 100644
---- a/packages/cli/test/web-ui.test.ts
-+++ b/packages/cli/test/web-ui.test.ts
-@@ -274,7 +274,7 @@ describe("web UI", () => {
-           const fallback = yield* Effect.promise(() => fetch(`${origin}/workspace/example`))
-           expect(yield* Effect.promise(() => fallback.text())).toContain("embedded")
-           expect(fallback.headers.get("content-security-policy")).toContain("default-src 'self'")
--          expect(fallback.headers.get("content-security-policy")).toContain("connect-src * data: blob:")
-+          expect(fallback.headers.get("content-security-policy")).toContain("connect-src 'self' data: blob:")
-           expect(fallback.headers.get("content-security-policy")).toContain("worker-src 'self' blob:")
-           expect(fallback.headers.get("content-security-policy")).toContain("frame-src 'self' blob:")
-           expect(fallback.headers.get("content-security-policy")).toContain("object-src 'self' blob:")
-diff --git a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
-index f30ec45e..1ff31b4e 100644
---- a/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
-+++ b/packages/desktop/apps/desktop/src/dialogs/settings/updater_fallback.rs
-@@ -22,6 +22,10 @@ use crate::palette::Pal;
- /// Appends the native Updates fallback section when `updater` has not produced its live section,
- /// logging one deduplicated diagnostic line naming every gating state.
- pub(super) fn maybe_push(app: &App, p: &Pal, sections: &mut Vec<El>) {
-+    // (the page comes with the program that serves it, and it is Glyd that brings a newer one)
-+    if cfg!(target_arch = "wasm32") {
-+        return;
-+    }
-     if crate::plugin_host::has_live_settings_section(app, "updater", "general") {
-         return;
-     }

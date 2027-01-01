@@ -49,6 +49,9 @@ pub struct Entry {
     /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
     pub license: Option<String>,
     pub gated: bool,
+    /// The bytes of its weights as released, and its parameters, where the manifest says them: what is known of a model before anything is asked of the network.
+    pub bytes: Option<u64>,
+    pub parameters: Option<u64>,
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -157,6 +160,11 @@ impl Manifest {
                     Some(serde_json::Value::String(r)) if !r.is_empty() && !r.starts_with('/') && !r.contains("..") => {}
                     Some(_) => return Err(format!("{name}:{size}: \"measured\" is null or a path in the repository")),
                 }
+                let count = |k: &str| match m.get(k) {
+                    None => Ok(None),
+                    Some(v) => v.as_u64().filter(|n| *n > 0).map(Some).ok_or_else(|| format!("{name}:{size}: \"{k}\" is not a number of at least 1")),
+                };
+                let (bytes, parameters) = (count("bytes")?, count("parameters")?);
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
                 models.push(Entry {
                     size,
@@ -166,6 +174,8 @@ impl Manifest {
                     packs,
                     license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
                     gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
+                    bytes,
+                    parameters,
                 });
             }
             if models.is_empty() || models.iter().filter(|e| e.default).count() != 1 {
@@ -658,6 +668,17 @@ pub struct Local {
     pub name: Option<String>,
     /// The license its model card states (`card_license`); None where no card of it is here.
     pub license: Option<crate::license::License>,
+    /// Of a part of a model, which a download that was stopped left (`hub::cut_off`): it takes its room and can be removed, and is on no list of the models that are here.
+    pub part: Option<Part>,
+}
+
+/// What is here of a model whose download was stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The bytes that the download goes on from (`hub::kept`), where they are known.
+    pub kept: Option<u64>,
+    /// What `glyd pull` takes for the rest (`hub::rest_of`), where the folder says it.
+    pub rest: Option<String>,
 }
 
 /// The license a repo of the Hub's cache states (`dir`: its directory), as its downloaded model card says it (`License::from_card`: what the Hub reads
@@ -675,10 +696,23 @@ fn dir_bytes(dir: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| taken(&e.path(), &m)),
             _ => 0,
         })
         .sum()
+}
+
+/// The bytes of the disk that the file `at` takes: its length, but for a download of Glyd's that is not whole. That is as long as the whole from its start, with what has not come a
+/// hole in it: where the system does not say what a file takes, the ranges that are noted beside it count.
+fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
+    if at.extension().is_none_or(|x| x != "incomplete") {
+        return m.len();
+    }
+    #[cfg(unix)]
+    let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
+    #[cfg(not(unix))]
+    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
+    had.min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.
@@ -726,6 +760,40 @@ fn describe(repo: &str, m: &Manifest) -> (String, Option<String>) {
     ("penguin".to_string(), m.name_of(repo))
 }
 
+/// The release that the ready-made download `repo` (`glyd/NAME-wren`) was packed from, and its level: the one whose short name loads it, else what the pack in the Hub's cache `cache`
+/// says of itself. None: it is no such download, or nothing says what it was made from.
+pub fn release_of(repo: &str, m: &Manifest, cache: &Path) -> Option<(String, String)> {
+    let level = levels::name_of(levels::repo_level(repo)?).to_string();
+    if let Some(e) = m.families.iter().flat_map(|f| &f.models).find(|e| levels::packed_repo(&e.repo, &level) == repo) {
+        return Some((e.repo.clone(), level));
+    }
+    // (asked at each request: a pack's file is read once for each state of its folder)
+    type Read = std::collections::BTreeMap<PathBuf, (std::time::SystemTime, String)>;
+    static READ: std::sync::Mutex<Read> = std::sync::Mutex::new(Read::new());
+    let folder = cache.join(dir_of_repo(repo));
+    let state = folder.join("refs").join("main").metadata().and_then(|m| m.modified()).ok()?;
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, release)) = read.get(&folder).filter(|r| r.0 == state) {
+        return Some((release.clone(), level));
+    }
+    let release = packed_from(&folder)?;
+    read.insert(folder, (state, release.clone()));
+    Some((release, level))
+}
+
+/// The repo that the pack in the Hub cache's folder `folder` says it was made from. It stands at the start of a file of megabytes.
+fn packed_from(folder: &Path) -> Option<String> {
+    use std::io::Read;
+    let main = std::fs::read_to_string(folder.join("refs").join("main")).ok()?;
+    let mut head = Vec::new();
+    std::fs::File::open(folder.join("snapshots").join(main.trim()).join("glyd.json")).ok()?.take(1 << 14).read_to_end(&mut head).ok()?;
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let of = |text: &str, key: &str| Some(text.split_once(&format!("\"{key}\""))?.1.trim_start().strip_prefix(':')?.trim_start().to_string());
+    let repo = of(&of(&head, "source")?.strip_prefix('{')?, "repo")?;
+    let repo = repo.strip_prefix('"')?.split_once('"')?.0;
+    store::looks_like_repo(repo).then(|| repo.to_string())
+}
+
 /// The name that a person is shown for the model `name` (a repo or a short name, with or without a level): the catalog's, with its level where that is not
 /// penguin; `name` as it is where the catalog has none.
 pub fn shown(name: &str, m: &Manifest) -> String {
@@ -750,7 +818,10 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
             let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
-            Some(Local { repo, bytes, level, name, license: card_license(&e.path()) })
+            let mut l = Local { repo, bytes, level, name, license: card_license(&e.path()), part: None };
+            l.part = crate::hub::cut_off(cache, &l.repo)
+                .map(|_| Part { kept: crate::hub::kept(cache, &l.repo), rest: crate::hub::rest_of(cache, &l.repo, &crate::service::local_id(&l)) });
+            Some(l)
         })
         .collect();
     out.sort_by(|a, b| a.repo.to_ascii_lowercase().cmp(&b.repo.to_ascii_lowercase()));
@@ -825,7 +896,7 @@ pub fn gguf_merged(dir: &Path) -> Option<&'static str> {
 /// (store::packed_name).
 pub fn is_packed_of(dir: &str, repo: &str) -> bool {
     let Some(rest) = dir.strip_prefix(&format!("{}-", repo.replace('/', "--"))) else { return false };
-    let layout = |w: &str| w == "a" || levels::layout_of(w).is_some();
+    let layout = |w: &str| w == "a" || levels::layout_of(store::layout_word(w)).is_some();
     match rest.split_once('-') {
         Some((rev, lay)) if rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => layout(lay),
         _ => layout(rest),
@@ -1057,7 +1128,7 @@ impl Made {
 /// A pack's name (`store::packed_name`) without its layout (`-mma`, `-i5`, `-hb`, `-a`); None for a name that does not end with one.
 fn without_layout(name: &str) -> Option<&str> {
     let (rest, lay) = name.rsplit_once('-')?;
-    (lay == "a" || levels::layout_of(lay).is_some()).then_some(rest)
+    (lay == "a" || levels::layout_of(store::layout_word(lay)).is_some()).then_some(rest)
 }
 
 /// The decoded copy a pack's name says it was made of (`store::packed_name` of a directory: the copy's folder and its own, `gguf--STEM-KEY-mma`,
@@ -1159,7 +1230,7 @@ pub fn made_in(root: &Path, packed_root: &Path) -> Vec<Made> {
 // ---- the commands --------------------------------------------------------------------------------------------------------------------------------------------
 
 /// Bytes as a person reads a size on disk: GiB from one GiB, else MiB.
-fn size(n: u64) -> String {
+pub(crate) fn size(n: u64) -> String {
     if n >= 1 << 30 {
         ui::gib(n)
     } else {
@@ -1234,19 +1305,40 @@ fn listing(m: &Manifest, cache: &Path, packed: &Path) -> Listing {
     Listing { local, copies, adapters, left }
 }
 
+/// What `ls --all` says of the models beside what they are, by their names: how each runs on this computer in a few words, and the bytes of a download.
+#[derive(Default)]
+struct All {
+    runs: std::collections::HashMap<String, String>,
+    bytes: std::collections::HashMap<String, u64>,
+}
+
 /// The lines of `ls`'s table of the models downloaded (`local`, each with its decoded copies in `copies`) and of those `--all` adds (`missing`: name and repo):
 /// the header, then a model and its copies at a time. Every column is as wide as its longest cell, the level's too (`gguf q4_k_m, lossy` and `MLX affine INT4
 /// (groups of 64), lossy` are wider than a level's name: the audit of 2026-12-10 found the size and the repo out of line after them), so that the columns of
 /// every line are where the header's are.
-fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(String, String)], license: bool, root: &Path) -> Vec<String> {
+///
+/// `all`: what `--all` says beside them, by each one's name (`crate::code::runs_here`): how it runs here, and of one that is not downloaded the bytes of its download.
+fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(String, String)], license: bool, root: &Path, all: Option<&All>) -> Vec<String> {
     let w = local.iter().map(|l| l.name.as_deref().unwrap_or("-").len()).chain(missing.iter().map(|(n, _)| n.len())).max().unwrap_or(4).max(4);
     let lw = local.iter().map(|l| l.level.chars().count()).chain(["LEVEL", "decoded"].map(str::len)).max().unwrap_or(0).max(11);
     let rw = local.iter().map(|l| l.repo.len()).chain(missing.iter().map(|(_, r)| r.len())).max().unwrap_or(4).max(4);
+    let hw = all.map_or(0, |a| a.runs.values().map(|r| r.chars().count()).max().unwrap_or(0).max("HERE".len()));
     let repo_col = |r: &str, lic: &str| if license { format!("{r:<rw$}  {lic}") } else { r.to_string() };
-    let mut out = vec![format!("{:<w$}  {:<lw$}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("REPO", "LICENSE"))];
+    let repo_col = |here: &str, r: &str, lic: &str| match all {
+        Some(_) => format!("{here:<hw$}  {}", repo_col(r, lic)),
+        None => repo_col(r, lic),
+    };
+    let here = |id: &str| all.and_then(|a| a.runs.get(id)).map_or("-", String::as_str);
+    let mut out = vec![format!("{:<w$}  {:<lw$}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("HERE", "REPO", "LICENSE"))];
     for (l, c) in local.iter().zip(copies) {
         let lic = l.license.as_ref().map_or("-", |x| x.said());
-        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, lic)));
+        out.push(format!(
+            "{:<w$}  {:<lw$}  {:>10}  {}",
+            l.name.as_deref().unwrap_or("-"),
+            l.level,
+            size(l.bytes),
+            repo_col(here(&crate::service::local_id(l)), &l.repo, lic)
+        ));
         // (a 16-bit copy decoded from its quantized weights or, by an earlier Glyd, its GGUF file, which a run reads; a GGUF's small files, whose weights are read in the GGUF: by its place in the
         // engine's cache)
         for (p, n) in c {
@@ -1255,8 +1347,28 @@ fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(Strin
         }
     }
     for (n, r) in missing {
-        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", n, "-", "not pulled", repo_col(r, "-")));
+        // (with `--all` the size of its download, in the units that a disk and the Hub say)
+        let (level, bytes) = match all.and_then(|a| a.bytes.get(n)) {
+            Some(b) => ("not pulled", crate::ui::gb(*b)),
+            None => ("-", "not pulled".to_string()),
+        };
+        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", n, level, bytes, repo_col(here(n), r, "-")));
     }
+    out
+}
+
+/// What `ls` says of the models that are here in part (`parts`): what a download goes on from, and the command that downloads the rest.
+fn part_rows(parts: &[Local]) -> Vec<String> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let w = parts.iter().map(|l| l.repo.len()).max().unwrap_or(0).max("NOT FULLY DOWNLOADED".len());
+    let mut out = vec![String::new(), format!("{:<w$}  {:>10}  TO DOWNLOAD THE REST", "NOT FULLY DOWNLOADED", "SO FAR")];
+    out.extend(parts.iter().map(|l| {
+        let (kept, rest) = l.part.as_ref().map_or((None, None), |p| (p.kept, p.rest.as_ref()));
+        let rest = rest.map_or(crate::hub::AGAIN.to_string(), |n| format!("glyd pull {n}"));
+        format!("{:<w$}  {:>10}  {rest}", l.repo, kept.map_or("-".to_string(), size))
+    }));
     out
 }
 
@@ -1267,6 +1379,11 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     let (m, cache, packed) = (m, cache.to_path_buf(), packed.to_path_buf());
     let root = packed.parent().unwrap_or(&packed).to_path_buf();
     let Listing { local, copies, adapters, left: groups } = listing(m, &cache, &packed);
+    // (a part of a model, which a download that was stopped left, is no model that is here: apart, with the command that downloads the rest)
+    let ((local, copies), parts): ((Vec<Local>, Vec<_>), Vec<Local>) = {
+        let (whole, part): (Vec<_>, Vec<_>) = local.into_iter().zip(copies).partition(|(l, _)| l.part.is_none());
+        (whole.into_iter().unzip(), part.into_iter().map(|(l, _)| l).collect())
+    };
     let left: Vec<&Made> = groups.iter().flat_map(|g| &g.1).collect();
     let unclaimed: u64 = left.iter().filter(|x| x.decoded()).map(|x| x.bytes).sum();
     let variants = crate::variant::list_in(&crate::variant::dir(), m);
@@ -1277,10 +1394,26 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
             .iter()
             .filter(|f| !f.legacy)
             .flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e.repo.clone())))
-            .filter(|(_, r)| !local.iter().any(|l| &l.repo == r))
+            .filter(|(_, r)| !local.iter().chain(&parts).any(|l| &l.repo == r))
             .collect()
     } else {
         Vec::new()
+    };
+    // (how each runs here, by the plan of `glyd fit`, those that are here with nothing asked of the network; and the size of each that is not here)
+    let entry_of =
+        |n: &str| m.families.iter().flat_map(|f| f.models.iter().map(move |e| (format!("{}:{}", f.name, e.size), e))).find(|x| x.0 == n).map(|x| x.1);
+    let bytes_of = |n: &str| entry_of(n)?.bytes;
+    let runs = if a.has("all") {
+        let here = local.iter().map(|l| crate::code::Asked { name: crate::service::local_id(l), here: true, parameters: None });
+        // (one that runs from published packs is taken at fewer bits than four)
+        let not_here = missing.iter().map(|(n, _)| crate::code::Asked {
+            name: n.clone(),
+            here: false,
+            parameters: entry_of(n).filter(|e| e.packs.is_none()).and_then(|e| e.parameters),
+        });
+        crate::code::runs_here(&here.chain(not_here).collect::<Vec<_>>())
+    } else {
+        Default::default()
     };
     // (the license a downloaded model's card states, #243: its name, null where the card states none; null for the whole where no card is here)
     let endpoint = crate::hub::endpoint();
@@ -1312,11 +1445,23 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
                 license_json(l)
             )
         }));
-        items.extend(
-            missing
-                .iter()
-                .map(|(n, r)| format!("{{\"name\":{},\"repo\":{},\"level\":\"penguin\",\"bytes\":0,\"downloaded\":false}}", json_str(n), json_str(r))),
-        );
+        items.extend(parts.iter().map(|l| {
+            format!(
+                "{{\"name\":{},\"repo\":{},\"level\":{},\"bytes\":{},\"downloaded\":false,\"part\":true}}",
+                l.name.as_deref().map_or("null".into(), json_str),
+                json_str(&l.repo),
+                json_str(&l.level),
+                l.bytes
+            )
+        }));
+        items.extend(missing.iter().map(|(n, r)| {
+            let (download, runs) = (bytes_of(n).map_or("null".into(), |b| b.to_string()), runs.get(n).map_or("null".into(), |r| r.json.to_string()));
+            format!(
+                "{{\"name\":{},\"repo\":{},\"level\":\"penguin\",\"bytes\":0,\"downloaded\":false,\"download_bytes\":{download},\"runs_here\":{runs}}}",
+                json_str(n),
+                json_str(r)
+            )
+        }));
         // (a variant: a name over a model, with no weights of its own)
         items.extend(variants.iter().map(|v| format!("{{\"name\":{},\"variant\":true,\"from\":{},\"bytes\":0}}", json_str(&v.name), json_str(&v.from))));
         let left_json: Vec<String> = groups
@@ -1363,6 +1508,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
             }
         }
     };
+    let part_lines = || part_rows(&parts).iter().for_each(|l| println!("{l}"));
     // (what other programs keep on this computer, by what to type for each)
     let other_lines = || crate::others::lines(others).iter().for_each(|l| println!("{l}"));
     // (what the engine's cache holds besides: the packed copies, and what was made for models that are not downloaded, each under the name glyd rm takes)
@@ -1394,6 +1540,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     };
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());
+        part_lines();
         adapter_lines();
         other_lines();
         rest();
@@ -1401,12 +1548,17 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
     }
     // (`--license`: each model's license as its card states it, after its repo; `-` where no card of it is here)
     let license = a.has("license");
-    for line in model_rows(&local, &copies, &missing, license, &root) {
+    let all = a.has("all").then(|| All {
+        runs: runs.iter().map(|(n, r)| (n.clone(), r.words.clone())).collect(),
+        bytes: missing.iter().filter_map(|(n, _)| Some((n.clone(), bytes_of(n)?))).collect(),
+    });
+    for line in model_rows(&local, &copies, &missing, license, &root, all.as_ref()) {
         println!("{line}");
     }
     if license && local.iter().any(|l| l.license.is_none()) {
         println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
     }
+    part_lines();
     adapter_lines();
     other_lines();
     rest();
@@ -1885,6 +2037,12 @@ mod tests {
             for e in f["models"].as_array().unwrap() {
                 let who = format!("{}:{}", f["name"].as_str().unwrap(), e["size"].as_str().unwrap());
                 assert!(e["license"].as_str().is_some_and(|l| !l.is_empty()), "{who}: no \"license\"");
+                for k in ["bytes", "parameters"] {
+                    assert!(
+                        e[k].as_u64().is_some_and(|n| n > 100_000_000),
+                        "{who}: no \"{k}\" (the Hub's: the bytes of its safetensors files, and their parameters)"
+                    );
+                }
                 assert!(
                     e["gated"].is_boolean() || matches!(e["gated"].as_str(), Some("auto" | "manual")),
                     "{who}: no \"gated\" (true, false, \"auto\" or \"manual\")"
@@ -1909,6 +2067,7 @@ mod tests {
         assert!(bad("\"license\":\"\"").contains("license"));
         assert!(bad("\"gated\":\"yes\"").contains("gated"));
         assert!(bad("\"measured\":\"../x\"").contains("measured"));
+        assert!(bad("\"bytes\":\"7 GB\"").contains("bytes") && bad("\"parameters\":0").contains("parameters"));
         assert!(Manifest::parse("{\"version\":1,\"families\":[{\"name\":\"x\",\"models\":[{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"license\":\"mit\",\"gated\":\"manual\",\"measured\":null}]}]}").is_ok());
     }
 
@@ -2285,6 +2444,8 @@ mod tests {
         assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-mma", "Qwen/Qwen3-8B"));
         assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-i5", "Qwen/Qwen3-8B"));
         assert!(is_packed_of("Qwen--Qwen3-8B-a", "Qwen/Qwen3-8B"));
+        assert!(is_packed_of("Qwen--Qwen3-8B-0123abcd-i4+attention.kestrel", "Qwen/Qwen3-8B"));
+        assert_eq!(repo_of_packed("Qwen--Qwen3-8B-0123abcd-i4+attention.kestrel").as_deref(), Some("Qwen/Qwen3-8B"));
         assert!(is_packed_of("glyd--Qwen3.5-9B-linnet-deadbeef-i5", "glyd/Qwen3.5-9B-linnet"));
         // another model whose name starts with this one's
         assert!(!is_packed_of("Qwen--Qwen3-8B-FP8-0123abcd-mma", "Qwen/Qwen3-8B"));
@@ -2439,6 +2600,28 @@ mod tests {
         std::fs::remove_dir_all(cache).ok();
     }
 
+    #[test]
+    fn a_part_of_a_model_is_listed_with_the_command_for_the_rest_where_it_is_known() {
+        let part = |repo: &str, kept, rest: Option<&str>| Local {
+            repo: repo.into(),
+            bytes: 3 << 30,
+            level: "penguin".into(),
+            name: None,
+            license: None,
+            part: Some(Part { kept, rest: rest.map(Into::into) }),
+        };
+        assert_eq!(part_rows(&[]), Vec::<String>::new());
+        assert_eq!(
+            part_rows(&[part("a/b-GGUF", Some(1 << 30), Some("a/b-GGUF:Q4_K_M")), part("c/d", None, None)]),
+            [
+                "",
+                "NOT FULLY DOWNLOADED      SO FAR  TO DOWNLOAD THE REST",
+                "a/b-GGUF                 1.0 GiB  glyd pull a/b-GGUF:Q4_K_M",
+                "c/d                            -  run the command that began it again",
+            ]
+        );
+    }
+
     /// The audit of 2026-12-10: `ls`'s level column was 11 wide, and `gguf q4_k_m, lossy` or `MLX affine INT4 (groups of 64), lossy` are wider, so the size and the
     /// repo of their lines were out of line with the others'. Every column of every line starts where the header's does.
     #[test]
@@ -2449,8 +2632,9 @@ mod tests {
             level: level.into(),
             name: name.map(Into::into),
             license: None,
+            part: None,
         };
-        let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"));
+        let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"), None);
         let wide = [
             local("a/b-GGUF", "gguf q4_k_m, lossy", None),
             local("c/d", "penguin", Some("d:1b")),
@@ -2466,6 +2650,16 @@ mod tests {
             // (and the size ends where the header's does)
             assert!(row[..size].ends_with("iB") || row[..size].ends_with("pulled"), "{row}");
         }
+        // (`--all`: how each runs here, and the size of a download, with the columns under one another)
+        let missing = [("g:1b".to_string(), "g/h".to_string()), ("i:9b".to_string(), "i/j".to_string())];
+        let runs = [("d:1b", "about 90 tokens/s"), ("g:1b", "does not fit"), ("i:9b", "about 41 tokens/s, at wren")];
+        let all = All { runs: runs.iter().map(|(n, r)| (n.to_string(), r.to_string())).collect(), bytes: [("g:1b".to_string(), 7_319_517_120)].into() };
+        let rows = model_rows(&wide[1..2], &[vec![]], &missing, false, Path::new("/x"), Some(&all));
+        let (here, repo) = (rows[0].find("HERE").unwrap(), rows[0].find("REPO").unwrap());
+        for (row, (_, said)) in rows[1..].iter().zip(runs) {
+            assert_eq!(row[here..repo].trim_end(), said, "{rows:#?}");
+        }
+        assert!(rows[2].contains("not pulled") && rows[2].contains("7.3 GB") && rows[3].contains("not pulled"), "{rows:#?}");
         // (a level's own name: the width it always had)
         let narrow = lines(&[local("a/b", "wren", None)], &[vec![]], &[]);
         assert_eq!(narrow[0].find("REPO"), Some(narrow[0].find("LEVEL").unwrap() + 11 + 2 + 10 + 2), "{narrow:#?}");

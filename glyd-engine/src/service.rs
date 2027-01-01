@@ -849,6 +849,21 @@ pub struct Spec {
     pub variant: Option<crate::variant::Variant>,
     /// The model word of the server where it is not `arg` (a variant's own server: its base's).
     pub serve: Option<String>,
+    /// The name that `own` was looked up by: the request's, with the level that its section gives. (`arg` finds no section where it is a pack's own repo.)
+    pub asked: String,
+}
+
+/// What a model has of its own by the settings as they are now, by its name (`Models::own`).
+type OwnNow = Arc<dyn Fn(&str) -> Own + Send + Sync>;
+
+impl Spec {
+    fn asked_name(&self) -> &str {
+        if self.asked.is_empty() {
+            &self.arg
+        } else {
+            &self.asked
+        }
+    }
 }
 
 /// What one model has of its own in the service: the flags its `glyd serve` is started with beside the model and the port, how long it stays loaded when idle where
@@ -884,7 +899,7 @@ pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u
     let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
     let copy = models::packed_of(packed, repo).into_iter().map(|(dir, _)| dir).find(|dir| {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        layout.is_some_and(|l| crate::levels::layout_of(name.rsplit('-').next().unwrap_or("")) == Some(l))
+        layout.is_some_and(|l| crate::levels::layout_of(store::layout_word(name.rsplit('-').next().unwrap_or(""))) == Some(l))
     });
     if let Some(dir) = copy {
         return weights_in(&dir);
@@ -1032,6 +1047,11 @@ impl Models {
         crate::variant::load_in(self.variants.as_deref()?, name, manifest)
     }
 
+    /// Whose settings in the file are those of the model `name`: its own, and for one of the person's own over another (`variant`) that other's, whose server it runs on.
+    pub fn whose(&self, name: &str, manifest: &Manifest) -> String {
+        self.variant(name, manifest).map_or(name.to_string(), |v| v.from)
+    }
+
     /// The model a request names, as the service can serve it (`spec_of`), at the level its section of the config file gives it where the name gives none, and
     /// with what is its own. A variant is its base's (the same server, which a request for the base loads), with the variant carried for its defaults; one
     /// that sets a context, users or a template has a server of its own, its base started with them.
@@ -1066,6 +1086,7 @@ impl Models {
         let name = if name.is_empty() { String::new() } else { self.file.with_level(name, ident) };
         let mut spec = spec_of(&name, manifest, local)?;
         spec.own = self.own(&name, ident);
+        spec.asked = name;
         Ok(spec)
     }
 
@@ -1135,14 +1156,21 @@ pub fn spec_of(name: &str, manifest: &Manifest, local: &[models::Local]) -> Resu
     }
     // downloaded: the repo itself (a level of it is packed here), or, where that is not here, its pre-packed repo at the level, which is then the model served (by its own name: it is what is here)
     let packed = level.as_deref().and_then(crate::levels::by_name).filter(|l| l.layout.is_some()).map(|l| crate::levels::packed_repo(&repo, l.name));
-    let here = |r: &str| local.iter().any(|m| m.repo == r);
+    let here = |r: &str| local.iter().any(|m| m.repo == r && m.part.is_none());
+    let part = |r: &str| local.iter().filter(|m| m.repo == r).find_map(|m| m.part.as_ref());
     let arg = if here(&repo) {
         match &level {
             Some(l) => format!("{repo}:{l}"),
             None => repo,
         }
-    } else if let Some(p) = packed.filter(|p| here(p)) {
+    } else if let Some(p) = packed.clone().filter(|p| here(p)) {
         p
+    } else if let Some(p) = part(&repo).or_else(|| packed.and_then(|p| part(&p))) {
+        // (a name that says which of a repo's files or which level is the command's as it is)
+        let said = level.is_some() || crate::gguf::split_quant(name).1.is_some();
+        let rest = if said { Some(name.to_string()) } else { p.rest.clone() };
+        let way = rest.map_or(crate::hub::AGAIN.to_string(), |n| format!("glyd pull {n}"));
+        return Err(not_found(format!("{name} isn't fully downloaded. To download the rest: {way}")));
     } else {
         return Err(not_found(format!("{name} is not downloaded: glyd pull {name}")));
     };
@@ -1695,8 +1723,8 @@ struct State {
     wake_last: Option<f64>,
     /// The models that are unloaded once their replies have ended, by their keys, to be loaded again with other settings (`Pool::take_settings`).
     stale: HashSet<String>,
-    /// What a model has of its own by the settings as they are now, by its key: a request that came before a change of them loads it with these.
-    fresh: std::collections::HashMap<String, Own>,
+    /// The settings as they are now, and the models, by their keys, that were loaded when they were changed: a request that came before the change loads one of those with these.
+    fresh: Option<(HashSet<String>, OwnNow)>,
     /// How long each model took to load the last time, in seconds.
     load_secs: std::collections::HashMap<String, f64>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
@@ -2020,8 +2048,8 @@ impl Pool {
             st.loading.insert(key.clone());
             break;
         }
-        if let Some(now) = st.fresh.get(&key) {
-            own.own = now.clone();
+        if let Some((_, now)) = st.fresh.as_ref().filter(|(keys, _)| keys.contains(&key)) {
+            own.own = now(own.asked_name());
         }
         let spec = &own;
         // room: the least recently used idle models out while the pool is full
@@ -2352,18 +2380,17 @@ impl Pool {
 
     /// The settings have changed: `own_of` says what a model has of its own now, by its key. What needs no load holds for the loaded ones at once; the one named in
     /// `again` is unloaded, when its replies have ended or now, and the next request for it loads it with the new ones.
-    fn take_settings(&self, own_of: &dyn Fn(&str) -> Own, again: Option<(&str, settings::Moment)>) {
+    fn take_settings(&self, own_of: OwnNow, again: Option<(&str, settings::Moment)>) {
         let gone = {
             let mut st = self.lock();
             // (a variant's own server and a replica have more in their flags than a section says: they keep them until they are loaded again)
-            let keys: Vec<String> = st.entries.iter().map(|e| e.spec.arg.clone()).chain(st.fresh.keys().cloned()).filter(|k| !k.contains('@')).collect();
-            for key in keys {
-                let own = own_of(&key);
-                for e in st.entries.iter_mut().filter(|e| e.spec.arg == key) {
-                    (e.spec.own.keep_alive, e.spec.own.pin) = (own.keep_alive, own.pin);
-                }
-                st.fresh.insert(key, own);
+            let mut keys = st.fresh.take().map_or(HashSet::new(), |f| f.0);
+            for e in st.entries.iter_mut().filter(|e| !e.spec.arg.contains('@')) {
+                let own = own_of(e.spec.asked_name());
+                (e.spec.own.keep_alive, e.spec.own.pin) = (own.keep_alive, own.pin);
+                keys.insert(e.spec.arg.clone());
             }
+            st.fresh = Some((keys, own_of));
             let at = again.and_then(|(key, when)| Some((st.entries.iter().position(|e| e.spec.arg == key)?, when)));
             // (a sleeping model holds files alone, which stay as they are)
             match at {
@@ -3182,6 +3209,8 @@ struct Server {
     models: std::sync::RwLock<Arc<Models>>,
     /// Held while a setting is changed.
     saving: Mutex<()>,
+    /// `glyd tune` at work for a screen (`trying`).
+    trying: Mutex<Option<trying::Trying>>,
     /// This account's secret: what proves the service, and what a command to stop or unload carries.
     secret: String,
     local_only: bool,
@@ -3204,7 +3233,9 @@ struct Server {
 /// Where a window of `glyd code` holds that command's service open (POST), and what is asked how many do (GET).
 pub(crate) const WINDOW: &str = "/v1/glyd/window";
 
+mod holdings;
 mod settings;
+mod trying;
 pub(crate) use settings::PATH as SETTINGS;
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -3324,7 +3355,7 @@ pub(crate) fn local_id(l: &models::Local) -> String {
 /// that was packed here is such a one: its name with the level, since the name alone is the download's. (`key_of`: the key a name is loaded under.)
 fn listed(local: &[models::Local], loaded: &[(String, String)], key_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for id in local.iter().map(local_id) {
+    for id in local.iter().filter(|l| l.part.is_none()).map(local_id) {
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -3499,6 +3530,15 @@ impl Server {
         mac_ok(&self.secret, self.port, &req.method, path, &req.body, req.header("x-glyd-auth"))
     }
 
+    /// The bytes of the one download that `req` is, where the person said yes to it on Glyd Code's screen (`Screen::chosen`): of `/v1/glyd/pull` alone, and only as the account's
+    /// secret has signed it.
+    fn chosen(&self, req: &Request, path: &str) -> Option<u64> {
+        if (req.method.as_str(), path) != ("POST", "/v1/glyd/pull") || !self.control_ok(req, path) {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&req.body).ok()?["chosen"].as_u64()
+    }
+
     fn models_json(&self) -> String {
         let local = (self.local)();
         let loaded = self.pool.loaded();
@@ -3512,9 +3552,12 @@ impl Server {
         let ids = listed(&local, &self.pool.loaded_as(), &key_of);
         // (each downloaded model with the license its card states, #243: null where no card of it is here, or for a model that is not one of the store's)
         let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
+        // (the room for an answer that the person set for Glyd Code, which goes by it while it runs; null: none)
+        let models = self.models();
+        let room = |id: &str| models.file.value_of("reply-room", &models.whose(id, &self.manifest), &crate::config::ident).and_then(|n| n.parse::<u64>().ok());
         let mut data: Vec<serde_json::Value> = ids
             .iter()
-            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id)}))
+            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id), "reply_room": room(id)}))
             .collect();
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
@@ -3546,7 +3589,8 @@ impl Server {
                 "variant": variant, "license": license,
             })
         };
-        let mut models: Vec<serde_json::Value> = (self.local)().iter().map(|l| entry(&local_id(l), l.bytes, "", false, local_license(l))).collect();
+        let mut models: Vec<serde_json::Value> =
+            (self.local)().iter().filter(|l| l.part.is_none()).map(|l| entry(&local_id(l), l.bytes, "", false, local_license(l))).collect();
         models.extend(self.variants().iter().map(|v| entry(&format!("{}:latest", v.name), 0, &v.from, true, serde_json::Value::Null)));
         serde_json::json!({ "models": models }).to_string()
     }
@@ -3731,7 +3775,8 @@ impl Server {
         if let Some(f) = &fit {
             say(s, f.line());
         }
-        let result = self.fetch(&name, &repo, level.as_deref(), &stop, &mut |line| say(s, line));
+        let most = self.chosen(req, if ollama { "/api/pull" } else { "/v1/glyd/pull" });
+        let result = self.fetch(&name, &repo, level.as_deref(), most, &stop, &mut |line| say(s, line));
         self.unclaim(&claimed);
         if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
             self.pool.events.emit("pull_cancelled", &name, &repo, serde_json::json!({}));
@@ -3758,12 +3803,14 @@ impl Server {
     }
 
     /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, its license as the Hub states it said (#243), then
-    /// each file fetched with its progress said; the repo fetched, and its license as the answers give it (`License::json`). Err: (status, why).
+    /// each file fetched with its progress said; the repo fetched, and its license as the answers give it (`License::json`). `most`: the bytes that the person was shown and said yes
+    /// to; it is no larger download than that. Err: (status, why).
     fn fetch(
         &self,
         name: &str,
         repo: &str,
         level: Option<&str>,
+        most: Option<u64>,
         stop: &Arc<std::sync::atomic::AtomicBool>,
         say: &mut dyn FnMut(serde_json::Value),
     ) -> Result<(String, serde_json::Value), (u16, String)> {
@@ -3773,6 +3820,10 @@ impl Server {
         let license = remote.license.json(&remote.repo, hub.endpoint());
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let missing = hub.missing(&remote, &wanted);
+        if let Some(shown) = most.filter(|&shown| missing > shown) {
+            let [now, shown] = [missing, shown].map(crate::ui::gb);
+            return Err((409, format!("{name} is a download of {now} by now, and {shown} were shown: look at it again, and say yes to that")));
+        }
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
         let gb = crate::ui::gb;
         let mut line = progress_line(
@@ -3822,8 +3873,8 @@ impl Server {
                         let r = store::refused(&hub, &remote.repo, Some(&remote));
                         (403, format!("{}. {}", r.what, r.fix))
                     }
-                    crate::hub::HubError::Network(m) => {
-                        (502, format!("the download of {} stopped ({m}): pull it again, and it goes on where it stopped", remote.repo))
+                    e @ (crate::hub::HubError::Network(_) | crate::hub::HubError::Busy(_)) => {
+                        (502, format!("the download of {} stopped ({e}): pull it again, and it goes on where it stopped", remote.repo))
                     }
                     crate::hub::HubError::Other(m) => (500, m),
                 })?;
@@ -3842,49 +3893,45 @@ impl Server {
     /// directories of its repos and their packed copies, by the names the store knows them by, never a path the request gives). A model that is loaded and idle is
     /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
     fn delete(&self, s: &mut Stream, req: &Request, ollama: bool) {
-        let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
-        let name = asked_name(&req.body);
+        match self.removed(&asked_name(&req.body)) {
+            // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
+            Ok(_) if ollama => respond(s, 200, "application/json", "{}"),
+            Ok(v) => respond(s, 200, "application/json", &v.to_string()),
+            Err((code, why)) if ollama => ollama_error(s, code, &why),
+            Err((code, why)) => error(s, code, &why),
+        }
+    }
+
+    /// `delete` of the model `name`: what went. Err: the status and why not.
+    fn removed(&self, name: &str) -> Result<serde_json::Value, (u16, String)> {
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
         if let Some(dir) = &self.models().variants {
-            if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
+            if let Some(x) = crate::variant::load_in(dir, name, &self.manifest) {
                 self.pool.unload(Some(&x.name));
-                crate::variant::remove_in(dir, &name, &self.manifest);
+                crate::variant::remove_in(dir, name, &self.manifest);
                 self.pool.events.emit("deleted", &x.name, &x.from, serde_json::json!({ "freed_bytes": 0 }));
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}).to_string() };
-                return respond(s, 200, "application/json", &body);
+                return Ok(serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}));
             }
         }
-        let (repo, level) = match hub_model(&name, &self.manifest) {
-            Ok(x) => x,
-            Err((code, why)) => return fail(s, code, &why),
-        };
-        let repos = match models::repos_of(&repo, level.as_deref()) {
-            Ok(r) => r,
-            Err(why) => return fail(s, 400, &why),
-        };
+        let (repo, level) = hub_model(name, &self.manifest)?;
+        let repos = models::repos_of(&repo, level.as_deref()).map_err(|why| (400, why))?;
         if !self.claim(&repos) {
-            return fail(s, 409, &format!("{name} is being pulled or deleted now"));
+            return Err((409, format!("{name} is being pulled or deleted now")));
         }
         if let Err(why) = self.pool.hold_out(&repos) {
             self.unclaim(&repos);
-            return fail(s, 409, &why);
+            return Err((409, why));
         }
         let arg = level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"));
         let result = models::remove_in(&arg, &self.manifest, &self.admin.store.cache, &self.admin.store.packed);
         self.pool.let_in(&repos);
         self.unclaim(&repos);
-        match result {
-            Ok(gone) => {
-                let freed: u64 = gone.iter().map(|g| g.bytes).sum();
-                self.pool.events.emit("deleted", &name, &repo, serde_json::json!({ "freed_bytes": freed }));
-                let removed: Vec<serde_json::Value> =
-                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
-                // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
-                let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}).to_string() };
-                respond(s, 200, "application/json", &body);
-            }
-            Err(why) => fail(s, 404, &why),
-        }
+        let gone = result.map_err(|why| (404, why))?;
+        let freed: u64 = gone.iter().map(|g| g.bytes).sum();
+        self.pool.events.emit("deleted", name, &repo, serde_json::json!({ "freed_bytes": freed }));
+        let removed: Vec<serde_json::Value> =
+            gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
+        Ok(serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}))
     }
 
     /// `POST /abort_request` passed to every loaded model, and the requests they asked to end added up. An abort of every request (`all`) passed the service's
@@ -4077,7 +4124,8 @@ impl Server {
             if let Some(why) = manage_refusal(peer, self.admin.remote && path != SETTINGS) {
                 return say(&mut s, &why);
             }
-            if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull {
+            // (one that the person said yes to on Glyd Code's screen is theirs, as `glyd pull` in their terminal is)
+            if matches!(path.as_str(), "/api/pull" | "/v1/glyd/pull") && !self.admin.allow_pull && self.chosen(&req, &path).is_none() {
                 return say(
                     &mut s,
                     "pulling a model over HTTP is off: start the service with --allow-pull (GLYD_ALLOW_PULL=1, or allow_pull = true in the config file's [global]); a pull then carries the account's secret, as glyd stop does (docs/service.md). Or run glyd pull NAME on this computer",
@@ -4440,9 +4488,16 @@ pub(crate) trait More: Send + Sync {
     fn list(self: Arc<Self>) -> serde_json::Value;
     /// The model that the `POST` of `body` asks for. Err: it is none of the list.
     fn wanted(&self, body: &[u8]) -> Result<String, String>;
+    /// The bytes that the list says the download of `name` is.
+    fn bytes(&self, name: &str) -> Option<u64>;
+    /// The answer to a `POST` that only has a model of any name looked at (`{"look": NAME}`), which is on the list from then on where it runs here. None: `body` asks for no look.
+    fn looked_at(&self, _body: &[u8]) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
 }
 
-/// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s).
+/// Where a `Way`'s program reads which models it may have downloaded (GET), and has one (POST, `{"model": NAME}`: the answer is `/v1/glyd/pull`'s). With the `ticket` of a
+/// download that the person said yes to on their screen (`Screen::chosen`) the service takes it whatever `allow_pull` says; without one it is a program's, which that is for.
 pub(crate) const MORE: &str = "/v1/glyd/more";
 
 /// Where the program at a `Way` asks for the key of its screen, once.
@@ -4459,9 +4514,54 @@ struct Screen {
     offered: std::sync::atomic::AtomicBool,
     /// The person's settings file, held to what they last had in it. None: Glyd has none (GLYD_CONFIG=none), and there is nothing to hold.
     kept: Option<Arc<crate::own_settings::Kept>>,
+    /// The downloads that the person said yes to and that have not begun.
+    chosen: Mutex<Vec<Chosen>>,
 }
 
+/// One download that the person said yes to on their screen: of this model, of this size, once, and begun soon after.
+struct Chosen {
+    ticket: String,
+    model: String,
+    bytes: u64,
+    since: Instant,
+}
+
+/// How long after a yes its download can begin: the screen asks for it at once.
+const BEGINS: Duration = Duration::from_secs(60);
+
 impl Screen {
+    /// `{"do": "download", "model": NAME, "bytes": N}`: the person said yes to the download of a model of the list, shown to them with that size. The answer has a ticket for this one
+    /// download. None: `body` is about something else. Err: the status, and why there is none.
+    fn chosen(&self, body: &[u8], more: Option<&Arc<dyn More>>) -> Option<Result<serde_json::Value, (u16, String)>> {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        if v["do"] != "download" {
+            return None;
+        }
+        let Some(more) = more else { return Some(Err((404, "no model can be downloaded from here".into()))) };
+        let model = match more.wanted(body) {
+            Ok(model) => model,
+            Err(why) => return Some(Err((404, why))),
+        };
+        let now = more.bytes(&model);
+        if now.is_none() || v["bytes"].as_u64() != now {
+            let size = now.map_or("not known".to_string(), crate::ui::gb);
+            return Some(Err((409, format!("The size of {model} is {size} by now, which is not what was shown: look at it again, and say yes to that."))));
+        }
+        let ticket = random_hex(32);
+        let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| c.since.elapsed() < BEGINS);
+        all.push(Chosen { ticket: ticket.clone(), model, bytes: now.unwrap_or(0), since: Instant::now() });
+        Some(Ok(serde_json::json!({"object": "glyd.download", "ticket": ticket})))
+    }
+
+    /// The size that the person said yes to with `ticket`, for the download of `model`. It is good for one.
+    fn takes(&self, ticket: &str, model: &str) -> Option<u64> {
+        let mut all = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| c.since.elapsed() < BEGINS);
+        let at = all.iter().position(|c| c.model == model && key_ok(&Some(c.ticket.clone()), Some(&format!("Bearer {ticket}"))))?;
+        Some(all.remove(at).bytes)
+    }
+
     /// What of the settings is answered here, by the window that the person sits at, and not by the service: a change of the file by another program (`file`), and
     /// their answer to it (`keep`, `back`). While there is one, no setting is looked at or saved: a service that saves takes the whole file as it is.
     fn answer(&self, body: &[u8]) -> Option<Result<serde_json::Value, String>> {
@@ -4529,7 +4629,7 @@ impl Way {
     ) -> std::io::Result<Way> {
         let held = TcpListener::bind("127.0.0.1:0")?;
         let own = random_hex(32);
-        let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept });
+        let screen = screen.map(|kept| Screen { key: random_hex(32), offered: true.into(), kept, chosen: Mutex::default() });
         let to = Arc::new(Towards { port, role, secret: secret.into(), key: key.map(str::to_string), own: Some(own.clone()), more, screen });
         let l = held.try_clone()?;
         std::thread::Builder::new().name("way".into()).spawn(move || loop {
@@ -4556,10 +4656,17 @@ impl Towards {
             o.insert("of".into(), kept.path().display().to_string().into());
         }
         // (until its answer is here, and the change with it known; no longer than the program waits for it)
-        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save");
+        // (a choice of what `glyd tune` found is written by that, as long as it takes; a look at how far it is changes nothing)
+        let chosen = v["do"] == "try" && v["answer"].as_str().is_some_and(|a| a != "stop");
+        let asker = client.tcp().try_clone().ok().filter(|_| v["do"] == "save" || chosen);
         let _made = asker.map(|c| {
             let mut c = Stream::Plain(c);
-            kept.changing(move || client_left(&mut c))
+            let left = move || client_left(&mut c);
+            if chosen {
+                kept.choosing(left)
+            } else {
+                kept.changing(left)
+            }
         });
         let body = v.to_string();
         let auth = control_auth(&self.secret, self.port, "POST", SETTINGS, &body, now_secs());
@@ -4606,6 +4713,11 @@ impl Towards {
                     "Glyd's settings are the person's to change, on the screen of Glyd Code or with glyd config set in a terminal of their own",
                 );
             }
+            match self.screen.as_ref().and_then(|s| s.chosen(&req.body, self.more.as_ref())) {
+                Some(Ok(v)) => return respond(&mut client, 200, "application/json", &v.to_string()),
+                Some(Err((code, why))) => return error(&mut client, code, &why),
+                None => {}
+            }
             match self.screen.as_ref().and_then(|s| s.answer(&req.body)) {
                 Some(Ok(v)) => return respond(&mut client, 200, "application/json", &v.to_string()),
                 Some(Err(why)) => return error(&mut client, 409, &why),
@@ -4627,11 +4739,25 @@ impl Towards {
             if req.method != "POST" {
                 return respond(&mut client, 200, "application/json", &more.clone().list().to_string());
             }
+            if let Some(said) = more.looked_at(&req.body) {
+                return match said {
+                    Ok(v) => respond(&mut client, 200, "application/json", &v.to_string()),
+                    Err(why) => error(&mut client, 422, &why),
+                };
+            }
             // (the program has not the account's secret, which a request that manages the service is signed with: it is signed here, for a model of the list alone)
-            let body = match more.wanted(&req.body) {
-                Ok(name) => serde_json::json!({"model": name, "stream": true}).to_string(),
+            let mut body = match more.wanted(&req.body) {
+                Ok(name) => serde_json::json!({"model": name, "stream": true}),
                 Err(why) => return error(&mut client, 404, &why),
             };
+            let asked: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if let Some(ticket) = asked["ticket"].as_str() {
+                match self.screen.as_ref().and_then(|s| s.takes(ticket, body["model"].as_str().unwrap_or(""))) {
+                    Some(bytes) => body["chosen"] = bytes.into(),
+                    None => return error(&mut client, 403, "this download is not one that was said yes to just now: choose it again"),
+                }
+            }
+            let body = body.to_string();
             req.path = "/v1/glyd/pull".into();
             let auth = control_auth(&self.secret, self.port, "POST", &req.path, &body, now_secs());
             lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
@@ -5077,6 +5203,7 @@ fn serve_with(
         key,
         models: std::sync::RwLock::new(Arc::new(models)),
         saving: Mutex::default(),
+        trying: Mutex::default(),
         secret,
         local_only,
         port: bound.port(),
@@ -7161,7 +7288,7 @@ pub(crate) mod tests {
     fn a_request_names_a_downloaded_model_or_is_refused_with_what_to_do() {
         let m = Manifest::load();
         let local = |repos: &[&str]| -> Vec<models::Local> {
-            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
+            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
@@ -7243,6 +7370,8 @@ pub(crate) mod tests {
         /// The tokens that all of a model's requests at once have room for (`Launcher::says`); none: no plan.
         pub(super) room: AtomicUsize,
         pub(super) log: Arc<Mutex<Vec<String>>>,
+        /// The repos that are downloaded beside `a/x`, `a/y` and `a/z`.
+        pub(super) here: Mutex<Vec<String>>,
         starts: AtomicUsize,
         fail_when_more_than: Option<usize>,
         live: Arc<AtomicUsize>,
@@ -7254,6 +7383,7 @@ pub(crate) mod tests {
             Arc::new(Fakes {
                 room: AtomicUsize::new(0),
                 log: Arc::default(),
+                here: Mutex::default(),
                 starts: AtomicUsize::new(0),
                 fail_when_more_than: None,
                 live: Arc::default(),
@@ -7272,7 +7402,8 @@ pub(crate) mod tests {
             // (compressed, a token of the chats takes three quarters; for two requests hardly less than it did, and for one alone not less)
             let asked = spec.own.flags.iter().any(|(f, v)| f == "kv" && v.as_deref() == Some("lossless"));
             let packs = asked && users > 1;
-            let why = (!packs).then(|| format!("it would save no memory with {context} tokens of context and one request at a time"));
+            let why = (!packs)
+                .then(|| format!("with a chat length of {} tokens and one request at a time it saves no memory", crate::term::grouped(context as usize)));
             Some(serde_json::json!({
                 "model_context": 65_536, "degrade": {"loads": context >= 512, "context": context, "steps": []}, "context": context, "level": "wren",
                 "kv_bytes": context * users * match (packs, users) { (true, 2) => 9_800, (true, _) => 7_500, _ => 10_000 }, "kv_lossless": asked.then(|| serde_json::json!({"taken": packs, "why": why})),
@@ -7461,7 +7592,7 @@ pub(crate) mod tests {
         let context = x.flags.iter().find(|f| f.0 == "context").cloned();
         assert_eq!((context, x.keep_alive, x.pin), (Some(("context".to_string(), Some("4096".to_string()))), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
-        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
+        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
         let m = Manifest::load();
         assert_eq!(models.spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own.pin)), Ok(("a/x:wren".to_string(), true)));
         assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
@@ -8236,7 +8367,14 @@ pub(crate) mod tests {
     fn a_model_loaded_at_a_level_packed_here_is_in_the_list_by_the_name_it_was_asked_for() {
         let m = Manifest::load();
         let entry = |name: &str| models::resolve(name, &m).unwrap().unwrap();
-        let of = |repo: String, name: Option<&str>| models::Local { repo, bytes: 1, level: "penguin".into(), name: name.map(str::to_string), license: None };
+        let of = |repo: String, name: Option<&str>| models::Local {
+            repo,
+            bytes: 1,
+            level: "penguin".into(),
+            name: name.map(str::to_string),
+            license: None,
+            part: None,
+        };
         let local = [of(entry("qwen3.8:27b").repo, Some("qwen3.8:27b")), of("org/other".into(), None)];
         let key_of = |id: &str| spec_of(id, &m, &local).ok().map(|s| s.arg);
         let loaded = |names: &[&str]| -> Vec<(String, String)> { names.iter().map(|n| spec_of(n, &m, &local).unwrap()).map(|s| (s.name, s.arg)).collect() };
@@ -8376,8 +8514,10 @@ pub(crate) mod tests {
         times: crate::server::Times,
         conns: Arc<crate::server::conns::Conns>,
     ) -> (SocketAddr, Arc<Server>) {
-        let have = || {
-            ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
+        let more = f.clone();
+        let have = move || {
+            let all = ["a/x", "a/y", "a/z"].map(String::from).into_iter().chain(more.here.lock().unwrap().clone());
+            all.map(|repo| models::Local { repo, bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
         };
         let none = Store {
             cache: PathBuf::from("no-cache"),
@@ -8732,7 +8872,7 @@ pub(crate) mod tests {
         let (a, b) = (std::net::Ipv4Addr::new(127, 0, 0, 2), std::net::Ipv4Addr::new(127, 0, 0, 3));
         let conns = crate::server::conns::Conns::new(crate::server::conns::Limits { open: 64, per_address: 2, body_per_address: 0 });
         let fronts = Arc::new(Fronts { conns: conns.clone(), queues: Mutex::default() });
-        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
+        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
         let none = Store {
             cache: PathBuf::from("no-cache"),
             packed: PathBuf::from("no-packed"),
@@ -9593,6 +9733,112 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&cache);
     }
 
+    /// The whole way of a download from Glyd Code's screen, through the real service with pulls off, as `glyd code` has it: one that the person said yes to on their screen is
+    /// fetched; it is that one, of the size they were shown, and once. Whatever comes without their yes is refused: a program of theirs or the agent's shell, which have the way's
+    /// key and not the screen's, a word of their own in the request, a ticket that was used, another route.
+    #[test]
+    fn a_download_that_the_person_said_yes_to_is_fetched_and_no_other() {
+        struct List(std::sync::atomic::AtomicU64);
+        impl More for List {
+            fn list(self: Arc<Self>) -> serde_json::Value {
+                serde_json::json!({"data": [{"id": "org/model", "bytes": self.0.load(Ordering::SeqCst)}]})
+            }
+            fn wanted(&self, body: &[u8]) -> Result<String, String> {
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                v["model"].as_str().filter(|m| *m == "org/model").map(str::to_string).ok_or_else(|| "none of the list".into())
+            }
+            fn bytes(&self, _name: &str) -> Option<u64> {
+                Some(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let config = br#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#
+            .to_vec();
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let whole = (config.len() + weights.len()) as u64;
+        let (_mock, hub, cache) = crate::hub::tests::mock_with(vec![("config.json".to_string(), config), ("model.safetensors".to_string(), weights.clone())]);
+        let _ = std::fs::remove_dir_all(&cache);
+        let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
+        let store = Store {
+            cache: cache.clone(),
+            packed: cache.with_extension("packed"),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))),
+            fit: Box::new(made_up_fit),
+        };
+        let scan_at = cache.clone();
+        // (Ollama's own routes are taken unsigned here: a pull is off for them all the same)
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(&Fakes::new(), None, 2),
+            Manifest::load(),
+            Box::new(move || models::scan(&scan_at, &Manifest::load())),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            Admin { store, allow_pull: false, remote: false, unsigned_local: true },
+        )
+        .unwrap();
+        let list = Arc::new(List(whole.into()));
+        let way = Way::open(addr.port(), Role::Service, SECRET, None, Some(list.clone()), Some(None)).unwrap();
+        let (to, pass) = (SocketAddr::from(([127, 0, 0, 1], way.port)), format!("Bearer {}", way.key));
+        let post = |path: &str, screen: &str, body: serde_json::Value| {
+            let (code, text) = http(to, "POST", path, &[("Authorization", &pass), ("X-Glyd-Screen", screen)], &body.to_string());
+            (code, text.lines().last().unwrap_or("").to_string())
+        };
+        let key = serde_json::from_str::<serde_json::Value>(&post(SCREEN, "", serde_json::json!({})).1).unwrap()["key"].as_str().unwrap().to_string();
+        let model = "org/model";
+        let yes = |screen: &str, model: &str, bytes: u64| post(SETTINGS, screen, serde_json::json!({"do": "download", "model": model, "bytes": bytes}));
+        let ticket = |bytes: u64| {
+            let (code, said) = yes(&key, model, bytes);
+            assert_eq!(code, 200, "{said}");
+            serde_json::from_str::<serde_json::Value>(&said).unwrap()["ticket"].as_str().unwrap().to_string()
+        };
+        let begin = |ticket: &str| post(MORE, "", serde_json::json!({"model": model, "ticket": ticket}));
+        let is_off = |(code, why): (u16, String)| assert!(code == 403 && why.contains("--allow-pull"), "{code} {why}");
+        let nothing = || !cache.join("models--org--model").exists();
+        // without the person's yes: as the agent's shell asks, with a word of its own, with the screen's key in the wrong place
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        is_off(post(MORE, "", serde_json::json!({"model": model, "chosen": whole})));
+        is_off(post(MORE, &key, serde_json::json!({"model": model})));
+        let (code, why) = begin("a guess");
+        assert!(code == 403 && why.contains("choose it again"), "{why}");
+        // the yes itself is said on the screen alone, for a model of the list and the size that was shown
+        assert_eq!((yes("", model, whole).0, yes(&way.key, model, whole).0, yes(&key, "org/another", whole).0), (403, 403, 404));
+        let (code, why) = yes(&key, model, whole - 1);
+        assert!(code == 409 && why.contains("not what was shown"), "{why}");
+        assert!(nothing());
+        // said yes to: fetched, and that was it
+        let one = ticket(whole);
+        let (code, last) = begin(&one);
+        assert!(code == 200 && last.contains("success"), "{code} {last}");
+        let file = cache.join("models--org--model").join("snapshots").join("c".repeat(40)).join("model.safetensors");
+        assert_eq!(std::fs::read(&file).unwrap(), weights);
+        assert_eq!(begin(&one).0, 403, "a ticket is good for one download");
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        // one that was stopped goes on with a new yes, to what was shown, of which part is here
+        std::fs::remove_file(std::fs::canonicalize(&file).unwrap()).unwrap();
+        is_off(post(MORE, "", serde_json::json!({"model": model})));
+        let (code, last) = begin(&ticket(whole));
+        assert!(code == 200 && last.contains("success") && std::fs::read(&file).unwrap() == weights, "{code} {last}");
+        // larger than what was shown by the time it begins: nothing of it is fetched
+        std::fs::remove_dir_all(cache.join("models--org--model")).unwrap();
+        list.0.store(100, Ordering::SeqCst);
+        let (_, last) = begin(&ticket(100));
+        assert!(last.contains("error") && last.contains("were shown") && !file.exists(), "{last}");
+        // the mark that `glyd code` signs is good at this one route, and signed alone
+        let marked = serde_json::json!({"model": model, "stream": false, "chosen": whole}).to_string();
+        let signed = |path: &str| control_auth(SECRET, addr.port(), "POST", path, &marked, now_secs());
+        is_off(http(addr, "POST", "/api/pull", &[("X-Glyd-Auth", &signed("/api/pull"))], &marked));
+        is_off(http(addr, "POST", "/api/pull", &[], &marked));
+        is_off(http(addr, "POST", "/v1/glyd/pull", &[], &marked));
+        is_off(http(addr, "POST", "/v1/glyd/pull", &[("X-Glyd-Auth", &signed("/api/pull"))], &marked));
+        assert!(!file.exists());
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
     /// Waits until the service has said a pull's progress twice (it says it every 200 ms while the pull runs, whether or not a byte came in) to a watcher that joins now:
     /// each time it says it, it looks whether the pull's client is still there, and the second time was begun after this call, so after whoever was to leave had left.
     fn wait_for_two_looks(addr: SocketAddr) {
@@ -10014,9 +10260,9 @@ pub(crate) mod tests {
         assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "it goes on");
         assert_eq!(shut_down(addr.port(), SECRET, None), Some(200));
         sv.pool.shutdown();
-        // (a port where nothing listens: no answer, and no error of its own)
-        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        assert_eq!(shut_down(free, SECRET, None), None);
+        // (a port where nothing listens: no answer, and no error of its own. Port 1, which the system gives to no server that asks for any port: one that was free a moment ago may be
+        // the server's of a test beside this one, which has the same secret and would end)
+        assert_eq!(shut_down(1, SECRET, None), None);
     }
 
     #[test]
@@ -10649,6 +10895,9 @@ mod way_tests {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 v["model"].as_str().filter(|m| *m == "one:8b:linnet").map(str::to_string).ok_or_else(|| "none of the list".into())
             }
+            fn bytes(&self, _name: &str) -> Option<u64> {
+                None
+            }
         }
         // (a stand-in for the service: the proof of its role)
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10733,6 +10982,16 @@ mod way_tests {
     /// in the meantime is asked about after it. Where the service breaks off, or the program that asked has gone while it hangs, the file is looked at again.
     #[test]
     fn a_saved_change_is_not_asked_about_while_it_is_made() {
+        silent_while_it_is_made(serde_json::json!({"do": "save"}));
+    }
+
+    /// The same of the button that finds the best settings: `glyd tune` writes what the person chose, and it is theirs once the answer is here.
+    #[test]
+    fn a_choice_of_what_was_tried_is_not_asked_about_while_it_is_made() {
+        silent_while_it_is_made(serde_json::json!({"do": "try", "model": "a/x", "answer": "1"}));
+    }
+
+    fn silent_while_it_is_made(asked: serde_json::Value) {
         let d = std::env::temp_dir().join(format!("glyd-way-{}-{}", std::process::id(), random_hex(6)));
         std::fs::create_dir_all(&d).unwrap();
         let (file, l) = (d.join("config.toml"), TcpListener::bind("127.0.0.1:0").unwrap());
@@ -10773,7 +11032,11 @@ mod way_tests {
         };
         let said = |s: TcpStream| serde_json::from_str::<serde_json::Value>(text_of(s).rsplit("\r\n\r\n").next().unwrap()).unwrap_or_default();
         let key = said(send(SCREEN, "", "{}"))["key"].as_str().unwrap().to_string();
-        let save = |text: &str| send(SETTINGS, &key, &serde_json::json!({"do": "save", "value": text}).to_string());
+        let save = |text: &str| {
+            let mut v = asked.clone();
+            v["value"] = text.into();
+            send(SETTINGS, &key, &v.to_string())
+        };
         let look = || {
             let v = said(send(SETTINGS, &key, "{\"do\":\"file\"}"));
             (v["changed"].as_bool().unwrap(), v["lines"].clone())
@@ -10857,9 +11120,8 @@ mod way_tests {
         assert!(asked.lock().unwrap().is_empty());
         let got = got.lock().unwrap().clone();
         assert!(got.starts_with("GET /health?challenge=") && !got.contains("my words") && !got.contains("sk-server"), "{got}");
-        // nothing there at all
-        let none = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let way = Way::open(none, Role::Serve, "mine", None, None, None).unwrap();
+        // nothing there at all (port 1: the system gives it to no server that asks for any port, as the way itself does)
+        let way = Way::open(1, Role::Serve, "mine", None, None, None).unwrap();
         let said = text_of(ask(&way, &way.key, b"my words"));
         assert!(said.starts_with("HTTP/1.1 502 ") && said.contains("the model does not answer"), "{said}");
     }

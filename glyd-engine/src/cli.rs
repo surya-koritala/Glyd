@@ -210,6 +210,11 @@ fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<(Option<Layo
                                 gib(*bytes),
                                 l.name
                             )),
+                            // (a GGUF as the file has it, which has less room)
+                            (None, Some(_)) if o.level == "penguin" && crate::gguf_held::of(Path::new(model)).is_some() => Some(format!(
+                                "penguin: as the file has it there is room for {} tokens of context, and --context {} runs it so",
+                                o.context, o.context
+                            )),
                             _ => None,
                         });
                         return Ok((Some(planned), Asked::Chosen(above.collect())));
@@ -434,8 +439,8 @@ pub(crate) fn shape_checks(name: &str, cfg: &Config) -> Done<()> {
 
 /// The bytes of the packed copy a first run writes into the engine's cache: `pack` (the plan's weights), and none where the copy is made already (a glyd-v7 save at
 /// the layout in the model's place in the cache).
-fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u64 {
-    let made = source.is_some_and(|s| store::saved(&store::packed_dir(s, layout), layout));
+fn first_run_pack_bytes(pack: u64, layout: Layout, table: Option<crate::parts::Parts>, source: Option<&Source>) -> u64 {
+    let made = source.is_some_and(|s| store::saved(&store::packed_dir_by(s, layout, table), layout));
     if made {
         0
     } else {
@@ -445,8 +450,8 @@ fn first_run_pack_bytes(pack: u64, layout: Layout, source: Option<&Source>) -> u
 
 /// What a first run writes (the download, and the packed copy of `pack` bytes: the plan's weights) against the disks: refused before anything is downloaded. `source`: the model
 /// where it is on this computer already; `download`: the bytes still to fetch.
-fn first_run_checks(name: &str, pack: u64, layout: Layout, source: Option<&Source>, download: u64) -> Done<()> {
-    let pack = first_run_pack_bytes(pack, layout, source);
+fn first_run_checks(name: &str, pack: u64, layout: Layout, table: Option<crate::parts::Parts>, source: Option<&Source>, download: u64) -> Done<()> {
+    let pack = first_run_pack_bytes(pack, layout, table, source);
     let (models, cache) = (store::existing_ancestor(&hub::hub_cache()), store::existing_ancestor(&store::cache_root()));
     if let Some(r) = machine::disk_refusal(name, hub::disk_free(&models), hub::disk_free(&cache), store::same_filesystem(&models, &cache), download, pack) {
         return Err(r);
@@ -466,10 +471,12 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         None => Some(plan_level(a, model, layout, &*model_config(model)?, None, gpu, gpus, None)?),
         Some(_) => None,
     };
+    // (the table of its parts that this GPU has the room for, where that is not the family's: its packed copy is another)
+    let table = first.as_ref().and_then(|p| p.rest);
     // (a model streamed, `--load-mode stream`: its pre-packed repo is streamed in its place where the Hub has one, and nothing is looked for on this disk)
     let streamed = crate::stream::is(Path::new(model));
     if packed.is_none() {
-        packed = if streamed { crate::stream::packed(a, model, layout, ui)? } else { pre_packed(model, layout, ui)? };
+        packed = if streamed { crate::stream::packed(a, model, layout, ui)? } else { pre_packed(model, layout, table, ui)? };
     }
     let pack_bytes = first.as_ref().map_or(0, |p| p.weights);
     let dir = match &packed {
@@ -479,7 +486,7 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
             Some(s) => s.dir,
             None => {
                 let (hub, remote, wanted) = store::hub_plan(model, ui)?;
-                first_run_checks(&name, pack_bytes, layout, None, hub.missing(&remote, &wanted))?;
+                first_run_checks(&name, pack_bytes, layout, table, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, model, ui)?;
                 Source::find(model).map_err(cannot)?.dir
             }
@@ -562,11 +569,11 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ));
     }
     let source = Source::find(model).map_err(cannot)?;
-    first_run_checks(&name, pack_bytes, layout, Some(&source), 0)?;
+    first_run_checks(&name, pack_bytes, layout, table, Some(&source), 0)?;
     // (what the packer leaves of its own working memory is not the next plan's to count against the machine: the plan above read the machine before
     // the pack, and the one that follows, `prepare`'s or the load's, reads it the same way: src/offload.rs `pack_left`)
     let own = crate::offload::own_memory();
-    let dir = store::pack(&source, model, &*model_config(model)?, layout, pack_bytes, ui)?;
+    let dir = store::pack_by(&source, model, &*model_config(model)?, layout, table, pack_bytes, ui)?;
     crate::os::trim_heap();
     let left = crate::offload::left_by_packing(own, crate::offload::own_memory());
     crate::offload::pack_left(left);
@@ -3158,10 +3165,52 @@ fn no_pre_packed(name: &str, level: &str) -> String {
 
 /// The line of a release whose penguin is its own files (`pack::tiered_unsaved`): nothing is packed and the cache gets no copy, at this start or a later one.
 fn as_stored(name: &str, dir: &Path) -> String {
+    if let Some(words) = held_words(name, Layout::Tiered, dir) {
+        return words;
+    }
     match crate::gguf::is_made(dir) {
         true => format!("{name} at the penguin level is read from its GGUF file: nothing is packed, and every start reads it."),
         false => format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them."),
     }
+}
+
+/// What a run says of a GGUF whose blocks are held as the file has them (src/gguf_held.rs), with what is held, what is unpacked and why, and the memory of each; None of any other.
+fn held_words(name: &str, layout: Layout, dir: &Path) -> Option<String> {
+    held_words_of(name, layout, dir, false, None)
+}
+
+/// `held_words`; `apart`: of a plan with its experts in the computer's memory; `context`: the plan's tokens, where nobody named them.
+fn held_words_of(name: &str, layout: Layout, dir: &Path, apart: bool, context: Option<usize>) -> Option<String> {
+    let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
+    let typed = crate::plan::typed_name(&dir.to_string_lossy());
+    // (less than a coding agent's first message takes: `fit` says which level has more, and what that costs)
+    let short = context.filter(|&c| c < crate::plan::sizing::REST_CTX).map(|c| {
+        format!(
+            "There is room for {c} tokens of context as the file has it. `glyd fit {}` says which level has more, and what that costs.",
+            levels::split_tag(&typed).0
+        )
+    });
+    let lines: Vec<String> = held.account(apart).lines().into_iter().chain(short).map(|l| format!("  {l}")).collect();
+    Some(format!("{name} runs as its GGUF file has it: nothing is packed, and every start reads the file.\n{}", lines.join("\n")))
+}
+
+/// The line on the faster form of a GGUF that runs as the file has it (src/gguf_held.rs `faster`), by what `gpu` really runs; None where there is none to name: that form does not fit in `plan`'s place, or the
+/// model has routed experts, of which no file was read beside its packs at that level.
+fn faster_words(layout: Layout, dir: &Path, gpu: &Gpu, plan: &LoadPlan) -> Option<String> {
+    let held = crate::gguf_held::of(dir).filter(|_| crate::gguf_held::lossless(layout))?;
+    let (typed, c) = (crate::plan::typed_name(&dir.to_string_lossy()), ModelConfig::load(dir).ok()?);
+    let dense = crate::runtime::describe::describe_config(&c).is_ok_and(|d| d.routed_experts().is_empty());
+    let packed = (plan.bf16 as f64 * bits(Layout::Int6) / 16.0) as u64;
+    let fits = plan.bf16 > 0 && plan.gpu_total() - plan.weights_on_gpu() + packed <= gpu.free;
+    if !dense || !fits {
+        return None;
+    }
+    crate::gguf_held::faster(&held, &typed, &c, crate::skinny::gguf_here(gpu.cc, gpu.sms))
+}
+
+/// Whether the model in `dir` at `layout` is a GGUF whose blocks are held as the file has them.
+fn source_held(dir: &Path, layout: Layout) -> bool {
+    crate::gguf_held::lossless(layout) && crate::gguf_held::of(dir).is_some()
 }
 
 /// Where the model in `dir` is read from, in words: its GGUF file, or the release.
@@ -3194,6 +3243,9 @@ fn rounded_from(dir: &Path) -> Option<&'static str> {
 
 /// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
 fn packed_as_it_loads(name: &str, layout: Layout, dir: &Path) -> String {
+    if let Some(words) = held_words(name, layout, dir) {
+        return words;
+    }
     format!(
         "{name} at the {} level is read from {}, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
         level_name(layout),
@@ -3250,19 +3302,23 @@ fn or_the_release<T>(asked: Done<Option<T>>, here: bool) -> Done<(Option<T>, Opt
 
 /// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none and the release is not here either): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
-fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
+fn pre_packed(model: &str, layout: Layout, table: Option<crate::parts::Parts>, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
     if Path::new(model).join("config.json").exists() || levels::repo_level(model).is_some() {
         return Ok(None);
     }
     let level = level_name(layout);
     if let Ok(s) = Source::find(model) {
-        let dir = store::packed_dir(&s, layout);
+        let dir = store::packed_dir_by(&s, layout, table);
         if store::cached_pack(&dir, layout) {
             // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's, or rounded a router's choice bias: `store::pack` makes it again from the release's files, which are
             // here, and no pre-packed repo is asked for in its place)
-            let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
+            let current = store::lacking_at(&dir, &s, &*model_config(model)?, layout).is_empty();
             return Ok(current.then_some(dir));
         }
+    }
+    // (a pre-packed repo has the parts as the family's table does)
+    if table.is_some() {
+        return Ok(None);
     }
     let repo = packed_repo(model, level);
     let held = |r: &str| Source::find(r).ok().map(|s| s.dir).filter(|d| matches!(v7_manifest(d), Ok(Some((l, _))) if l == layout));
@@ -3398,15 +3454,17 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     };
     // (a level that holds some parts of the model in another layout: the bits a weight are what its bytes come to, without the tables read by rows, which `bf16` leaves out too)
     let split = crate::parts::said(Some(&dir), &c, layout, plan.rest).map(|s| format!("not lossless: {s}"));
+    let held = source_held(&dir, layout);
     // (nor with a table the plan has on the GPU, lossless whatever the level: its bytes in bf16 beside `bf16`)
     let tables = plan.embed + plan.layered;
     let whole = plan.bf16 + (tables as f64 * 16.0 / bits(Layout::Tiered)) as u64;
-    let bits = if split.is_some() { (plan.weights - plan.tables - tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
+    let bits = if split.is_some() || held { (plan.weights - plan.tables - tables) as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
     // (a directory made of a quantized GGUF file or a quantized checkpoint: its weights are the file's, decoded, never the release's)
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(&model));
     let lossy = source.as_ref().map(|(_, kind)| {
-        format!("every weight is the quantized {kind}'s, decoded: as lossy as the {}", if *kind == "GGUF file" { "file" } else { "checkpoint" })
+        let how = if held { "its large matrices as the file has them" } else { "decoded" };
+        format!("every weight is the quantized {kind}'s, {how}: as lossy as the {}", if *kind == "GGUF file" { "file" } else { "checkpoint" })
     });
     // (a GGUF file in a converter's merged form: its weights are the file's, in that form, never the release's)
     let merged = crate::gguf::merged_of(&dir.to_string_lossy()).or_else(|| crate::gguf::merged_of(&model));
@@ -3436,6 +3494,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     if c.recognised() {
         ui.borrow_mut().note(&format!("{name}: {}.", crate::runtime::generic::LABEL));
     }
+    if plan.experts.is_some() && held {
+        ui.borrow_mut().line("Its experts are in the computer's memory unpacked to 16 bits: they are not held there as the file has them yet.");
+    }
     if let Some(c) = plan.experts {
         let held = if c.ram < c.host_bytes() {
             format!("{} of experts in the computer's memory, {} read from the disk as needed", gib(c.ram), gib(c.disk_bytes()))
@@ -3463,6 +3524,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
         None => {}
     }
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
+    if let Some(faster) = faster_words(layout, &dir, &gpu, &plan) {
+        ui.borrow_mut().line(&faster);
+    }
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
@@ -3789,7 +3853,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
             Some(s) => Ok(s.dir),
             None => {
                 let (hub, remote, wanted) = store::hub_plan_as(&base, ui, true)?;
-                first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
+                first_run_checks(&name, 0, Layout::Tiered, None, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, &base, ui)?;
                 Ok(Source::find(&base).map_err(cannot)?.dir)
             }
@@ -3800,19 +3864,21 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
         (None, false) => release(ui)?,
         // (a lossy level: the pack in the cache or the Hub's pre-packed repo, else packed here from the release's files, once, into the cache, as a GPU's
         // first run packs it)
-        (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
-            Some(d) => d,
-            None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
-            // (a pre-packed repo by its own name, as the service and /v1/models name it: its files are the packs)
-            None if levels::repo_level(&base).is_some() => pack_of_repo(&name, release(ui)?, layout)?,
-            None => {
-                let src = release(ui)?;
-                // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
-                let s = Source::find(&base).or_else(|_| Source::find(&src.to_string_lossy())).map_err(cannot)?;
-                let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
-                store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
+        (None, true) => {
+            match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, None, ui)? } {
+                Some(d) => d,
+                None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
+                // (a pre-packed repo by its own name, as the service and /v1/models name it: its files are the packs)
+                None if levels::repo_level(&base).is_some() => pack_of_repo(&name, release(ui)?, layout)?,
+                None => {
+                    let src = release(ui)?;
+                    // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
+                    let s = Source::find(&base).or_else(|_| Source::find(&src.to_string_lossy())).map_err(cannot)?;
+                    let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
+                    store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
+                }
             }
-        },
+        }
     };
     crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
@@ -4283,7 +4349,7 @@ pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &R
     let remote = match hub.list(&repo, "main") {
         Ok(r) => r,
         Err(hub::HubError::Denied(_)) => return Ok(()),
-        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), e.fix())),
     };
     let under = |folder: &str| remote.files.iter().filter(|f| f.path.starts_with(&format!("{folder}/"))).cloned().collect::<Vec<_>>();
     let Some(experts) = mode.folders().iter().map(|f| under(f)).find(|v| !v.is_empty()) else { return Ok(()) };
@@ -4381,7 +4447,7 @@ fn make_hb(a: &Args, model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf>
             let dir_bytes = crate::plan::sizing::hb_planned(model)?
                 .and_then(|(d, _)| crate::hb_pack::HbDir::open(&d).ok().flatten().map(|hb| (d, hb)))
                 .map_or(0, |(d, hb)| hb.experts_bytes() + crate::sizes::Table::from_dir(&d).map_or(0, |t| t.rows.iter().map(|r| r.bytes).sum()));
-            first_run_checks(name, dir_bytes, Layout::Hummingbird, None, hub.missing(&remote, &wanted))?;
+            first_run_checks(name, dir_bytes, Layout::Hummingbird, None, None, hub.missing(&remote, &wanted))?;
             store::download(&hub, &remote, &wanted, model, ui)?;
             Source::find(model).map_err(cannot)?
         }
@@ -4423,6 +4489,11 @@ fn dynamic_level_words(layout: Layout, dir: &Path) -> String {
     let merged = crate::gguf::merged_of(&at).map(|m| crate::gguf::merged_words(&m));
     match (crate::quantized::lossy_source(&at), merged) {
         (None, None) => "the penguin level (lossless: the release's weights exactly)".into(),
+        // (held at the file's own size where its kernels read the blocks: src/gguf_held.rs)
+        (Some((q, _)), m) if crate::gguf_held::of(dir).is_some() => format!(
+            "the penguin level (the weights of a quantized GGUF file ({q}), its large matrices held as the file has them: as lossy as the file, not the release's weights{})",
+            m.map_or(String::new(), |m| format!("; {m}"))
+        ),
         (Some((q, kind)), m) => {
             let words = crate::quantized::lossy_words(&q, kind, crate::quantized::native_held(dir).is_some());
             format!("the penguin level ({words}{})", m.map_or(String::new(), |m| format!("; {m}")))
@@ -4654,6 +4725,12 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
+    if let Some(own) = held_words_of(&name, layout, &dir, sp.host_bytes > 0, (!a.has("context") && !a.has("ctx")).then_some(plan.context)) {
+        ui.borrow_mut().line(&own);
+    }
+    if let Some(faster) = faster_words(layout, &dir, &first, &plan) {
+        ui.borrow_mut().line(&faster);
+    }
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
     if let (true, Some(mode), Some(pack)) = (hb, crate::plan::sizing::mode_named(), crate::plan::sizing::codes_of(&dir)) {
         let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);
@@ -5391,7 +5468,7 @@ pub fn fetch(a: &Args) -> i32 {
         let (hub, remote, wanted) = store::hub_plan_at(model, revision, &ui, dynamic.is_some())?;
         let text = hub.text(model, revision, "config.json").map_err(|e| match e {
             hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
-            e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"),
+            e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), e.fix()),
         })?;
         // (a pre-packed level's model is one the levels' engines run, which the run checks; any other is held to the table here, as `table_check` held its name)
         let c = model_config_of(&text, &short_name(model))?;
@@ -5583,7 +5660,7 @@ pub fn login(_a: &Args) -> i32 {
         Err(hub::HubError::Denied(_)) => {
             fail(&ui, &Refusal::new("the Hub did not accept that token", "Make a new one at https://huggingface.co/settings/tokens and run glyd login again"))
         }
-        Err(e) => fail(&ui, &Refusal::new(format!("cannot reach the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+        Err(e) => fail(&ui, &Refusal::new(format!("cannot reach the Hugging Face Hub ({e})"), e.fix())),
     }
 }
 
@@ -7823,18 +7900,22 @@ mod tests {
         let pack = (Config::parse(DENSE, "config.json", None).unwrap().matrix_bytes() as f64 * bits(Layout::Tiered) / 16.0) as u64;
         let source = Source { dir: "/x".into(), repo: "org/model".into(), revision: Some("0123456789abcdef0123456789abcdef01234567".into()) };
         // (not made yet: the copy's bytes are counted, and a disk that has not that much left over refuses the run)
-        assert!(pack > 0 && first_run_pack_bytes(pack, Layout::Tiered, Some(&source)) == pack && first_run_pack_bytes(pack, Layout::Tiered, None) == pack);
+        assert!(
+            pack > 0
+                && first_run_pack_bytes(pack, Layout::Tiered, None, Some(&source)) == pack
+                && first_run_pack_bytes(pack, Layout::Tiered, None, None) == pack
+        );
         assert!(machine::disk_refusal("model", Some(pack), Some(pack), true, 0, pack).is_some());
-        assert!(first_run_checks("model", pack, Layout::Tiered, Some(&source), 0).is_ok());
+        assert!(first_run_checks("model", pack, Layout::Tiered, None, Some(&source), 0).is_ok());
         let d = store::packed_dir(&source, Layout::Tiered);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("glyd.json"), r#"{"format": "glyd-v7", "layout": "mma", "level": "penguin", "packs": {}}"#).unwrap();
         // (made: nothing is counted for it, at that layout alone, and the same disk takes the run)
         assert!(store::cached_pack(&d, Layout::Tiered));
-        assert_eq!(first_run_pack_bytes(pack, Layout::Tiered, Some(&source)), 0);
-        assert_eq!(first_run_pack_bytes(pack, Layout::Int6, Some(&source)), pack);
+        assert_eq!(first_run_pack_bytes(pack, Layout::Tiered, None, Some(&source)), 0);
+        assert_eq!(first_run_pack_bytes(pack, Layout::Int6, None, Some(&source)), pack);
         assert!(machine::disk_refusal("model", Some(pack), Some(pack), true, 0, 0).is_none());
-        assert!(first_run_checks("model", pack, Layout::Tiered, Some(&source), 0).is_ok());
+        assert!(first_run_checks("model", pack, Layout::Tiered, None, Some(&source), 0).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

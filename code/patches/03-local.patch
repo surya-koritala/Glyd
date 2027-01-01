@@ -122,10 +122,10 @@ index 2e66a105..9cd86410 100644
          prepare: (spec, install = true) => runPromise(install ? npm.add(spec) : npm.resolve(spec)),
        },
 diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
-index 1440a9a4..9540c755 100755
+index 069f70ab..79531942 100755
 --- a/packages/cli/src/index.ts
 +++ b/packages/cli/src/index.ts
-@@ -53,8 +53,6 @@ const loggedArgs = args.map((arg, index) => (index < kept ? arg : "<redacted>"))
+@@ -66,8 +66,6 @@ const loggedArgs = args.map((arg, index) => {
  
  const Handlers = Runtime.handlers(Commands, {
    $: () => import("./commands/handlers/default"),
@@ -135,7 +135,7 @@ index 1440a9a4..9540c755 100755
    api: () => import("./commands/handlers/api"),
    auth: {
 diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
-index a41ff340..5ff0465a 100644
+index 20005897..d23a9079 100644
 --- a/packages/cli/src/server-process.ts
 +++ b/packages/cli/src/server-process.ts
 @@ -118,7 +118,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
@@ -149,7 +149,7 @@ index a41ff340..5ff0465a 100644
            config: {
              directory: process.env.OPENCODE_CONFIG_DIR,
 diff --git a/packages/core/src/config/plugin/provider.ts b/packages/core/src/config/plugin/provider.ts
-index 59f88e15..b565bab9 100644
+index 5b6a569d..46c323e2 100644
 --- a/packages/core/src/config/plugin/provider.ts
 +++ b/packages/core/src/config/plugin/provider.ts
 @@ -8,6 +8,7 @@ import { ConfigProvider } from "@opencode/schema/config/provider"
@@ -196,12 +196,12 @@ index 1a2aad6a..7eb39711 100644
        return connections
      }
 diff --git a/packages/core/src/mcp/oauth.ts b/packages/core/src/mcp/oauth.ts
-index 0367aebe..3c809b40 100644
+index 5bf80e1b..129b403f 100644
 --- a/packages/core/src/mcp/oauth.ts
 +++ b/packages/core/src/mcp/oauth.ts
-@@ -718,11 +718,8 @@ export const authorize = (input: {
+@@ -733,11 +733,8 @@ export const authorize = (input: {
          discover(input.target.url, { resourceMetadataUrl, fetchFn }),
-       catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+       catch: toError,
      })
 -    const cimd =
 -      !oauth?.client_id &&
@@ -228,7 +228,7 @@ index 7d5ca657..dd27fc58 100644
      .map((provider) => ({
        ...provider,
 diff --git a/packages/core/src/plugin/provider.ts b/packages/core/src/plugin/provider.ts
-index 7f7a70ef..0c480396 100644
+index 256bc90e..83e9281f 100644
 --- a/packages/core/src/plugin/provider.ts
 +++ b/packages/core/src/plugin/provider.ts
 @@ -29,7 +29,6 @@ import { OpenAIPlugin } from "./provider/openai.js"
@@ -239,14 +239,14 @@ index 7f7a70ef..0c480396 100644
  import { PoePlugin } from "./provider/poe.js"
  import { PortkeyPlugin } from "./provider/portkey.js"
  import { PromptCacheKeyPlugin } from "./provider/prompt-cache-key.js"
-@@ -61,7 +60,6 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
+@@ -60,7 +59,6 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
    NeonPlugin,
    NvidiaPlugin,
    OllamaPlugin,
 -  OpencodePlugin,
    SnowflakeCortexPlugin,
    OpenAIPlugin,
-   PersistentPlugin,
+   // After OpenAIPlugin, so Sign in with ChatGPT is listed below the Codex sign-ins.
 diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
 index c372d56e..829001bd 100644
 --- a/packages/tui/src/app.tsx

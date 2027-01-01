@@ -15,10 +15,10 @@ index c6c99999..4f2ccaeb 100644
    const exhaustive: never = error
    return exhaustive
 diff --git a/packages/cli/src/acp/service.ts b/packages/cli/src/acp/service.ts
-index c439d72e..d1d06be0 100644
+index dddcc8d4..9417d577 100644
 --- a/packages/cli/src/acp/service.ts
 +++ b/packages/cli/src/acp/service.ts
-@@ -130,14 +130,14 @@ export function make(input: {
+@@ -136,14 +136,14 @@ export function make(input: {
      initialize: Effect.fnUntraced(function* (params) {
        yield* Ref.set(input.capabilities, ACPCapabilities.parse(params.clientCapabilities))
        const authMethod: AuthMethod = {
@@ -36,7 +36,7 @@ index c439d72e..d1d06be0 100644
          }
        }
        return {
-@@ -151,7 +151,7 @@ export function make(input: {
+@@ -157,7 +157,7 @@ export function make(input: {
          },
          authMethods: [authMethod],
          _meta: { steering: { supported: true } },
@@ -46,10 +46,10 @@ index c439d72e..d1d06be0 100644
      }),
      authenticate: Effect.fnUntraced(function* (params) {
 diff --git a/packages/cli/src/acp/translate.ts b/packages/cli/src/acp/translate.ts
-index c2457198..abd0e0fd 100644
+index 0d368d94..66c75c55 100644
 --- a/packages/cli/src/acp/translate.ts
 +++ b/packages/cli/src/acp/translate.ts
-@@ -156,7 +156,7 @@ export function failure(state: TurnState) {
+@@ -159,7 +159,7 @@ export function failure(state: TurnState) {
    if (error?.type === "provider.auth") return new ACPError.AuthRequiredError()
    if (error && error.type !== "aborted" && error.type !== "provider.content-filter") {
      return new ACPError.ServiceFailureError({
@@ -209,7 +209,7 @@ index 2a208a80..1e0747b2 100644
            ),
          ),
 diff --git a/packages/cli/src/commands/handlers/stats.ts b/packages/cli/src/commands/handlers/stats.ts
-index a52e3368..e52d24a9 100644
+index 01fe3e5c..332473f2 100644
 --- a/packages/cli/src/commands/handlers/stats.ts
 +++ b/packages/cli/src/commands/handlers/stats.ts
 @@ -108,7 +108,7 @@ export function renderStats(stats: SessionStatsInfo, options: RenderOptions) {
@@ -240,7 +240,7 @@ index a52e3368..e52d24a9 100644
  
    if (options.cost) lines.push(...(lines.length > 0 ? [""] : []), ...renderCost(stats))
 diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
-index 9540c755..f950a8f9 100755
+index 79531942..1267aca8 100755
 --- a/packages/cli/src/index.ts
 +++ b/packages/cli/src/index.ts
 @@ -3,6 +3,7 @@
@@ -260,7 +260,7 @@ index 9540c755..f950a8f9 100755
  // Keep requests to the local service off any proxy. Bun reads lowercase `no_proxy` alone whenever it is set, so both
  // spellings get the same merged list.
  const noProxy = [
-@@ -171,6 +174,12 @@ Effect.gen(function* () {
+@@ -184,6 +187,12 @@ Effect.gen(function* () {
        channel: OPENCODE_CHANNEL,
      }),
    ),
@@ -300,10 +300,10 @@ index dede9229..c15c647a 100644
  
  /** @internal Exported for testing. */
 diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
-index 5ff0465a..8a66044d 100644
+index d23a9079..de2ddba5 100644
 --- a/packages/cli/src/server-process.ts
 +++ b/packages/cli/src/server-process.ts
-@@ -202,7 +202,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+@@ -206,7 +206,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                    ? `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
                      PortOwner.remedy(owner)
                    : `Managed service port ${port} on ${hostname} is in a range Windows reserves (${range}). ` +
@@ -483,10 +483,10 @@ index bfb8aef9..8cd19701 100644
        create: (input) => Effect.succeed({ url: viewURL(input.id) }),
        update: (id) => Effect.succeed({ url: viewURL(id) }),
 diff --git a/packages/core/src/codemode/tool.ts b/packages/core/src/codemode/tool.ts
-index 36b05844..a34a8f8d 100644
+index aad64279..c508fe89 100644
 --- a/packages/core/src/codemode/tool.ts
 +++ b/packages/core/src/codemode/tool.ts
-@@ -371,7 +371,7 @@ const RUN_STATE_FORMAT = "run-state/1"
+@@ -426,7 +426,7 @@ const RUN_STATE_FORMAT = "run-state/1"
  
  const lost = (runID: string) =>
    new ToolError({
@@ -496,10 +496,10 @@ index 36b05844..a34a8f8d 100644
  
  /** A saved run this build can resume. */
 diff --git a/packages/core/src/generate.ts b/packages/core/src/generate.ts
-index afdf74db..3f609a85 100644
+index 976ab175..ea782b4a 100644
 --- a/packages/core/src/generate.ts
 +++ b/packages/core/src/generate.ts
-@@ -378,7 +378,7 @@ export const layer = Layer.effect(
+@@ -395,7 +395,7 @@ export const layer = Layer.effect(
            providerID: input.model.providerID,
            modelID: input.model.id,
            capability: "transcription",
@@ -508,7 +508,7 @@ index afdf74db..3f609a85 100644
          })
        const language = input.language?.trim()
        const context = input.prompt?.trim()
-@@ -651,7 +651,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
+@@ -672,7 +672,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
          providerID: ref.providerID,
          modelID: ref.id,
          capability: type,
@@ -518,7 +518,7 @@ index afdf74db..3f609a85 100644
      case "SessionRunnerModel.ModelConfigurationError":
      case "SessionRunnerModel.ModelInitializationError":
 diff --git a/packages/core/src/machine/driver.ts b/packages/core/src/machine/driver.ts
-index 26377101..cd4305e7 100644
+index 8ab5fd37..e8d3ff16 100644
 --- a/packages/core/src/machine/driver.ts
 +++ b/packages/core/src/machine/driver.ts
 @@ -45,7 +45,7 @@ export const describeRefusal = (refusal: Refusal) => {
@@ -531,10 +531,10 @@ index 26377101..cd4305e7 100644
      case "protocol-error":
        return "worker sent a first message this server can't read; update opencode-worker on that machine"
 diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
-index c1c66bc4..11223fd3 100644
+index 9e3261e6..6588ff5d 100644
 --- a/packages/core/src/mcp/client.ts
 +++ b/packages/core/src/mcp/client.ts
-@@ -443,7 +443,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+@@ -489,7 +489,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
      const context = yield* Effect.context()
      const runFork = Effect.runForkWith(context)
      const runPromise = Effect.runPromiseWith(context)
@@ -544,10 +544,10 @@ index c1c66bc4..11223fd3 100644
          ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
          // Legacy era only: roots are deprecated as of 2026-07-28 and modern servers cannot request them.
 diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
-index f2f24b33..62d05141 100644
+index 1d5b47d4..69b4cc2a 100644
 --- a/packages/core/src/mcp/index.ts
 +++ b/packages/core/src/mcp/index.ts
-@@ -1446,7 +1446,7 @@ export const layer = (options?: Options) =>
+@@ -1503,7 +1503,7 @@ export const layer = (options?: Options) =>
                      tool: input.name,
                      message:
                        error instanceof McpError.ReplyLostError
@@ -556,7 +556,7 @@ index f2f24b33..62d05141 100644
                          : `MCP tool "${input.name}" on ${owner} "${server}" failed: ${error.message}`,
                    }),
              )
-@@ -1470,7 +1470,7 @@ export const layer = (options?: Options) =>
+@@ -1527,7 +1527,7 @@ export const layer = (options?: Options) =>
                    ? new ToolCallError({
                        server,
                        tool: input.name,
@@ -566,10 +566,10 @@ index f2f24b33..62d05141 100644
                    : error,
                ),
 diff --git a/packages/core/src/mcp/oauth.ts b/packages/core/src/mcp/oauth.ts
-index 3c809b40..1c74656c 100644
+index 129b403f..f1538881 100644
 --- a/packages/core/src/mcp/oauth.ts
 +++ b/packages/core/src/mcp/oauth.ts
-@@ -241,9 +241,8 @@ const provider = (options: Options): OAuthClientProvider => {
+@@ -248,9 +248,8 @@ const provider = (options: Options): OAuthClientProvider => {
      state: () => redirect.state,
      clientMetadata: {
        redirect_uris: redirect.registered,
@@ -581,7 +581,7 @@ index 3c809b40..1c74656c 100644
        grant_types: ["authorization_code", "refresh_token"],
        response_types: ["code"],
        token_endpoint_auth_method: client?.client_secret ? "client_secret_post" : "none",
-@@ -700,7 +699,7 @@ export const authorize = (input: {
+@@ -715,7 +714,7 @@ export const authorize = (input: {
            jsonrpc: "2.0",
            id: 0,
            method: "initialize",
@@ -696,10 +696,10 @@ index 5fc073d6..3ea99cf3 100644
  If architecture is still unclear after reading config and docs, inspect a small number of representative code files to find the real entrypoints, package boundaries, and execution flow. Prefer reading the files that explain how the system is wired together over random leaf files.
  
 diff --git a/packages/core/src/plugin/host.ts b/packages/core/src/plugin/host.ts
-index e4c6c9e9..91c86ffe 100644
+index 6e954728..94e72902 100644
 --- a/packages/core/src/plugin/host.ts
 +++ b/packages/core/src/plugin/host.ts
-@@ -342,7 +342,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
+@@ -361,7 +361,7 @@ export const makeFactory = Effect.fn("PluginHost.makeFactory")(function* (plugin
              sessionID: session.id,
              directory: session.location.directory,
              time: yield* Clock.currentTimeMillis,
@@ -744,10 +744,10 @@ index 3efac1ff..3ee0e50f 100644
      activeOnly: true,
    },
 diff --git a/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts b/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
-index abe44fd6..f73300a7 100644
+index 8fbfebe2..f41dacce 100644
 --- a/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
 +++ b/packages/core/src/plugin/provider/claude-agent/claude/sessions.ts
-@@ -273,7 +273,7 @@ export function registry() {
+@@ -299,7 +299,7 @@ export function registry() {
            const connected = message.mcp_servers.some(
              (server) => server.name === "opencode" && server.status === "connected",
            )
@@ -776,15 +776,15 @@ index 03e24c12..85e7b923 100644
    return { ...primary, append: blocks.join("\n\n") }
  }
 diff --git a/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts b/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
-index 2b7de438..0d3c0fa3 100644
+index d271aab4..a2e5e44d 100644
 --- a/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
 +++ b/packages/core/src/plugin/provider/claude-agent/sync/catch-up.ts
-@@ -11,7 +11,7 @@ export function content(prompt: LanguageModelV3Prompt, start = 0): ConvertToClau
-   if (end > 0) {
+@@ -22,7 +22,7 @@ export function content(prompt: LanguageModelV3Prompt, start = 0): ConvertToClau
+       : "Treat it as prior conversation, and continue from where it leaves off."
      blocks.push({
        type: "text",
--      text: "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
-+      text: "<conversation-checkpoint>\nThe following is conversation history from Glyd Code that you have not seen. Treat it as prior conversation, not a new request. Continue with the user messages after this checkpoint.",
+-      text: `<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. ${intro}`,
++      text: `<conversation-checkpoint>\nThe following is conversation history from Glyd Code that you have not seen. ${intro}`,
      })
      blocks.push(...ConvertToClaudeMessage.content(missed.slice(0, end)))
      blocks.push({ type: "text", text: "</conversation-checkpoint>" })
@@ -802,7 +802,7 @@ index 98ca7235..534f0d65 100644
        const result = await call.result.promise
        if (result.replacement) replacements.set(id, result.replacement)
 diff --git a/packages/core/src/plugin/provider/claude-agent/tools/server.ts b/packages/core/src/plugin/provider/claude-agent/tools/server.ts
-index 9fa37039..2d8fc9fc 100644
+index eb34be2a..007b58c3 100644
 --- a/packages/core/src/plugin/provider/claude-agent/tools/server.ts
 +++ b/packages/core/src/plugin/provider/claude-agent/tools/server.ts
 @@ -26,7 +26,7 @@ export async function make(
@@ -813,12 +813,12 @@ index 9fa37039..2d8fc9fc 100644
 +    if (!ToolNames.original(name, tools)) throw new Error(`Claude Code called an unregistered Glyd Code tool: ${name}`)
      return pending.call(name)
    })
-   // Claude Agent SDK bundles its own MCP SDK types; its public instance type also names the higher-level McpServer.
+   // SAFETY: Claude Agent SDK bundles its own MCP SDK types; its public instance type also names McpServer.
 diff --git a/packages/core/src/plugin/provider/litellm.ts b/packages/core/src/plugin/provider/litellm.ts
-index 7ed4c329..3e0005c3 100644
+index 3b8a4c2c..62210d3a 100644
 --- a/packages/core/src/plugin/provider/litellm.ts
 +++ b/packages/core/src/plugin/provider/litellm.ts
-@@ -559,7 +559,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
+@@ -497,7 +497,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
      const redirect = `http://127.0.0.1:${port}/callback`
      const clientID = yield* post(http, app, contract.registration_endpoint, {
        json: {
@@ -827,7 +827,7 @@ index 7ed4c329..3e0005c3 100644
          redirect_uris: [redirect],
          grant_types: ["authorization_code", "refresh_token"],
          response_types: ["code"],
-@@ -580,7 +580,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
+@@ -518,7 +518,7 @@ function signIn(http: HttpClient.HttpClient, app: App.Info, root: string | undef
          code_challenge_method: "S256",
          resource: contract.resource,
        }).toString()}`,
@@ -837,7 +837,7 @@ index 7ed4c329..3e0005c3 100644
          const received = yield* Deferred.await(callback)
          const respond = (error?: string) => OauthLoopback.answer(received.response, "LiteLLM", error)
 diff --git a/packages/core/src/plugin/provider/openrouter.ts b/packages/core/src/plugin/provider/openrouter.ts
-index 32938ca1..7c7837ee 100644
+index 48a1ed99..3a30ef55 100644
 --- a/packages/core/src/plugin/provider/openrouter.ts
 +++ b/packages/core/src/plugin/provider/openrouter.ts
 @@ -15,7 +15,7 @@ import { ProviderRefresh } from "./refresh.js"
@@ -850,10 +850,10 @@ index 32938ca1..7c7837ee 100644
  const UserModelsResponse = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
  const decodeUserModel = Schema.decodeUnknownOption(Schema.Struct({ id: Schema.NonEmptyString }))
 diff --git a/packages/core/src/plugin/skill.ts b/packages/core/src/plugin/skill.ts
-index fafd672c..026a4c0c 100644
+index 0f33f3c3..fc64ca25 100644
 --- a/packages/core/src/plugin/skill.ts
 +++ b/packages/core/src/plugin/skill.ts
-@@ -21,9 +21,9 @@ export const OpencodeContent = opencodeContent
+@@ -22,9 +22,9 @@ export const OpencodeContent = opencodeContent
  export const ReportContent = reportContent
  
  export const OpencodeDescription =
@@ -865,7 +865,7 @@ index fafd672c..026a4c0c 100644
  
  export const Plugin = define({
    id: "opencode.skill",
-@@ -38,7 +38,7 @@ export const Plugin = define({
+@@ -50,7 +50,7 @@ export const Plugin = define({
        editor.add(
          Skill.Info.make({
            id: Skill.ID.make("opencode"),
@@ -873,8 +873,8 @@ index fafd672c..026a4c0c 100644
 +          name: Skill.Name.make("Glyd Code"),
            description: OpencodeDescription,
            path: AbsolutePath.make("skill://opencode/SKILL.md"),
-           // With opencode:// fetch, its API section points there instead of the `opencode api` command.
-@@ -75,7 +75,7 @@ const reportContentWithDiagnostics = Effect.fn("SkillPlugin.reportContentWithDia
+           content: api ? OpencodeContent.replace("## [Client]", `${apiContent}\n## [Client]`) : OpencodeContent,
+@@ -84,7 +84,7 @@ const reportContentWithDiagnostics = Effect.fn("SkillPlugin.reportContentWithDia
      "",
      "These values were captured when the built-in report skill was registered. Verify them before publishing.",
      "",
@@ -884,7 +884,7 @@ index fafd672c..026a4c0c 100644
      `- OS: ${os.type()} ${os.release()} (${os.platform()} ${os.arch()}${emulated ? ", emulated on ARM64" : ""})`,
      `- Terminal: ${terminal()}`,
 diff --git a/packages/core/src/plugin/skill/opencode-api.md b/packages/core/src/plugin/skill/opencode-api.md
-index 236fcc15..b1744c7f 100644
+index c15ca6c5..251b85d5 100644
 --- a/packages/core/src/plugin/skill/opencode-api.md
 +++ b/packages/core/src/plugin/skill/opencode-api.md
 @@ -1,10 +1,10 @@
@@ -901,7 +901,7 @@ index 236fcc15..b1744c7f 100644
  holds the calling session's ID:
  
 diff --git a/packages/core/src/plugin/skill/opencode.md b/packages/core/src/plugin/skill/opencode.md
-index 726f45cb..bfb67265 100644
+index c86b3aa5..d0d90151 100644
 --- a/packages/core/src/plugin/skill/opencode.md
 +++ b/packages/core/src/plugin/skill/opencode.md
 @@ -1,13 +1,20 @@
@@ -995,27 +995,8 @@ index 726f45cb..bfb67265 100644
 +glyd code -- service status
  ```
  
- ## [API](https://opencode.ai/docs/build/api)
-@@ -111,14 +118,14 @@ The server exposes an HTTP API described at `/openapi.json` (and published at
- <https://opencode.ai/docs/openapi.json>).
- 
- Use your built-in tools first (including `tools.opencode.*` and other Code Mode
--namespaces in `search(...)`). Only fall back to `opencode api` for things they
-+namespaces in `search(...)`). Only fall back to `glyd code -- api` for things they
- do not cover; it handles service discovery and auth and accepts either
- `<method> <path>` or an OpenAPI operation ID:
- 
- ```sh
--opencode api get /api/info
--opencode api post /api/example --data '{"key":"value"}'
--opencode api get /api/example --header 'X-Example:value'
-+glyd code -- api get /api/info
-+glyd code -- api post /api/example --data '{"key":"value"}'
-+glyd code -- api get /api/example --header 'X-Example:value'
- ```
- 
- Request bodies default to `Content-Type: application/json`. When connected to
-@@ -134,7 +141,7 @@ Node.
+ ## [Client](https://opencode.ai/docs/build/client)
+@@ -115,7 +122,7 @@ Node.
  
  ## [SDK](https://opencode.ai/docs/build/sdk)
  
@@ -1024,14 +1005,14 @@ index 726f45cb..bfb67265 100644
  [Effect SDK](https://opencode.ai/docs/build/sdk/effect) and
  [Cloudflare Durable Objects SDK](https://opencode.ai/docs/build/sdk/cloudflare)
  guides.
-@@ -144,9 +151,8 @@ guides.
+@@ -125,9 +132,8 @@ guides.
  First determine whether the problem is in the client, shared server, or one
  project:
  
--- Check `opencode service status` and `opencode api get /api/info`.
+-- Check `opencode service status`.
 -- Run `opencode --standalone` (private server) to isolate shared-service issues.
 -- Inspect `~/.local/share/opencode/log/opencode.log` (`role=cli` for client
-+- Check `glyd code -- service status` and `glyd code -- api get /api/info`.
++- Check `glyd code -- service status`.
 +- Inspect `~/.local/share/glyd/code/log/opencode.log` (`role=cli` for client
    startup, `role=server` for sessions, providers, plugins, permissions, tools).
  - Reproduce once with `OPENCODE_LOG_LEVEL=DEBUG` when normal logs aren't enough.
@@ -1170,16 +1151,6 @@ index ab83db3b..beb2c46f 100644
  
  # Harness
  - Responses are rendered as GitHub-flavored Markdown.
-diff --git a/packages/core/src/plugin/system-prompt/trinity.txt b/packages/core/src/plugin/system-prompt/trinity.txt
-index 6cd602c8..d2016ebe 100644
---- a/packages/core/src/plugin/system-prompt/trinity.txt
-+++ b/packages/core/src/plugin/system-prompt/trinity.txt
-@@ -1,4 +1,4 @@
--You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
-+You are Glyd Code, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
- 
- # Tone and style
- You should be concise, direct, and to the point. When you run a non-trivial shell command, you should explain what the command does and why you are running it, to make sure the user understands what you are doing (this is especially important when you are running a command that will make changes to the user's system).
 diff --git a/packages/core/src/plugin/websearch/tinyfish.ts b/packages/core/src/plugin/websearch/tinyfish.ts
 index c7193430..1481e4b1 100644
 --- a/packages/core/src/plugin/websearch/tinyfish.ts
@@ -1194,7 +1165,7 @@ index c7193430..1481e4b1 100644
          },
          headers,
 diff --git a/packages/core/src/push/watcher.ts b/packages/core/src/push/watcher.ts
-index 66507e50..812c7911 100644
+index d91c7f22..33a9173b 100644
 --- a/packages/core/src/push/watcher.ts
 +++ b/packages/core/src/push/watcher.ts
 @@ -72,7 +72,7 @@ const layer = Layer.effectDiscard(
@@ -1217,7 +1188,7 @@ index 83793034..1863473b 100644
  # Harness
  - Responses are rendered as GitHub-flavored Markdown.
 diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
-index 92fcab38..9c1631b1 100644
+index 3809a3d7..1a2362c5 100644
 --- a/packages/core/src/session/to-session-error.ts
 +++ b/packages/core/src/session/to-session-error.ts
 @@ -40,8 +40,8 @@ const FREE_USAGE_LIMIT_MESSAGE =
@@ -1245,7 +1216,7 @@ index 93af4cef..afbdc92c 100644
          if (reason) yield* Effect.logWarning(`snapshots are off because ${directory} is ${reason}`)
          return reason !== undefined
 diff --git a/packages/core/src/tool/plugin/opencode.ts b/packages/core/src/tool/plugin/opencode.ts
-index 1b68562f..0f833718 100644
+index 63471d22..44fa11f7 100644
 --- a/packages/core/src/tool/plugin/opencode.ts
 +++ b/packages/core/src/tool/plugin/opencode.ts
 @@ -121,7 +121,7 @@ export const Plugin = {
@@ -1257,19 +1228,6 @@ index 1b68562f..0f833718 100644
          })
          draft.add({
            name: "rename",
-diff --git a/packages/core/src/tool/plugin/webfetch.ts b/packages/core/src/tool/plugin/webfetch.ts
-index 74faaab1..12dd8378 100644
---- a/packages/core/src/tool/plugin/webfetch.ts
-+++ b/packages/core/src/tool/plugin/webfetch.ts
-@@ -55,7 +55,7 @@ const headers = (format: Format, userAgent: string) => ({
- })
- 
- const openCodeUserAgent =
--  "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OpenCode-User/1.0; +https://opencode.ai"
-+  "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GlydCode-User/1.0; +https://getglyd.com"
- 
- const isCloudflareChallenge = (error: unknown) => {
-   if (!HttpClientError.isHttpClientError(error) || error.reason._tag !== "StatusCodeError") return false
 diff --git a/packages/core/src/tool/plugin/websearch.ts b/packages/core/src/tool/plugin/websearch.ts
 index fd66eaf6..48503c0d 100644
 --- a/packages/core/src/tool/plugin/websearch.ts
@@ -1284,21 +1242,18 @@ index fd66eaf6..48503c0d 100644
                                required: true,
                                custom: false,
 diff --git a/packages/schema/src/config/flag.ts b/packages/schema/src/config/flag.ts
-index f240fa06..517b2eec 100644
+index c3206171..d5aa976e 100644
 --- a/packages/schema/src/config/flag.ts
 +++ b/packages/schema/src/config/flag.ts
-@@ -32,9 +32,9 @@ export const registry = {
+@@ -30,7 +30,7 @@ export const registry = {
    home_memory:
      "Give sessions a shared global memory/, docs/ and scripts/ workspace the agent can use freely, tidied by a daily maintenance session that reads recent conversations across projects.",
    project_overlay:
 -    "Load a personal config dir for each project from ~/.config/opencode/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
 +    "Load a personal config dir for each project from ~/.config/glyd/code/project/<project-id>/, read like an extra .opencode dir that ranks above the repo's own.",
-   opencode_api:
--    'Let Code Mode scripts call the OpenCode HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent opencode api shell command. On by default in local and dev builds and unavailable in releases.',
-+    'Let Code Mode scripts call the Glyd Code HTTP API with fetch("opencode:///api/..."), in-process and already signed in, with calls checked as the equivalent glyd code -- api shell command. On by default in local and dev builds and unavailable in releases.',
-   compaction_jobs:
-     "List a session's subagents, with their session IDs, and its running background jobs in its compaction checkpoints, so the agent can still continue or account for them after compacting.",
    sqlite_fts:
+     "Build an SQLite full-text index of session titles and message text in the background, and enable the opencode.session.search and opencode.session.read tools. The index covers every session in the database and starts while any loaded location enables it; SQLite keeps it current from then on, also after this is turned off.",
+   portkey:
 diff --git a/packages/schema/src/config/identity.ts b/packages/schema/src/config/identity.ts
 index 418e7aba..0294c7f1 100644
 --- a/packages/schema/src/config/identity.ts
@@ -1326,7 +1281,7 @@ index 0a436911..8f1e95c8 100644
        { status: 503 },
      )
 diff --git a/packages/server/src/routes.ts b/packages/server/src/routes.ts
-index c14a027b..16cb2b2d 100644
+index 34d705b8..c13da726 100644
 --- a/packages/server/src/routes.ts
 +++ b/packages/server/src/routes.ts
 @@ -183,7 +183,7 @@ function makeRoutes(
@@ -1337,8 +1292,8 @@ index c14a027b..16cb2b2d 100644
 +              if (!handle) return Effect.fail(new Error("The Glyd Code API is not ready yet."))
                if (Option.isSome(credential)) request.headers.set("authorization", credential.value)
                return Effect.tryPromise({
-                 try: () => handle(request),
-@@ -222,7 +222,7 @@ function makeRoutes(
+                 try: (signal) => {
+@@ -231,7 +231,7 @@ function makeRoutes(
      Mcp.node.replace(
        Mcp.configured({
          clientInfo: {
@@ -1633,7 +1588,7 @@ index 43aca71a..ea4a6ab4 100644
          return
        }
 diff --git a/packages/tui/src/config/index.tsx b/packages/tui/src/config/index.tsx
-index 88d6ecbc..5dea9353 100644
+index 39a7c8c3..19a5eaa8 100644
 --- a/packages/tui/src/config/index.tsx
 +++ b/packages/tui/src/config/index.tsx
 @@ -266,7 +266,7 @@ export const Info = Schema.Struct({
@@ -1751,10 +1706,10 @@ index 1741b599..16d5769f 100644
        </box>
  
 diff --git a/packages/tui/src/mini/footer.prompt.tsx b/packages/tui/src/mini/footer.prompt.tsx
-index 349d4e2b..8913d4bb 100644
+index 1ede2442..34242640 100644
 --- a/packages/tui/src/mini/footer.prompt.tsx
 +++ b/packages/tui/src/mini/footer.prompt.tsx
-@@ -530,7 +530,7 @@ export function createPromptState(input: PromptInput): PromptState {
+@@ -534,7 +534,7 @@ export function createPromptState(input: PromptInput): PromptState {
          description: "compact older session context to free space",
        } satisfies SlashOption,
        ...EXIT_COMMANDS.map(
@@ -1836,10 +1791,10 @@ index ddba5555..4bd50f6c 100644
          <Slot path="home.footer" />
        </box>
 diff --git a/packages/tui/src/routes/session/permission.tsx b/packages/tui/src/routes/session/permission.tsx
-index b02be521..15a35963 100644
+index 52dbf82c..455c2343 100644
 --- a/packages/tui/src/routes/session/permission.tsx
 +++ b/packages/tui/src/routes/session/permission.tsx
-@@ -326,7 +326,7 @@ function RejectPrompt(props: {
+@@ -344,7 +344,7 @@ function RejectPrompt(props: {
            <text fg={theme.text.base}>Reject permission</text>
          </box>
          <box paddingLeft={1}>
