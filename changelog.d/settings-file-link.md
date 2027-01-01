@@ -1,0 +1,1 @@
+- A file that your settings name by a path beside themselves, such as a chat template, is the same file after you change a setting, also where the settings file is a link.
