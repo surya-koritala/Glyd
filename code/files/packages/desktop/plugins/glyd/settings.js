@@ -485,7 +485,9 @@ exports.add = (ctx, current, moved, plain) => {
             return [none(I18n.T("more.looking"), ui.loader({ size: 14 }))];
         }
         const now = offered.download;
-        const rows = offered.models.map((one) => {
+        // (one that was found by its name is on its way too, and is none of those that are offered: it has its row for as long as it comes)
+        const found = now != null && now.state !== "done" && !offered.models.some((one) => one.id === now.model) ? [{ id: now.model, title: called(now.model) }] : [];
+        const rows = [...found, ...offered.models].map((one) => {
             const mine = now != null && now.model === one.id ? now : null;
             const about = `${one.id} \u00b7 ${I18n.T("more.facts", { size: one.size, takes: one.takes, runs: one.runs })}`;
             const control =

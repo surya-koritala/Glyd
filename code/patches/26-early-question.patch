@@ -1,0 +1,103 @@
+A question that is sent in the first moments, before the agent and its model are known, stays in the prompt with a line that says so, and goes when they are. (OpenCode then did nothing, or opened its box for connecting a service.)
+
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index 73e3f37f..d748be23 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -9,7 +9,7 @@ import {
+   stripAnsiSequences,
+   type KeyEvent,
+ } from "@opentui/core"
+-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match, For } from "solid-js"
++import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match, For, untrack } from "solid-js"
+ import path from "path"
+ import { useLocal } from "../../context/local"
+ import { useTheme, useThemes } from "../../context/theme"
+@@ -61,8 +61,6 @@ import { Locale } from "../../util/locale"
+ import { errorMessage } from "../../util/error"
+ import { createColors, createFrames } from "../../ui/spinner"
+ import { useDialog } from "../../ui/dialog"
+-import { DialogIntegration } from "../dialog-integration"
+-import { useConnected } from "../use-connected"
+ import { useToast } from "../../ui/toast"
+ import { createFadeIn } from "../../util/signal"
+ import { DialogSkill } from "../dialog-skill"
+@@ -352,18 +350,6 @@ export function Prompt(props: PromptProps) {
+     ],
+   }))
+   const [cursorVersion, setCursorVersion] = createSignal(0)
+-  const connected = useConnected()
+-
+-  function promptModelWarning() {
+-    toast.show({
+-      variant: "warning",
+-      message: "Connect an integration to send prompts",
+-      duration: 3000,
+-    })
+-    if (!connected()) {
+-      dialog.replace(() => <DialogIntegration />)
+-    }
+-  }
+ 
+   function dismissEditorContext() {
+     setDismissedEditorSelectionKey(editorSelectionKey(editorContext()))
+@@ -1271,6 +1257,32 @@ export function Prompt(props: PromptProps) {
+     bindings: ["input.move.down"],
+   }))
+ 
++  // A question that was sent before the agent and its model are known, in the first moments after the start: it stays in the prompt and goes once they are. One that was changed
++  // meanwhile waits for its own Enter.
++  const [held, setHeld] = createSignal<{ readonly delivery: SessionInbox.Delivery; readonly text: string }>()
++  const waits = createMemo(() => {
++    const selection = local.model.selection(props.sessionID)
++    const models = data.location.model.list(currentLocation.ref)
++    if (!local.agent.current(props.sessionID) || !selection || !models) return true
++    // (a conversation that is gone on with has its model at once, and the list of Glyd's comes a moment later)
++    return selection.providerID === "glyd" && !models.some((model) => model.providerID === "glyd")
++  })
++  createEffect(() => {
++    const one = held()
++    if (!one || waits()) return
++    setHeld(undefined)
++    untrack(() => {
++      if (store.prompt.text === one.text) void submit(one.delivery)
++    })
++  })
++  const [long, setLong] = createSignal(false)
++  createEffect(() => {
++    setLong(false)
++    if (!held()) return
++    const timer = setTimeout(() => setLong(true), 30_000)
++    onCleanup(() => clearTimeout(timer))
++  })
++
+   let submitting = false
+   async function submit(delivery: SessionInbox.Delivery = "steer") {
+     if (disabled()) return false
+@@ -1339,10 +1351,9 @@ export function Prompt(props: PromptProps) {
+       return false
+     }
+     const agent = local.agent.current(props.sessionID)
+-    if (!agent) return false
+     const selection = local.model.selection(props.sessionID)
+-    if (!selection) {
+-      void promptModelWarning()
++    if (!agent || !selection || waits()) {
++      setHeld({ delivery, text: store.prompt.text })
+       return false
+     }
+     const usesModel = !props.sessionID || store.mode !== "shell"
+@@ -2090,6 +2101,13 @@ export function Prompt(props: PromptProps) {
+               cursorColor={disabled() ? theme.background.raised.base : theme.text.base}
+               syntaxStyle={syntax()}
+             />
++            <Show when={held()?.text === store.prompt.text}>
++              <text fg={theme.text.muted} paddingTop={1} flexShrink={0}>
++                {long()
++                  ? "There's no model yet (/models lists them). This is sent once there is one."
++                  : "The model is still loading. This is sent as soon as it's ready."}
++              </text>
++            </Show>
+             <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
+               <PromptMetadataRow
+                 mode={store.mode}

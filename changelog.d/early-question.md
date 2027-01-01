@@ -1,0 +1,2 @@
+- A question that you send in the first moment after Glyd Code opens, while its model is still loading, stays in the prompt with a line that says so, and is sent once the model is there, at the terminal and on the page. It was dropped without a word, or a box "Connect an integration" opened with nothing in it to choose.
+- A model that you find by its name on Glyd Code's page can be stopped while it downloads, and gone on with, as those in the list can.
