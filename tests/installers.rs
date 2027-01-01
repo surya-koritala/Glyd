@@ -460,7 +460,8 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_one_sentence() {
     use std::os::unix::fs::PermissionsExt;
     let install = script("install.sh");
     assert!(install.contains("\n    ended\n"), "main ends an install for a GPU by `ended`");
-    let funcs = ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "type_glyd", "ended"].map(|n| sh_function(&install, n)).concat();
+    let funcs =
+        ["glyd_reached", "check_first", "path_line", "on_path", "installed", "goes_on", "type_glyd", "ended"].map(|n| sh_function(&install, n)).concat();
     let dir = std::env::temp_dir().join(format!("glyd-install-end-{}", std::process::id()));
     let (bin, other) = (dir.join("bin"), dir.join("other"));
     let program = |d: &Path, text: &str| {
@@ -628,7 +629,9 @@ fn the_installers_ask_a_person_alone_whether_to_start() {
         assert!(goes.contains(t), "{t}");
     }
     let start = sh_function(&sh, "start_now");
-    assert!(start.contains("printf 'Start now? [Y/n] '") && start.contains("read -r answer </dev/tty") && start.contains("\"$bin/glyd\" \"$@\" </dev/tty || true"));
+    assert!(
+        start.contains("printf 'Start now? [Y/n] '") && start.contains("read -r answer </dev/tty") && start.contains("\"$bin/glyd\" \"$@\" </dev/tty || true")
+    );
     assert!(sh_function(&sh, "ended").contains("[ -n \"${found:-}\" ] && goes_on && \"$bin/glyd\" doctor $short"));
     let ps1 = script("install.ps1");
     assert!(ps1.contains("if ($Brief -and $env:GLYD_NO_START -ne '1' -and -not $env:CI -and (& $exe help run | Out-String) -match 'With no MODEL') {"));
