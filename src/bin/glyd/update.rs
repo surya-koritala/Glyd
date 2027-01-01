@@ -17,6 +17,7 @@
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The repository whose releases these are (install.sh's REPO).
 pub const REPO: &str = "https://github.com/surya-koritala/Glyd";
@@ -33,6 +34,7 @@ const COSIGN: &[(&str, &str, &str, &str)] = &[
 /// Who signs a release's files: GitHub's token issuer, for the release workflow that built the file, at the release's tag.
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
 const INSTALL_SH: &str = "curl -LsSf https://getglyd.com/install.sh | sh";
+const INSTALL_PS1: &str = "irm https://getglyd.com/install.ps1 | iex";
 
 // ---- versions ------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -378,28 +380,73 @@ fn remove_any(p: &Path) {
     }
 }
 
-/// `from` renamed to `to`. Windows refuses that while another program looks into the file, or into one in the folder (a virus scanner does at a download that has
-/// just ended, and at a program that has run for the first time): there it is tried again for up to `most`.
-fn rename_soon(from: &Path, to: &Path, most: std::time::Duration) -> std::io::Result<()> {
-    let until = std::time::Instant::now() + most;
+/// Whether Windows refused it because another program has the file, or one in the folder, in use: a virus scanner does for a moment at a download that has just ended, and at a
+/// program that has run for the first time. (5: access is denied; 32: another program uses the file; 145: the folder is not empty, which one whose last file is still in use is not)
+fn in_use_now(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 145))
+}
+
+/// `work`, done again for up to `most` for as long as it fails as `busy` says; `waits` is called once, where it has taken some seconds.
+fn done_soon(
+    most: Duration,
+    busy: &dyn Fn(&std::io::Error) -> bool,
+    waits: &mut dyn FnMut(),
+    mut work: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (began, mut said) = (std::time::Instant::now(), false);
     loop {
-        match std::fs::rename(from, to) {
-            // (5: access is denied; 32: another program uses the file)
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) && std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(100))
+        match work() {
+            Err(e) if busy(&e) && began.elapsed() < most => {
+                if !said && began.elapsed() >= Duration::from_secs(3) {
+                    said = true;
+                    waits();
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
             done => return done,
         }
     }
 }
 
+/// `from` renamed to `to`, which takes its place where there is one: tried again for up to `most` while another program has a file of it in use (Windows).
+fn rename_soon(from: &Path, to: &Path, most: Duration) -> std::io::Result<()> {
+    put_soon(from, to, most, &|| {})
+}
+
+/// That, with `first` done before each try.
+fn put_soon(from: &Path, to: &Path, most: Duration, first: &dyn Fn()) -> std::io::Result<()> {
+    let mut waits = || {
+        let name = to.file_name().unwrap_or_default().to_string_lossy();
+        eprintln!("==> Windows has {name} in use still, most often for its virus scanner: waiting for that, {} seconds at the most", most.as_secs());
+    };
+    done_soon(most, &in_use_now, &mut waits, || {
+        first();
+        std::fs::rename(from, to)
+    })
+}
+
+/// A file, a link or a folder removed, tried again for up to `most` while another program has a file of it in use (Windows): what is left then is nobody's loss but the disk's.
+fn remove_soon(p: &Path, most: Duration) {
+    let _ = done_soon(most, &in_use_now, &mut || {}, || match p.symlink_metadata() {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(_) => Ok(()),
+    });
+}
+
+/// How long a file that is ready waits for its place, while nothing has been changed yet.
+const PLACE: Duration = Duration::from_secs(60);
+/// How long one waits while others have been changed already, and what is taken away at the end.
+const SHORT: Duration = Duration::from_secs(10);
+
 /// Where a test cuts off the swap (`Cut::No` in the program): `Stop(i)` before the i-th file as a power cut or a kill would (nothing is undone), `Fail(i)`
-/// at the i-th file as a file that cannot be moved would (what was done is undone).
+/// at the i-th file as a file that cannot be moved would (what was done is undone), `Lost(i)` too, and none of those moved aside before it can be put back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cut {
     No,
     Stop(usize),
     Fail(usize),
+    Lost(usize),
 }
 
 /// The swap on Linux and macOS, in which the install's folder `dir` always holds a program that runs: the installed build kept first, as links, in
@@ -470,7 +517,7 @@ pub fn keep_windows(dir: &Path) -> Result<(), String> {
         }
     }
     remove_any(&previous);
-    std::fs::rename(&tmp, &previous).map_err(|e| format!("could not keep the installed build as {} ({e}): nothing was changed", previous.display()))
+    rename_soon(&tmp, &previous, PLACE).map_err(|e| format!("could not keep the installed build as {} ({e}): nothing was changed", previous.display()))
 }
 
 /// Whether the icon (glyd tray) is shown to this account: it holds `glyd/tray.lock` in the state folder `state` for as long as it runs (glyd-tray/src/main.rs).
@@ -776,7 +823,7 @@ mod online {
                 format!("{}: {e} (cut off at {}: run it again and it goes on from there)", net::shown(url), size(so_far))
             })?;
             drop(f);
-            rename_soon(&part, to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))
+            rename_soon(&part, to, PLACE).map_err(|e| format!("{}: {e} (all of it has come, and it is taken from there the next time)", to.display()))
         }
     }
 
@@ -1047,14 +1094,18 @@ mod online {
         let mut files = [code_asset(&tag, sys.0, sys.1)?];
         // (the folder under Cargo's spelling, by which the program that looks for it knows itself: the engine's code.rs)
         let to = programs.join(format!("glyd-code-{}", v.text));
+        let w = programs.join(".glyd-code.update");
         if code_version(&to.join(exe)).as_ref() == Some(v) {
+            // (what the last download could not take away, as Windows had it in use)
+            if w.is_dir() && !in_use(&w) {
+                remove_any(&w);
+            }
             say(&format!("Glyd Code {} is here already: {}", v.text, to.display()));
             return Ok(());
         }
         if let Some(why) = set.offline.filter(|_| !src.is_folder()) {
             return Err(format!("{why} is set, so nothing is asked of the network and Glyd Code cannot be downloaded: run it again without"));
         }
-        let w = programs.join(".glyd-code.update");
         let held = hold(&w)?;
         let at = download(&mut files, &tag, set, fetch, src, &w, sys)?;
         let x = at.join("x");
@@ -1076,10 +1127,17 @@ mod online {
             remove_any(&at);
             return Err(why);
         }
-        remove_any(&to);
-        rename_soon(&top, &to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))?;
+        // (one that is there is not whole, and can have a file in use too)
+        put_soon(&top, &to, PLACE, &|| remove_any(&to)).map_err(|e| {
+            let why = if in_use_now(&e) { ": another program has a file of it in use, most often a virus scanner" } else { "" };
+            format!(
+                "Glyd Code {} was downloaded and checked, and could not be put in {} ({e}){why}. The next time it is put there with no download",
+                v.text,
+                to.display()
+            )
+        })?;
         drop(held);
-        remove_any(&w);
+        remove_soon(&w, SHORT);
         // (an older one that is open now is left on Windows, which removes no running program, and goes at the next update)
         for old in std::fs::read_dir(programs).into_iter().flatten().flatten() {
             if old.path() != to && old.file_name().to_string_lossy().strip_prefix("glyd-code-").is_some_and(|n| Version::parse(n).is_some()) {
@@ -1229,7 +1287,8 @@ mod online {
         let bundle = w.join(format!("{}.sigstore.json", a.name));
         fetch.save(&src.url(v, &format!("{}.sigstore.json", a.name)), &bundle).map_err(|e| {
             format!(
-                "release {} has no signature for {} ({e}), so it is not installed. If you trust where it comes from, GLYD_SKIP_VERIFY=1 installs it anyway.",
+                "the signature of release {}'s {} could not be had ({e}), so it is not installed. Where the release has none and you trust where it comes from, GLYD_SKIP_VERIFY=1 \
+                 installs it anyway.",
                 v.text, a.name
             )
         })?;
@@ -1387,30 +1446,57 @@ mod online {
 
     /// install.ps1's swap in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed): the files of `stage` are written beside
     /// those they replace first (`NAME.new`), which takes seconds, and then each is renamed into its place with the old one renamed `NAME.old`, which takes none: an update that is cut
-    /// off while it copies has changed nothing. glyd.exe is the last: until all else is there the old one answers, and updates again. Where a file cannot be moved those done are
-    /// undone. The GPU libraries and NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next
-    /// update).
+    /// off while it copies has changed nothing. Each has its name `NAME.new` by a rename too, which waits for the virus scanner that looks at what was just written: once all have it
+    /// nobody is at them any more, and the changes come one right after the other. glyd.exe is the last: until all else is there the old one answers, and updates again. Where a file
+    /// cannot be moved those done are undone, and one that cannot be put back is named. The GPU libraries and NOTICE-engine, where the new build has none, are removed, and the `.old`
+    /// files are removed where they can be (a running glyd.exe's, at the next update).
     pub fn swap_files(dir: &Path, stage: &Path, cut: Cut) -> Result<(), String> {
         let mut names: Vec<String> =
             std::fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort_by_key(|n| (n == "glyd.exe", n.clone()));
         let beside = |n: &str, what: &str| dir.join(format!("{n}.{what}"));
-        for n in &names {
-            let new = beside(n, "new");
-            if let Err(e) = std::fs::copy(stage.join(n), &new).and_then(|_| std::fs::OpenOptions::new().write(true).open(&new)?.sync_all()) {
-                names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
-                return Err(format!("could not write {}: {e}: the install is as it was", new.display()));
+        let none_new = || {
+            for n in &names {
+                ["new", "writing"].iter().for_each(|what| remove_soon(&beside(n, what), Duration::from_secs(1)));
             }
+        };
+        let written = names.iter().try_for_each(|n| {
+            let (new, now) = (beside(n, "new"), beside(n, "writing"));
+            let put = std::fs::copy(stage.join(n), &now).and_then(|_| std::fs::OpenOptions::new().write(true).open(&now)?.sync_all());
+            put.map_err(|e| format!("could not write {}: {e}: the install is as it was", new.display()))
+        });
+        let named = written.and_then(|()| {
+            names.iter().try_for_each(|n| {
+                let new = beside(n, "new");
+                rename_soon(&beside(n, "writing"), &new, PLACE).map_err(|e| format!("could not write {}: {e}: the install is as it was", new.display()))
+            })
+        });
+        if named.is_err() {
+            none_new();
+            return named;
         }
         let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-        let undo = |done: &[(PathBuf, Option<PathBuf>)]| {
+        // (what the install is now: as it was, or without those that Windows would not let be put back)
+        let undo = |done: &[(PathBuf, Option<PathBuf>)]| -> String {
+            let mut gone = Vec::new();
             for (dest, old) in done.iter().rev() {
-                let _ = std::fs::remove_file(dest);
-                if let Some(o) = old {
-                    let _ = std::fs::rename(o, dest);
+                remove_soon(dest, SHORT);
+                let Some(o) = old else { continue };
+                let back = if matches!(cut, Cut::Lost(_)) { Err(std::io::Error::other("a failure the test made")) } else { rename_soon(o, dest, SHORT) };
+                if back.is_err() {
+                    gone.push(dest.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 }
             }
-            names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
+            none_new();
+            if gone.is_empty() {
+                return "the install is as it was".into();
+            }
+            gone.reverse();
+            format!(
+                "the install was put back but for {}, which Windows did not let go: each is in {} still, as NAME.old. Run the installer again, which puts all of it in place: {INSTALL_PS1}",
+                gone.join(" and "),
+                dir.display()
+            )
         };
         for (i, n) in names.iter().enumerate() {
             if cut == Cut::Stop(i) {
@@ -1419,19 +1505,20 @@ mod online {
             let (dest, old) = (dir.join(n), beside(n, "old"));
             let _ = std::fs::remove_file(&old);
             let moved = if dest.exists() {
-                if let Err(e) = std::fs::rename(&dest, &old) {
-                    undo(&done);
-                    return Err(format!("could not move {} aside: {e}: the install is as it was", dest.display()));
+                if let Err(e) = rename_soon(&dest, &old, SHORT) {
+                    let is = undo(&done);
+                    return Err(format!("could not move {} aside: {e}: {is}", dest.display()));
                 }
                 Some(old)
             } else {
                 None
             };
-            let put = if cut == Cut::Fail(i) { Err(std::io::Error::other("a failure the test made")) } else { std::fs::rename(beside(n, "new"), &dest) };
+            let fails = cut == Cut::Fail(i) || cut == Cut::Lost(i);
+            let put = if fails { Err(std::io::Error::other("a failure the test made")) } else { rename_soon(&beside(n, "new"), &dest, SHORT) };
             done.push((dest.clone(), moved));
             if let Err(e) = put {
-                undo(&done);
-                return Err(format!("could not put {} in place: {e}: the install is as it was", dest.display()));
+                let is = undo(&done);
+                return Err(format!("could not put {} in place: {e}: {is}", dest.display()));
             }
         }
         for f in ["NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
@@ -1742,6 +1829,29 @@ mod tests {
         assert!(rename_soon(&made, &dir.join("other"), Duration::from_secs(30)).is_err());
         assert!(began.elapsed() < Duration::from_secs(10), "what is not there is not waited for");
         remove_any(&dir);
+    }
+
+    /// It is done again while another has the file in use, for as long as that may take, and no longer; any other failure is said at once.
+    #[test]
+    fn what_is_in_use_is_tried_again_and_nothing_else() {
+        let busy = |e: &std::io::Error| e.kind() == std::io::ErrorKind::ResourceBusy;
+        let tries = |fails: usize, most: Duration, kind: std::io::ErrorKind| {
+            let mut n = 0;
+            let done = done_soon(most, &busy, &mut || {}, || {
+                n += 1;
+                if n > fails {
+                    Ok(())
+                } else {
+                    Err(kind.into())
+                }
+            });
+            (n, done.is_ok())
+        };
+        let (long, busy_now) = (Duration::from_secs(60), std::io::ErrorKind::ResourceBusy);
+        assert_eq!(tries(0, long, busy_now), (1, true));
+        assert_eq!(tries(3, long, busy_now), (4, true));
+        assert_eq!(tries(3, long, std::io::ErrorKind::NotFound), (1, false));
+        assert_eq!(tries(3, Duration::ZERO, busy_now), (1, false));
     }
 
     #[test]
@@ -2331,7 +2441,7 @@ mod tests {
             assert!(e.contains("does not list glyd-v0.36.2-macos-arm64.tar.gz"), "{e}");
             let signed = Settings::default();
             let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &signed, &web, &bad(sums(&[(&n2, &b2)])), sys).unwrap_err();
-            assert!(e.contains("has no signature for") && e.contains("GLYD_SKIP_VERIFY=1"), "{e}");
+            assert!(e.contains("the signature of") && e.contains("could not be had") && e.contains("GLYD_SKIP_VERIFY=1"), "{e}");
             assert_eq!(at(), "0.36.1");
             assert_eq!(staged(&cli, "glyd"), None, "nothing that failed a check is staged");
             assert!(!staging_of(&cli).join("v0.36.2").join(&n2).exists(), "a file that failed a check is not kept");
@@ -2673,6 +2783,29 @@ mod tests {
             }
         }
 
+        /// "The install is as it was" is said only where it is: a file that could not be put back is named, with what to do, and the next update puts all in place.
+        #[test]
+        fn a_windows_swap_that_cannot_be_undone_names_what_is_missing() {
+            let names = ["LICENSE-engine", "glyd-engine.exe", "glyd.exe"];
+            for i in 0..3 {
+                let t = Tmp::new("lost");
+                let (dir, stage) = (t.0.join("Glyd"), t.0.join("new"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::create_dir_all(&stage).unwrap();
+                names.iter().for_each(|f| std::fs::write(dir.join(f), "old").unwrap());
+                names.iter().for_each(|f| std::fs::write(stage.join(f), "new").unwrap());
+                let e = swap_files(&dir, &stage, Cut::Lost(i)).unwrap_err();
+                assert!(!e.contains("as it was") && e.contains(INSTALL_PS1), "{e}");
+                for (k, f) in names.iter().enumerate() {
+                    // (those before it, and the one itself)
+                    assert_eq!((dir.join(f).exists(), dir.join(format!("{f}.old")).exists()), (k > i, k <= i), "{f} at {i}");
+                }
+                assert!(e.contains(&format!("put back but for {},", names[..=i].join(" and "))), "{e}");
+                swap_files(&dir, &stage, Cut::No).unwrap();
+                assert!(names.iter().all(|f| std::fs::read_to_string(dir.join(f)).unwrap() == "new" && !dir.join(format!("{f}.old")).exists()));
+            }
+        }
+
         #[test]
         fn glyd_codes_archive_is_named_for_each_system_and_kept_in_the_cache() {
             let name = |os, arch| code_asset(&v("0.44.0"), os, arch).map(|a| (a.name, a.sums, a.workflow));
@@ -2737,7 +2870,7 @@ mod tests {
             let src = release(sums(&[(&file, b"another")]), &good);
             assert!(get(&set, &src).unwrap_err().contains("is not the file the release lists"));
             let src = release(sums(&[(&file, &good)]), &good);
-            assert!(get(&Settings::default(), &src).unwrap_err().contains("has no signature for"));
+            assert!(get(&Settings::default(), &src).unwrap_err().contains("the signature of release 0.44.0's"));
             // (the list of a release is kept for the next run, which goes on from it: this release is another one)
             remove_any(&programs.join(".glyd-code.update").join("v0.44.0"));
             let other = code_archive(&w.join("other"), name, "0.43.0");
