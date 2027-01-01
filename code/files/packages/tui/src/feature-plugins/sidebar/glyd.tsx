@@ -187,9 +187,24 @@ function HomeGlyd(props: { context: Plugin.Context }) {
   )
 }
 
+/** What `glyd code` has to tell of this start (a longer chat for a project's instructions, a saved setting that is left out): its own lines in the terminal are covered by now. */
+function told() {
+  const text = process.env.GLYD_CODE_SAYS
+  delete process.env.GLYD_CODE_SAYS
+  if (!text) return []
+  try {
+    const lines: unknown = JSON.parse(text)
+    return Array.isArray(lines) ? lines.filter((line) => typeof line === "string") : []
+  } catch {
+    return []
+  }
+}
+
 export default Plugin.define({
   id: "glyd.model",
   setup(context) {
+    const lines = told()
+    if (lines.length > 0) context.ui.toast.show({ variant: "info", message: lines.join("\n"), duration: 12_000 })
     context.ui.slot({
       append: "sidebar.content",
       render: (props) => <SidebarGlyd context={context} sessionID={props.sessionID} />,

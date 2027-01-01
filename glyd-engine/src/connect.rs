@@ -280,7 +280,7 @@ fn at_port(host: &str, port: u16, key: Option<&str>, tls: Option<(&str, &TlsClie
 fn given_by(f: &Found, key: Option<&str>, connected: bool) -> Option<usize> {
     let secret = crate::service::account_secret().filter(|_| is_loopback(&f.host) && f.tls_ca.is_none())?;
     let body = serde_json::json!({"do": "context", "model": f.model, "connected": connected}).to_string();
-    let a = crate::code::Asker { secret, key: key.map(str::to_string) };
+    let a = crate::code::Asker { secret, key: key.map(str::to_string), least: 0 };
     let v = a.ask(crate::service::Role::Service, f.port, crate::service::SETTINGS, Some(&body), Duration::from_secs(60)).ok()?;
     v["context"].as_u64().map(|n| n as usize)
 }

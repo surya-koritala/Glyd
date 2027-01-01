@@ -46,7 +46,7 @@ fn lasting(sv: &Server) -> Vec<There> {
 
 /// The context that the service on `s` gives an agent with the model `name`, as it says itself (`Server::context_given`).
 fn given_by(sv: &Server, s: &There, name: &str, connected: bool) -> Option<usize> {
-    let a = crate::code::Asker { secret: sv.secret.clone(), key: sv.key.clone().or_else(api_key).filter(|_| s.keyed) };
+    let a = crate::code::Asker { secret: sv.secret.clone(), key: sv.key.clone().or_else(api_key).filter(|_| s.keyed), least: 0 };
     let body = json!({"do": "context", "model": name, "connected": connected}).to_string();
     a.ask(Role::Service, s.found.port, SETTINGS, Some(&body), Duration::from_secs(60)).ok()?["context"].as_u64().map(|n| n as usize)
 }

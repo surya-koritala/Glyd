@@ -1291,6 +1291,12 @@ pub trait Launcher: Send + Sync {
     fn says_for_an_agent(&self, spec: &Spec, room: Option<u64>) -> Option<serde_json::Value> {
         self.says(spec, room)
     }
+    /// An agent's models are loaded with a chat of `tokens` from now on, where that costs nothing else: a project whose instructions are long needs it (`code::instructions`).
+    fn needs(&self, _tokens: usize) {}
+    /// What was said of that, the longest of it. 0: nothing.
+    fn least(&self) -> usize {
+        0
+    }
     /// The weight files `spec`'s server reads when it loads, with their sizes: what the service holds in the computer's memory while the model sleeps
     /// (`Pool::with_sleep`). None of them where they are not known.
     fn files(&self, _spec: &Spec) -> Vec<(PathBuf, u64)> {
@@ -4466,7 +4472,11 @@ impl Server {
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
                 let (t0, slept) = (Instant::now(), self.pool.status(&spec.arg) == "sleeping");
-                let window = from_a_window(&req) || serde_json::from_slice::<serde_json::Value>(&req.body).is_ok_and(|v| v["window"] == true);
+                let body = serde_json::from_slice::<serde_json::Value>(&req.body).unwrap_or_default();
+                let window = from_a_window(&req) || body["window"] == true;
+                if let Some(n) = body["at_least"].as_u64().filter(|n| *n > 0) {
+                    self.longer_for_a_project(&spec, n as usize);
+                }
                 match self.lease(&spec, Some(true), window) {
                     Ok(lease) => {
                         self.pool.release_with(lease, keep);

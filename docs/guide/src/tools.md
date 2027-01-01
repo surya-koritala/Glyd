@@ -305,7 +305,9 @@ The releases up to v0.43.0 do not have it.
   again.
 - **Context.** An agent's instructions and tools are thousands of tokens before your first word. `glyd code` asks for 65,536 tokens where the model holds
   them at the same level. `--context N` sets it. Before the window is full, the history so far is shortened to a summary, and what is not in the summary is
-  forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so.
+  forgotten: with 32,768 tokens that comes after a few files. With fewer than 65,536 the first line and the panel beside the conversation say so. A project whose
+  instructions are long (`AGENTS.md`, or `CLAUDE.md` where there is none, above about 96 KiB with your own) gets a longer one by itself, where the model holds it at
+  the same level, and a line says so. A length that you chose, with `--context` or in the settings, stays.
 - **Many chats in less memory.** *Compress chat memory*, under *Memory and graphics cards* in Glyd's own settings below, keeps what the model holds of its chats in 12 bits a value and not
   16, with every value as it was. It is worth it with many people at once: with 16 of them it can be about a fifth less memory. For one request at a time it saves nothing, and for two
   very little, for room is set aside for values that do not compress. While it is on the model does not draft, so it is off unless you turn it on. The setting says what it saves with your
@@ -327,7 +329,8 @@ The releases up to v0.43.0 do not have it.
   asked first, and it is loaded once the reply that is being written has ended, unless you say now. What lets others do more, or keeps what people write, says so and asks. What you
   change is kept in Glyd's settings file ([the config file](https://github.com/surya-koritala/Glyd/blob/main/docs/config.md)), whose comments and order stay as they are; *Reset to
   default* takes one out again, and *Reset all to default* all of them, once you have said yes. A value that a flag or a variable gave when Glyd was started is shown as such, and
-  cannot be changed there. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
+  cannot be changed there. One that was saved and that the model can't run with any more, such as a chat template whose file is gone, doesn't keep Glyd Code from
+  opening: it is left out, and a line says which one and why. `glyd config set KEY VALUE`, with `--model NAME` for one model, does the same in a terminal, and has the few that are for a data centre's server too.
 - **Your models.** On the same screen: every model of this computer with what it takes on the disk and whether it is in memory. One can be loaded, unloaded, always kept loaded, or
   removed, which says first how much room that frees and asks. *Find a model by name* takes a name (`ORG/NAME`) or the address of a page on Hugging Face; Glyd looks whether it runs
   here, how, and how large the download is, and downloads it when you say so. *Make your own* gives a model that is here another name, with words that it is told each time, how

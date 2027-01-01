@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+pub(crate) mod instructions;
 mod kin;
 mod more;
 mod named;
@@ -723,6 +724,8 @@ fn up_of(port: u16, name: &str, v: &Value) -> Option<Up> {
 pub(crate) struct Asker {
     pub(crate) secret: String,
     pub(crate) key: Option<String>,
+    /// The chat length that the instructions of this window's project need (`instructions::needs`). 0: the usual one.
+    pub(crate) least: usize,
 }
 
 impl Asker {
@@ -951,7 +954,7 @@ fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop
 
 /// `loaded_by` with nothing written on the terminal: a screen may be open there.
 fn quietly_loaded(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
-    let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
+    let (a, body) = (asker.clone(), json!({"model": name, "window": true, "at_least": asker.least}).to_string());
     let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
     let answer = got.map_err(|why| {
         let said = in_its_own_words(&why);
@@ -1281,9 +1284,14 @@ fn says_where(model: &str, pace: f64) -> String {
     format!("{model} runs on the graphics card with part of its experts in the computer's memory: about {pace:.0} tokens a second planned")
 }
 
-/// The context the model's server is started with: the longest of `CONTEXTS` that costs nothing else, by the plans `glyd fit` makes (`plan(None)`: with no context
+/// The contexts that an agent's model is tried with, the longest first: `CONTEXTS`, and before them what the instructions of a project need (`least`; 0: no more than those).
+fn contexts(least: usize) -> Vec<usize> {
+    (least > CONTEXTS[0]).then_some(least).into_iter().chain(CONTEXTS).collect()
+}
+
+/// The context the model's server is started with: the longest of `contexts` that costs nothing else, by the plans `glyd fit` makes (`plan(None)`: with no context
 /// named). A plan that takes a lower level, or keeps layers in the computer's memory, where the shorter one did not, is not taken.
-fn given_by(plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+fn given_by(contexts: &[usize], plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
     // (a plan in the computer's memory, a Mac's GPU's or the processor's, has no steps: its level, and its context)
     let costs = |v: &Value| -> Option<(String, Vec<String>)> {
         let d = &v["degrade"];
@@ -1296,7 +1304,7 @@ fn given_by(plan: &mut dyn FnMut(Option<usize>) -> Result<Option<Value>, Stop>) 
     };
     let Some(short) = plan(None)? else { return Ok(Start::default()) };
     let Some((first, least)) = costs(&short).zip(planned_context(&short)) else { return Ok(Start::default()) };
-    for n in CONTEXTS.into_iter().filter(|n| *n > least) {
+    for n in contexts.iter().copied().filter(|n| *n > least) {
         let Some(v) = plan(Some(n))? else { continue };
         let context = planned_context(&v).unwrap_or(0);
         // (in the computer's memory a lower level is taken for the least that an agent works with: with less it cannot begin)
@@ -1321,9 +1329,9 @@ fn planned_context(v: &Value) -> Option<usize> {
 
 /// `given_by`, and in the computer's own memory a server that answers one request at a time where the memory for two at once does not leave the context that an
 /// agent needs (`plan(N, true)`: for one).
-fn given_here(plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
+fn given_here(contexts: &[usize], plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>, Stop>) -> Result<Start, Stop> {
     let mut short = None;
-    let two = given_by(&mut |n| {
+    let two = given_by(contexts, &mut |n| {
         let v = plan(n, false)?;
         if n.is_none() {
             short = v.clone();
@@ -1336,7 +1344,7 @@ fn given_here(plan: &mut dyn FnMut(Option<usize>, bool) -> Result<Option<Value>,
         return Ok(two);
     }
     let mut least = None;
-    let one = given_by(&mut |n| {
+    let one = given_by(contexts, &mut |n| {
         let v = plan(n, true)?;
         if n.is_none() {
             least = v.as_ref().and_then(planned_context);
@@ -1405,7 +1413,7 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
             fit_says(&service::Spec { arg: model.clone(), own: service::Own { flags, ..Default::default() }, ..Default::default() }, false, None)
         };
         let moving = Moving::start("looking at what this computer has");
-        start = if named { plan(None, false)?.map_or(start, |v| Start::of(given, &v)) } else { given_here(&mut plan)? };
+        start = if named { plan(None, false)?.map_or(start, |v| Start::of(given, &v)) } else { given_here(&contexts(asker.least), &mut plan)? };
         drop(moving);
         if let Some(pace) = start.experts {
             note(says_where(&model, pace));
@@ -1459,6 +1467,8 @@ pub(crate) struct ForAgent {
     inner: service::Processes,
     /// What each model was given at its first plan, by its key and what was set for it: what it is started with then and again.
     chosen: std::sync::Mutex<std::collections::HashMap<Chosen, Start>>,
+    /// The chat length that the instructions of the projects of its windows need (`instructions`): the longest of them. 0: the usual one.
+    least: std::sync::atomic::AtomicUsize,
 }
 
 /// A model by its key and all that is set for it.
@@ -1466,12 +1476,13 @@ type Chosen = (String, Vec<(String, Option<String>)>);
 
 impl ForAgent {
     pub(crate) fn new(stop: Duration) -> ForAgent {
-        ForAgent { inner: service::Processes { stop, held: true, degrade: None }, chosen: Default::default() }
+        ForAgent { inner: service::Processes { stop, held: true, degrade: None }, chosen: Default::default(), least: Default::default() }
     }
 
     /// What `spec` is started with, planned for `room` bytes of the GPU (none: what is free), and what the plan of it takes. A context that `spec` names is kept.
     fn planned(&self, spec: &service::Spec, room: Option<u64>) -> (Start, Option<service::Need>) {
         let mut said = std::collections::HashMap::new();
+        let contexts = contexts(service::Launcher::least(self));
         let mut plan = |n: Option<usize>, alone: bool| {
             let spec = self.with(spec, Start { context: n, alone, ..Start::default() });
             let line = service::Processes::run_fit(&spec, room).and_then(|s| s.lines().rev().find(|l| l.trim_start().starts_with('{')).map(str::to_string));
@@ -1480,7 +1491,7 @@ impl ForAgent {
             Ok(v)
         };
         let given = match service::context_of(spec) {
-            None => given_here(&mut plan),
+            None => given_here(&contexts, &mut plan),
             Some(n) => plan(None, false).map(|v| v.map_or(Start::default(), |v| Start::of(Some(n), &v))),
         };
         let mut given = given.unwrap_or_default();
@@ -1488,7 +1499,7 @@ impl ForAgent {
         given.alone &= !users_named(spec);
         // (a longer context than was asked for may have been taken: the plan of the one that gave it)
         let need = |n: &Option<usize>| service::need_of_fit(said.get(n)?.as_deref()?);
-        let took = CONTEXTS.into_iter().map(Some).find(|n| given.context.is_some() && need(n).map(|x| x.context) == given.context).unwrap_or(None);
+        let took = contexts.into_iter().map(Some).find(|n| given.context.is_some() && need(n).map(|x| x.context) == given.context).unwrap_or(None);
         (given, need(&took))
     }
 
@@ -1579,6 +1590,16 @@ impl service::Launcher for ForAgent {
     fn says(&self, spec: &service::Spec, room: Option<u64>) -> Option<Value> {
         let given = self.planned(spec, room).0;
         service::Processes::run_fit(&self.with(spec, given), room).as_deref().and_then(service::said_plan)
+    }
+
+    fn needs(&self, tokens: usize) {
+        if self.least.fetch_max(tokens, std::sync::atomic::Ordering::SeqCst) < tokens {
+            self.chosen().clear();
+        }
+    }
+
+    fn least(&self) -> usize {
+        self.least.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn files(&self, spec: &service::Spec) -> Vec<(PathBuf, u64)> {
@@ -2397,6 +2418,9 @@ fn stopped(whose: Whose, stop: Stop) -> i32 {
 /// The room for a reply that Glyd Code is told, where the person chose one. A background service says in its list of models what is set for each (`Models::reply_room`).
 const ROOM: &str = "GLYD_CODE_REPLY_ROOM";
 
+/// What Glyd Code tells the person once as it opens, a list of lines in JSON.
+const SAYS: &str = "GLYD_CODE_SAYS";
+
 /// The room for a reply that the person chose, by `--reply-room` (true) or in the settings file, for `model` or for all.
 fn room_chosen(a: &Args, model: Option<&str>) -> Result<Option<(usize, bool)>, Stop> {
     let read = |n: &str| n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("--reply-room {n}: not a number of tokens"));
@@ -2582,7 +2606,9 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0, left_out: Vec::new() };
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
-    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
+    // (a chat length that the person chose is theirs: nothing is added to it)
+    let least = if agent.ours && context.is_none() { instructions::needs(&folder) } else { None };
+    let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()), least: least.unwrap_or(0) };
     let kept = if agent.ours { the_persons_settings(&asker.secret)? } else { None };
     if let Some(k) = &kept {
         let mut ask = |c: &crate::own_settings::Change| ask_at_the_terminal(k, c);
@@ -2633,7 +2659,10 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         _ => Vec::new(),
     };
     note(start_line(agent.name(), &up));
-    up.left_out.iter().for_each(|l| note(l.clone()));
+    // (what differs from what they know: said here, and again on Glyd Code's own screen, which covers these lines in a moment)
+    let long = least.filter(|n| up.window >= *n).map(|_| instructions::words(up.window));
+    let says: Vec<String> = up.left_out.iter().cloned().chain(long).collect();
+    says.iter().for_each(|l| note(l.clone()));
     let keep = model.as_ref().unwrap_or(&Model::Name(up.name.clone())).to_keep(own.is_some(), &up.name);
     if let Some(m) = keep {
         Whose::Agent.remember(&m);
@@ -2668,7 +2697,10 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     named.pos.truncate(1);
     named.pos.extend(model.as_ref().map(Model::word));
     let a = &named;
-    let env = env_for(a, &up, &others, way.port, &way.key)?;
+    let mut env = env_for(a, &up, &others, way.port, &way.key)?;
+    if agent.ours && !says.is_empty() {
+        env.push((SAYS, json!(says).to_string()));
+    }
     let since = now_ms();
     let mut c = agent.opened(&folder, env.clone());
     if agent.ours && (screen || web) {
@@ -3074,7 +3106,7 @@ mod tests {
     fn a_longer_context_is_taken_only_where_it_costs_nothing_else() {
         let of = |long: Option<Value>, less: Option<Value>| {
             let mut asked = Vec::new();
-            let c = given_by(&mut |n| {
+            let c = given_by(&CONTEXTS, &mut |n| {
                 asked.push(n);
                 Ok(match n {
                     None => plan("wren", 32_768, &[]),
@@ -3092,12 +3124,12 @@ mod tests {
         assert_eq!(of(plan("hummingbird", 65_536, &["lower_level"]), plan("wren", 49_152, &["dense_in_ram"])), (None, 3));
         assert_eq!(of(plan("wren", 65_536, &["dense_in_ram?"]), None), (None, 3));
         // no plan to go by, and a plan that has the room already
-        assert_eq!(given_by(&mut |_| Ok(None)).unwrap(), Start::default());
-        assert_eq!(given_by(&mut |_| Ok(plan("wren", 131_072, &[]))).unwrap(), Start::default());
-        assert_eq!(given_by(&mut |_| Err(Stop::CtrlC)), Err(Stop::CtrlC));
+        assert_eq!(given_by(&CONTEXTS, &mut |_| Ok(None)).unwrap(), Start::default());
+        assert_eq!(given_by(&CONTEXTS, &mut |_| Ok(plan("wren", 131_072, &[]))).unwrap(), Start::default());
+        assert_eq!(given_by(&CONTEXTS, &mut |_| Err(Stop::CtrlC)), Err(Stop::CtrlC));
         // a plan that is content with less than an agent needs is asked for that much
         let short = |n: Option<usize>| if n == Some(TIGHT) { plan("kestrel", TIGHT, &[]) } else { plan("kestrel", 21_344, &[]).filter(|_| n.is_none()) };
-        assert_eq!(given_by(&mut |n| Ok(short(n))).unwrap().context, Some(TIGHT));
+        assert_eq!(given_by(&CONTEXTS, &mut |n| Ok(short(n))).unwrap().context, Some(TIGHT));
     }
 
     /// In a computer's own memory `glyd fit` gives no steps: the plan is the level and the context, and `null` where nothing fits.
@@ -3107,14 +3139,28 @@ mod tests {
             |level: &str, context: usize| Some(json!({"level": level, "context": context, "placement": {"kind": "metal", "slow": false}, "degrade": null}));
         let none = || Some(json!({"plan": null, "degrade": null}));
         // (`two`, `one`: the longest context that the memory holds for two requests at once, for one alone; from `kept` tokens on at the lower level)
-        let given = |two: usize, one: usize, kept: usize| {
-            given_here(&mut |n, alone| {
+        let given_for = |least: usize, two: usize, one: usize, kept: usize| {
+            given_here(&contexts(least), &mut |n, alone| {
                 let (n, most) = (n.unwrap_or(8192), if alone { one } else { two });
                 Ok(if n <= most { own(if n < kept { "kestrel" } else { "wren" }, n) } else { none() })
             })
             .unwrap()
         };
+        let given = |two: usize, one: usize, kept: usize| given_for(0, two, one, kept);
         let start = |context, alone| Start { context, alone, ..Start::default() };
+        // a project whose instructions are long gets what it needs where there is room, and where it costs no quality; else what every project has
+        assert_eq!(given_for(131_072, 200_000, 200_000, 200_000), start(Some(131_072), false));
+        assert_eq!(given_for(131_072, 100_000, 100_000, 200_000), start(Some(65_536), false));
+        assert_eq!(given_for(131_072, 200_000, 200_000, 100_000), start(Some(65_536), false));
+        assert_eq!((contexts(40_000), contexts(98_304)), (CONTEXTS.to_vec(), vec![98_304, 65_536, 49_152, TIGHT]));
+        // (the longest that any of the windows needs holds for all, and what was planned for less is planned anew)
+        let agent = ForAgent::new(Duration::ZERO);
+        let key = || ("a/x".to_string(), Vec::new());
+        for (tokens, least, cleared) in [(98_304, 98_304, true), (65_536, 98_304, false), (131_072, 131_072, true)] {
+            agent.chosen().insert(key(), Start::default());
+            service::Launcher::needs(&agent, tokens);
+            assert_eq!((service::Launcher::least(&agent), agent.chosen().is_empty()), (least, cleared), "{tokens}");
+        }
         assert_eq!(given(131_072, 131_072, 200_000), start(Some(65_536), false));
         assert_eq!(given(50_000, 100_000, 200_000), start(Some(49_152), false));
         // a lower level only for the least that an agent works with
@@ -3145,7 +3191,7 @@ mod tests {
             v["tokens_per_second"] = pace.into();
             v
         };
-        let by = |v: Value| given_by(&mut |n| Ok(n.is_none().then(|| v.clone()))).unwrap();
+        let by = |v: Value| given_by(&CONTEXTS, &mut |n| Ok(n.is_none().then(|| v.clone()))).unwrap();
         let experts = paced(&["experts_in_ram?"], 64.6);
         assert_eq!(by(experts.clone()), Start { experts: Some(64.6), ..Start::default() });
         // with the context that the person named too
@@ -3551,7 +3597,7 @@ mod tests {
         }
         // what a server that runs says it holds
         let (port, _) = server("mine", NAME, 65_536, true);
-        let asker = Asker { secret: "mine".into(), key: None };
+        let asker = Asker { secret: "mine".into(), key: None, least: 0 };
         let all = in_memory(&asker, &[port], &[]);
         assert_eq!(all.iter().map(|(r, u)| (*r, u.name.as_str(), u.held)).collect::<Vec<_>>(), [(Role::Serve, NAME, 13_400_000_000)]);
     }
@@ -3612,7 +3658,7 @@ mod tests {
     fn only_a_server_that_proves_this_accounts_secret_is_used() {
         let (mine, _) = server("mine", NAME, 65_536, true);
         let (theirs, seen) = server("another account's", NAME, 65_536, true);
-        let asker = Asker { secret: "mine".into(), key: Some("sk-key".into()) };
+        let asker = Asker { secret: "mine".into(), key: Some("sk-key".into()), least: 0 };
         let here = |ports: &[u16], model: Option<&str>, context: Option<usize>| {
             let mut notes = Vec::new();
             (server_here(&asker, ports, model, context, &mut |s| notes.push(s)), notes.join("\n"))

@@ -860,6 +860,9 @@ impl Server {
                 left.iter().find(|l| r.flag().is_some_and(|f| f.name == l.saved.flag)).map(|l| l.why.lines().next().unwrap_or_default().trim_end_matches('.'));
             let text = match packed.as_ref().filter(|_| r.key == "kv") {
                 _ if unused.is_some() => format!("{} It isn't in use right now: {}.", r.text, unused.unwrap_or_default()),
+                _ if r.key == "context" && value.is_none() && window.is_some_and(|w| (1..=w).contains(&self.pool.launcher.least())) => {
+                    format!("{} {}.", r.text, crate::code::instructions::words(window.unwrap_or_default()))
+                }
                 Some(Ok(saves)) => format!("{} {saves}", r.text),
                 Some(Err(why)) if packs => format!("{} It has no effect right now: {why}.", r.text),
                 _ => r.text.to_string(),

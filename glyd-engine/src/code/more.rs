@@ -272,7 +272,7 @@ mod tests {
         let manifest = crate::models::Manifest::load();
         let e = manifest.families.iter().flat_map(|f| &f.models).next().unwrap();
         let plan = json!({"level": "linnet", "context": 32_768, "parameters": 8e9, "placement": {"kind": "gpu"}, "degrade": {"loads": true, "steps": []}});
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), PathBuf::from("more"));
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None, least: 0 }, Behind::at(1), PathBuf::from("models"), PathBuf::from("more"));
         let fits = which::Fits::of(which::Whose::Agent, "fam:8b", &plan).unwrap();
         *d.looked() = Looked { begun: true, on: true, found: vec![which::Offer::of(fits, e, 4_500_000_000, &d.cache)], ..Looked::default() };
         let d = Arc::new(d);
@@ -322,7 +322,7 @@ mod tests {
         next.before = Vec::new();
         assert_eq!(ids(&next), of(&[("new:70b", 9), ("fam:8b", 7)]));
         // (closed while it still looks: what was there and what was found by then are kept)
-        let d = Downloads::new(Asker { secret: "mine".into(), key: None }, Behind::at(1), PathBuf::from("models"), at.clone());
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None, least: 0 }, Behind::at(1), PathBuf::from("models"), at.clone());
         *d.looked() = Looked { begun: true, on: true, before: l.list(), ..Looked::default() };
         d.found(offer("new:70b", 70.0, 9));
         assert_eq!(kept(&at, "mine"), d.looked().list());

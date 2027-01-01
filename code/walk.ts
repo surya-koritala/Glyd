@@ -24,6 +24,20 @@ const [glyd, archive, model, out = path.join(tmpdir(), "glyd-walk-out")] = words
 if (!glyd || !archive || !model) throw new Error("usage: bun walk.ts GLYD ARCHIVE MODEL [OUT] [--only NAME,NAME]")
 await mkdir(out, { recursive: true })
 
+// ---- the words of Glyd's screens that are gone by here: where they change, they change here
+
+const SAYS = {
+  /** The last line of the settings in the terminal, and the first on the page. */
+  settings: "Saved in ~",
+  about: "How Glyd runs models on this computer.",
+  empty: "Leave it empty to use the default.",
+  save: "Save and reload",
+  find: "Find a model by name",
+  resume: /^(?:Larger 1B: )?Resume$/,
+  stop: /^(?:Larger 1B: )?Stop$/,
+  stopped: /Stopped\. What's downloaded so far is kept\./,
+}
+
 // ---- what a person would have seen
 
 const faults: string[] = []
@@ -245,6 +259,39 @@ const parts: Record<string, () => Promise<void>> = {
     })
   },
 
+  async long() {
+    const one = await computer()
+    const rules = (kib: number) => `# Rules\n\n${"- Keep each function short, and say in its name what it does, and why.\n".repeat(Math.ceil((kib * 1024) / 70))}`
+    await one.project("long", { "AGENTS.md": rules(150) })
+    const tokens = async () => (await one.ask("GET", `/v1/glyd/info?model=${SMALL}`)).limits?.context_tokens as number
+    const first = open(one, ["code", SMALL])
+    await holds("a project without long instructions has the usual chat", "a model that takes more memory than it needs", async () => {
+      await ready(first)
+      must((await tokens()) === 65_536, `the chat length is ${await tokens()}`)
+      must(!/instructions are long/.test(first.said()), "it speaks of long instructions")
+    })
+    const window = open(one, ["code", SMALL], "long")
+    await holds("one with long instructions gets the chat length that it needs, by itself, and says so in a line", "an agent that shortens the conversation at every step, or an answer that never begins", async () => {
+      await ready(window)
+      must((await tokens()) === 98_304, `the chat length is ${await tokens()}`)
+      must(window.said().includes("This project's instructions are long, so this chat uses 98,304 tokens"), `nothing says so:\n${window.said().slice(0, 1500)}`)
+      // (the terminal's own lines are covered by now: Glyd Code says it once more)
+      await window.see("instructions are long", 10)
+      await asked(window, "What are the rules?", 600)
+    })
+    await holds("the window that was open already goes on", "an answer that breaks off because another window was opened", () => asked(first, "Say hello."))
+    await holds("a chat length of the person's own stays as they chose it", "a model that is loaded with something else than what they set", async () => {
+      await length(window, "49152")
+      await quits(window)
+      await quits(first)
+      await nothingLeft(one)
+      const again = open(one, ["code", SMALL], "long")
+      await ready(again)
+      must((await tokens()) === 49_152 && !/instructions are long/.test(again.said()), `the chat length is ${await tokens()}:\n${again.said().slice(0, 800)}`)
+      await quits(again)
+    })
+  },
+
   async update() {
     if (!old) return console.log("  (no earlier release was given: --old)")
     const more = { GLYD_RELEASE_URL: url(old), GLYD_NO_SERVICE: "1", GLYD_NO_START: "1", GLYD_NO_PATH: "1", ...(process.platform === "linux" && { GLYD_ENGINE: "cpu" }) }
@@ -272,13 +319,10 @@ const parts: Record<string, () => Promise<void>> = {
     const settings = await readFile(one.settings, "utf8")
     // (the whole of what is installed, to begin from again)
     const kept = `${one.home}-kept`
-    const again = async () => (await rm(one.home, { recursive: true, force: true }), await cp(kept, one.home, { recursive: true, verbatimSymlinks: true }))
+    const again = () => one.from(kept)
     await cp(one.home, kept, { recursive: true, verbatimSymlinks: true })
-    let took = 0
     const whole = async (when: string) => {
-      const began = Date.now()
       const done = await one.say("update", next)
-      took ||= Date.now() - began
       must(done.code === 0, `${when}: glyd update ended with ${done.code}:\n${done.said.slice(-2000)}`)
       const has = await version()
       must(has !== was && has.replace(/[^0-9a-z]/g, "") === next.replace(/[^0-9a-z]/g, ""), `${when}: glyd --version says ${has}`)
@@ -288,16 +332,26 @@ const parts: Record<string, () => Promise<void>> = {
     }
     if (!(await holds(`glyd update brings ${next} over ${was || "the earlier one"}, and its Glyd Code and the settings with it`, "an update that fails, or that forgets what was set", () => whole("the update")))) return
     await holds("an update that is cut off anywhere leaves a Glyd that works, and the next one ends it", "glyd does not start any more, or the update never goes through", async () => {
-      // (most of them near the end, where the files are put in place)
-      for (const part of [0.15, 0.4, 0.6, 0.75, 0.84, 0.9, 0.94, 0.97, 1]) {
+      await again()
+      const began = Date.now()
+      await one.say("update", next)
+      // (no two take as long. Each time one was cut off the next is a little later, and where one had ended by itself a little sooner: most of them come to lie at the end, where the
+      // files are put in place)
+      let [early, late, cuts] = [0, Date.now() - began, 0]
+      for (let k = 0; k < 14 && cuts < 10; k++) {
         await again()
-        const ms = Math.round(took * part)
+        const ms = Math.round((early + late) / 2)
         const over = await one.cutOff(ms, "update", next)
+        if (over) late = ms
+        else [early, cuts] = [ms, cuts + 1]
+        // (as a file is put in place the end moves: it is looked for anew)
+        if (late - early < 20) late = Math.round(early * 1.3) + 20
         const has = await version()
         console.log(`  (cut off after ${ms} ms${over ? ", when it had ended" : ""}: glyd is ${has})`)
         must(has !== "none", `after ${ms} ms glyd does not start: ${(await one.say("--version")).said.slice(0, 600)}`)
         await whole(`cut off after ${ms} ms`)
       }
+      must(cuts >= 5, `only ${cuts} of them were cut off while they ran`)
     })
     await rm(kept, { recursive: true, force: true })
   },
@@ -353,7 +407,7 @@ const parts: Record<string, () => Promise<void>> = {
       })
       hub.rate = hub.weights / 90
       await holds("a model is found by its name on the page and downloaded, and its progress is there after a reload", "a download that nobody can see or stop any more", async () => {
-        await tab.click("Find a model by its name")
+        await tab.click(SAYS.find)
         await Bun.sleep(1000)
         await tab.type(MODELS["larger:1b"])
         await tab.key("Enter")
@@ -365,10 +419,10 @@ const parts: Record<string, () => Promise<void>> = {
         await comes(tab, /\d+ MB of \d+ MB \(\d+%\)/, 30)
       })
       await holds("it can be stopped there, and gone on with", "a button that does nothing, or a download that begins anew", async () => {
-        await tab.click(/^(?:Larger 1B: )?Stop$/)
-        await comes(tab, /Stopped\. What came is kept\./, 20)
+        await tab.click(SAYS.stop)
+        await comes(tab, SAYS.stopped, 20)
         hub.rate = 0
-        await tab.click(/^(?:Larger 1B: )?Go on$/)
+        await tab.click(SAYS.resume)
       })
       hub.rate = 0
       await holds("once it is there the page says so, and asks whether to use it", "they wait for a model that has long come", async () => {
@@ -377,11 +431,11 @@ const parts: Record<string, () => Promise<void>> = {
       })
       await holds("a chat length that is chosen on the page is what the model runs with", "they choose a longer chat, are told that it is saved, and nothing changes", async () => {
         await tab.click(/^Chat length: /)
-        await comes(tab, /Leave it empty for the default/, 20)
+        await comes(tab, new RegExp(SAYS.empty), 20)
         await tab.key("a", true)
         await tab.type("32768")
         await tab.key("Enter")
-        await tab.click("Save and reload", 60)
+        await tab.click(SAYS.save, 60)
         await comes(tab, /32,768 tokens/, 180)
         let has = 0
         for (let i = 0; i < 60 && has !== 32768; i++, await Bun.sleep(1000)) has = (await one.ask("GET", `/v1/glyd/info?model=${SMALL}`)).limits?.context_tokens
@@ -391,8 +445,8 @@ const parts: Record<string, () => Promise<void>> = {
         await tab.click("Back to app")
         await Bun.sleep(1500)
         await tab.click("New session")
+        // (the caret is in its prompt)
         await Bun.sleep(1500)
-        await tab.click("Prompt")
         await tab.type("Say hello.")
         await tab.key("Enter")
         await comes(tab, new RegExp(ANSWER), 300)
@@ -448,20 +502,20 @@ async function length(window: Window, tokens: string) {
   window.type("/glyd")
   await Bun.sleep(700)
   window.type("\r")
-  await window.see("They are kept in", 90)
+  await window.see(SAYS.settings, 90)
   window.type("chat length")
   await Bun.sleep(1200)
   window.type("\r")
-  await window.see("Leave it empty for the default.", 30)
+  await window.see(SAYS.empty, 30)
   window.type("\x15")
   for (let i = 0; i < 8; i++) window.type("\x7f")
   window.type(tokens)
   await Bun.sleep(300)
   window.type("\r")
-  await window.see("Save and reload", 90)
+  await window.see(SAYS.save, 90)
   window.type("\r")
   await window.see(`${Number(tokens).toLocaleString("en-US")} tokens`, 240)
-  await window.see("They are kept in", 240)
+  await window.see(SAYS.settings, 240)
   window.type("\x1b")
   await Bun.sleep(700)
 }
@@ -481,7 +535,7 @@ async function settings(tab: Tab) {
     if (/Chat length/.test(text)) return
     if (/old copy of this page|own page alone/.test(text)) throw new Error(`the page refuses: ${flat(text).slice(-200)}`)
     if (!/Back to app/.test(text)) await tab.key(",", true)
-    else if (!/How Glyd runs the models/.test(text)) await tab.click("Glyd", 5).catch(() => {})
+    else if (!text.includes(SAYS.about)) await tab.click("Glyd", 5).catch(() => {})
     await Bun.sleep(1500)
   }
   throw new Error(`Glyd's settings did not open. The page says: ${flat(await tab.text()).slice(0, 700)}`)

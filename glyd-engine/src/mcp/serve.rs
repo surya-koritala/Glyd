@@ -1093,7 +1093,7 @@ fn host_of(a: &Args) -> Result<Host, String> {
     };
     let first = crate::connect::DEFAULT_PORT;
     Ok(Host {
-        asker: Asker { secret: service::ensure_secret()?, key: service::api_key() },
+        asker: Asker { secret: service::ensure_secret()?, key: service::api_key(), least: 0 },
         ports: (first..=first + 20).collect(),
         service,
         images,
@@ -1298,7 +1298,7 @@ mod tests {
 
     fn host(ports: Vec<u16>, service: Option<u16>) -> Host {
         Host {
-            asker: Asker { secret: SECRET.into(), key: Some("k".into()) },
+            asker: Asker { secret: SECRET.into(), key: Some("k".into()), least: 0 },
             ports,
             service,
             images: None,

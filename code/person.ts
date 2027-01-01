@@ -2,7 +2,7 @@
 // is closed. The same on Linux, on a Mac and on Windows (whose terminal is a pseudo console).
 import { createHash, createHmac } from "node:crypto"
 import { existsSync } from "node:fs"
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { Screen } from "./screen"
@@ -225,6 +225,20 @@ export class Computer {
     if (!existsSync(folder)) return ""
     const names = (await readdir(folder)).toSorted().slice(-3)
     return (await Promise.all(names.map(async (name) => `--- ${name}\n${plain(await readFile(path.join(folder, name), "utf8")).slice(-2500)}`))).join("\n")
+  }
+
+  /** Its home as it is in the folder `kept`. (Windows holds a folder for some seconds after a program in it has ended.) */
+  async from(kept: string) {
+    for (let i = 0; ; i++) {
+      try {
+        await rm(this.home, { recursive: true, force: true })
+        break
+      } catch (e) {
+        if (i === 60) throw new Error(`${e instanceof Error ? e.message : e}. Still running: ${(await this.running()).join("; ") || "nothing of it"}`)
+        await Bun.sleep(500)
+      }
+    }
+    await cp(kept, this.home, { recursive: true, verbatimSymlinks: true })
   }
 
   end() {
