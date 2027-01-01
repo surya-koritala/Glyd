@@ -584,6 +584,34 @@ const parts: Record<string, () => Promise<void>> = {
       then.close()
       await mine.left(20)
     })
+    // a file of theirs that is not read: every way in says which, and why
+    const mine = (now.computer = await computer())
+    const theirs_ = path.join(mine.env.XDG_CONFIG_HOME!, "glyd", "code", "agent")
+    await mkdir(theirs_, { recursive: true })
+    await writeFile(path.join(theirs_, "helper.md"), '---js\n{ description: "Mine" }\n---\nYou help.\n')
+    const line = /helper\.md was left out: its head is written in js, and it has to be YAML or JSON\./
+    const names = async (way: string, does: () => Promise<void>) => void (await holds(`an agent's file that is not read is named in the chat, ${way}`, "their agent is missing, and nothing says why", does))
+    const text = (window: Window) => () => window.screen.text()
+    await names("at the terminal", async () => {
+      const window = open(mine, ["code", SMALL])
+      await ready(window)
+      await sends(window, "Hello")
+      await until(window, text(window), [line], 120)
+      await until(window, text(window), [answers], 60)
+      window.close()
+    })
+    for (const words of [["run", "Hello"], ["mini", "--prompt", "Hello"]])
+      await names(`with ${words[0]}`, async () => {
+        const window = open(mine, ["code", SMALL, "--", ...words])
+        await until(window, text(window), [line], 240)
+        await until(window, text(window), [answers], 60)
+        window.close()
+      })
+    await names("on the page", async () => {
+      const window = open(mine, ["code", SMALL, "--web"])
+      await onPage(window, async (tab) => (await writes(tab, "Hello"), await until(window, () => tab.text(), [line], 90)))
+    })
+    await mine.left(20)
     other.server.stop(true)
     second.server.stop(true)
   },
