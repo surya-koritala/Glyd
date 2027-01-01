@@ -5,10 +5,14 @@
 //! (what of it has come, and which file of the model it is): no finished file, no folder.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long nobody has written to a download that may be taken away.
 pub(crate) const REST: Duration = Duration::from_secs(24 * 3600);
+
+/// How long a lock that somebody has is asked for again, in one look at all of them: two looks at once have them for a moment, and so has a program that another thread of this one
+/// starts, whose copy of the file ends as it begins. One that writes has it for longer.
+const MOMENT: Duration = Duration::from_millis(300);
 
 /// A download that is not whole.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -62,8 +66,17 @@ pub(crate) fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
 }
 
 /// The locks of the download `name` in the folder `of` of the Hub's folder `hub`, held until they are dropped: the one that Hugging Face's own programs take (`.locks`), and
-/// the download itself, which Glyd holds while it writes. None: somebody has one of them, or it cannot be told.
-fn held(hub: &Path, of: &str, name: &str) -> Option<Vec<std::fs::File>> {
+/// the download itself, which Glyd holds while it writes. None: somebody still has one of them at `until`, or it cannot be told.
+fn held(hub: &Path, of: &str, name: &str, until: Instant) -> Option<Vec<std::fs::File>> {
+    loop {
+        match held_now(hub, of, name) {
+            None if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            locks => return locks,
+        }
+    }
+}
+
+fn held_now(hub: &Path, of: &str, name: &str) -> Option<Vec<std::fs::File>> {
     let mut locks = Vec::new();
     let mut take = |f: std::io::Result<std::fs::File>| {
         let f = f.ok()?;
@@ -114,6 +127,12 @@ fn rests(p: &Part, now: u64) -> bool {
 
 /// Every download in the Hub's folder `hub` that is not whole, the largest first.
 pub fn scan(hub: &Path, now: u64) -> Vec<Part> {
+    scan_within(hub, now, MOMENT)
+}
+
+/// That, with `most` for the locks that somebody has: for all of them together, and only for downloads that rest, so that a look at those that run takes no longer.
+fn scan_within(hub: &Path, now: u64, most: Duration) -> Vec<Part> {
+    let until = Instant::now() + most;
     let names = |d: &Path| -> Vec<String> {
         let own = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| !t.is_symlink());
         std::fs::read_dir(d).into_iter().flatten().flatten().filter(own).filter_map(|e| e.file_name().into_string().ok()).collect()
@@ -126,7 +145,7 @@ pub fn scan(hub: &Path, now: u64) -> Vec<Part> {
         }
         for name in names(&blobs).into_iter().filter(|n| n.ends_with(".incomplete")) {
             if let Some(mut p) = look(hub, &of, &name) {
-                p.busy = !rests(&p, now) || held(hub, &of, &name).is_none();
+                p.busy = !rests(&p, now) || held(hub, &of, &name, until).is_none();
                 found.push(p);
             }
         }
@@ -147,7 +166,7 @@ pub fn free(hub: &Path, shown: &[Part], now: u64) -> Result<(usize, u64), String
     let (mut n, mut bytes) = (0, 0);
     for p in picked {
         let Some((of, name)) = p.file.split_once("/blobs/") else { continue };
-        let Some(locks) = held(hub, of, name) else { continue };
+        let Some(locks) = held(hub, of, name, Instant::now() + MOMENT) else { continue };
         if look(hub, of, name).is_none_or(|now| now != *p) {
             continue;
         }
@@ -316,6 +335,34 @@ mod tests {
         assert!(free(&h.0, std::slice::from_ref(&shown), now()).is_err() && h.at("models--org--two/blobs/cccc.incomplete").is_file());
         drop(own);
         assert_eq!(free(&h.0, &[shown], now()).unwrap().0, 1);
+    }
+
+    /// A lock that somebody has for a moment is no download that runs. And a look at one that is written to does not wait for its lock.
+    #[test]
+    fn a_lock_held_for_a_moment_is_waited_for() {
+        let h = hub();
+        let at = h.at("models--org--two/blobs/cccc.incomplete");
+        let two = |most| scan_within(&h.0, now(), most).into_iter().find(|p| p.model == "org/two").unwrap().busy;
+        let ((has, had), (go, told)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || {
+            let own = std::fs::OpenOptions::new().read(true).write(true).open(at).unwrap();
+            own.lock().unwrap();
+            has.send(()).unwrap();
+            told.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        had.recv().unwrap();
+        // (a long wait, so that a slow computer changes nothing; with none it is taken for one that runs)
+        assert!(two(Duration::ZERO));
+        go.send(()).unwrap();
+        assert!(!two(Duration::from_secs(60)));
+        other.join().unwrap();
+        // (the one that is written to, its lock held throughout)
+        let own = std::fs::OpenOptions::new().read(true).write(true).open(h.at("models--org--three/blobs/dddd.incomplete")).unwrap();
+        own.lock().unwrap();
+        let began = Instant::now();
+        assert!(scan_within(&h.0, now(), Duration::from_secs(60)).iter().find(|p| p.model == "org/three").unwrap().busy);
+        assert!(began.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
