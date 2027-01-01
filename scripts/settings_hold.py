@@ -104,8 +104,9 @@ NOT_SEEN = {
 class Computer:
     """A computer with one model in its Hub cache, and a service of Glyd's on it."""
 
-    def __init__(self, glyd, files, ready_made, agent, settings="", key=None):
-        self.glyd, self.agent, self.saved, self.key = glyd, agent, False, key
+    def __init__(self, glyd, files, ready_made, agent, settings="", key=None, first=False):
+        # (`first`: the settings are somebody's that Glyd Code sees for the first time, which it asks about)
+        self.glyd, self.agent, self.saved, self.key, self.first = glyd, agent, False, key, first
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="glyd-settings-hold-"))
         self.name = f"{RELEASE}:{LEVEL}" if ready_made else RELEASE
         repo = self.home / "hf" / "hub" / ("models--" + (READY_MADE if ready_made else RELEASE).replace("/", "--"))
@@ -150,7 +151,7 @@ class Computer:
             program.chmod(0o755)
             env, words = {**self.env, "GLYD_CODE_PROGRAM": str(program)}, [self.glyd, "code", self.name]
             # (its window keeps the settings file as it knows it: what was saved beside it here is another program's change, which it asks about at its next start)
-            asked = [("--see", "[keep/back]"), ("--type", "keep\\r")] if self.saved else []
+            asked = [("--see", "[keep/quit]" if self.first else "[keep/back]"), ("--type", "keep\\r")] if self.saved or self.first else []
             self.window = threading.Thread(target=lambda: self.log.write(as_a_person.run(words, asked, size="200x40", seconds=600, env=env)[1]), daemon=True)
             self.window.start()
         else:
@@ -383,6 +384,43 @@ def every_row(glyd, model, agent, check):
         one.gone()
 
 
+# What no screen takes here any more, or what was right when it was saved: written into the file as an earlier Glyd, or a computer that had more, would have left it there
+REFUSED = {
+    "exact_replies": "true",
+    "chat_template": '"/no/such/template.jinja"',
+    "devices": '"7"',
+    "host_memory": "100000",
+    "context": "99999999",
+    "kv_file_dir": '"/no/such/folder"',
+    "model_folders": '["/no/such/models"]',
+    "default_model": '"no/such"',
+    "ollama_port": "1",
+}
+
+
+def whatever_is_saved(glyd, model, check):
+    """Glyd Code opens with whatever stands in the settings file, each alone and all together, and says what it leaves out."""
+    for keys in [[k] for k in REFUSED] + [list(REFUSED)]:
+        what = "all of them together" if len(keys) > 1 else f"{keys[0]} = {REFUSED[keys[0]]}"
+        text = "[global]\n" + "".join(f"{k} = {REFUSED[k]}\n" for k in keys)
+        try:
+            one = Computer(glyd, model, False, True, text, first=True)
+        except SystemExit as why:
+            check(f"glyd code opens with a saved {what}", [str(why)[-1500:]])
+            continue
+        try:
+            code, answer = one.ask("POST", "/v1/chat/completions", {"model": one.name, "messages": [{"role": "user", "content": "a"}], "max_tokens": 1})
+            words = " ".join(one.words())
+            one.end()
+            said = as_a_person.plain((one.home / "log").read_bytes())
+            # (a server that runs without one of them says so to the person, by the name that the screen has)
+            flags = {k: f"--{k.replace('_', '-')}" for k in ("exact_replies", "chat_template", "devices", "host_memory")}
+            silent = [k for k in keys if k in flags and flags[k] not in words and f"({k} in your settings) isn't in use" not in re.sub(r"\s+", " ", said)]
+            check(f"glyd code opens with a saved {what}", ([] if code == 200 else [str(answer)]) + [f"{k} is left out, and nothing says so: {said[-1200:]}" for k in silent])
+        finally:
+            shutil.rmtree(one.home, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("glyd")
@@ -461,6 +499,8 @@ def main():
         one.gone()
     for agent in (False, True) if os.name != "nt" else (False,):
         every_row(glyd, a.model, agent, check)
+    if os.name != "nt":
+        whatever_is_saved(glyd, a.model, check)
     print(f"{len(failed)} failed")
     return 1 if failed else 0
 

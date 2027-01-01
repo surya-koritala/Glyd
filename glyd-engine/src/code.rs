@@ -687,6 +687,8 @@ struct Up {
     thinks: Option<Thinks>,
     /// The bytes of memory its engine holds.
     held: u64,
+    /// The saved settings that it runs without, each in a line with why (`service::LeftOut`).
+    left_out: Vec<String>,
 }
 
 /// What `v` (`GET /v1/glyd/info`) says of the model's thinking. None: a server that says nothing of it (an older Glyd's), or a model with no template.
@@ -712,6 +714,7 @@ fn up_of(port: u16, name: &str, v: &Value) -> Option<Up> {
         tools: has(&v["capabilities"], "tools"),
         thinks: thinks_of(v),
         held: v["memory"]["engine_bytes"].as_u64().unwrap_or(0),
+        left_out: Vec::new(),
     })
 }
 
@@ -950,7 +953,7 @@ fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop
 fn quietly_loaded(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
     let (a, body) = (asker.clone(), json!({"model": name, "window": true}).to_string());
     let got = unless_stopped(move || a.ask(Role::Service, port, "/v1/glyd/load", Some(&body), LOAD))?;
-    got.map_err(|why| {
+    let answer = got.map_err(|why| {
         let said = in_its_own_words(&why);
         if service::for_memory(&why) {
             Stop::Room(said, 1)
@@ -958,9 +961,10 @@ fn quietly_loaded(asker: &Asker, port: u16, name: &str) -> Result<Up, Stop> {
             Stop::Why(said)
         }
     })?;
+    let left_out = answer["left_out"].as_array().into_iter().flatten().filter_map(|l| Some(l.as_str()?.to_string())).collect();
     let info = asker.ask(Role::Service, port, &format!("/v1/glyd/info?model={}", in_a_query(name)), None, ANSWER)?;
     match up_of(port, name, &info) {
-        Some(up) if up.tools => Ok(up),
+        Some(up) if up.tools => Ok(Up { left_out, ..up }),
         Some(up) => Err(Stop::Why(no_tools(&up.name))),
         None => Err(Stop::Why(format!("the background service on port {port} does not say {name}'s context window"))),
     }
@@ -1520,6 +1524,30 @@ fn shown_of(log: &str) -> Vec<String> {
     log.lines().filter_map(|l| l.strip_prefix(SHOWN)).map(str::to_string).collect()
 }
 
+/// A model's server that was started without one saved setting.
+struct Without {
+    inner: Box<dyn service::Handle>,
+    left: service::LeftOut,
+}
+
+impl service::Handle for Without {
+    fn port(&self) -> u16 {
+        self.inner.port()
+    }
+
+    fn alive(&mut self) -> bool {
+        self.inner.alive()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop()
+    }
+
+    fn left_out(&self) -> Vec<service::LeftOut> {
+        std::iter::once(self.left.clone()).chain(self.inner.left_out()).collect()
+    }
+}
+
 impl service::Launcher for ForAgent {
     fn plan(&self, spec: &service::Spec, room: u64) -> Option<service::Need> {
         let (given, need) = self.planned(spec, Some(room));
@@ -1535,7 +1563,17 @@ impl service::Launcher for ForAgent {
         if let Some(pace) = given.experts {
             eprintln!("{SHOWN}{}", says_where(&spec.arg, pace));
         }
-        self.by(given, own_word().as_deref()).start(&self.with(spec, given))
+        // (a saved setting that its server refuses does not keep a person from their work: it is left out, and they are told. There is an end to it: each time there is one less)
+        let why = match self.by(given, own_word().as_deref()).start(&self.with(spec, given)) {
+            Ok(h) => return Ok(h),
+            Err(why) => why,
+        };
+        let Some(saved) = service::refused_by(&why, &spec.own).cloned() else { return Err(why) };
+        let left = service::LeftOut { why: in_its_own_words(&why), saved };
+        eprintln!("glyd service: {}: {}", spec.arg, left.words());
+        let mut less = spec.clone();
+        less.own.flags.retain(|(f, _)| *f != left.saved.flag);
+        Ok(Box::new(Without { inner: self.start(&less)?, left }))
     }
 
     fn says(&self, spec: &service::Spec, room: Option<u64>) -> Option<Value> {
@@ -2541,7 +2579,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         Ok(env)
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
-    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0 };
+    let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0, left_out: Vec::new() };
     takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
 
     let asker = Asker { secret: service::ensure_secret()?, key: key.and_then(|k| std::env::var(k).ok()) };
@@ -2595,6 +2633,7 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         _ => Vec::new(),
     };
     note(start_line(agent.name(), &up));
+    up.left_out.iter().for_each(|l| note(l.clone()));
     let keep = model.as_ref().unwrap_or(&Model::Name(up.name.clone())).to_keep(own.is_some(), &up.name);
     if let Some(m) = keep {
         Whose::Agent.remember(&m);
@@ -3294,7 +3333,17 @@ mod tests {
 
     #[test]
     fn the_first_line_says_which_model_answers_where_and_with_what_window() {
-        let mut up = Up { port: 1, name: NAME.into(), level: Some("wren".into()), window: 65_536, images: false, tools: true, thinks: None, held: 0 };
+        let mut up = Up {
+            port: 1,
+            name: NAME.into(),
+            level: Some("wren".into()),
+            window: 65_536,
+            images: false,
+            tools: true,
+            thinks: None,
+            held: 0,
+            left_out: Vec::new(),
+        };
         assert_eq!(start_line("OpenCode", &up), "OpenCode works on org/model at the wren level, which runs on this computer, with a context of 65536 tokens");
         up.window = 16_384;
         assert!(start_line("OpenCode", &up).contains("16384 tokens. That is tight"), "{}", start_line("OpenCode", &up));
@@ -3466,6 +3515,7 @@ mod tests {
             tools,
             thinks: None,
             held,
+            left_out: Vec::new(),
         };
         let why = "org/new does not fit this GPU: it needs about 14.2 GiB";
         let held = || vec![(Role::Service, up("org/small", 2_000_000_000, true)), (Role::Serve, up(NAME, 13_400_000_000, true))];
@@ -3579,7 +3629,8 @@ mod tests {
                 images: true,
                 tools: true,
                 thinks: None,
-                held: 13_400_000_000
+                held: 13_400_000_000,
+                left_out: Vec::new(),
             })
         );
         assert!(notes.contains(&format!("port {theirs}")) && notes.contains("run its own as you") && notes.contains("glyd connect opencode"), "{notes}");

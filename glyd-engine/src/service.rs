@@ -871,11 +871,58 @@ impl Spec {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Own {
     pub flags: Vec<(String, Option<String>)>,
+    /// Those of the flags that the settings file gives: somebody saved them once, and did not ask for them with this start.
+    pub saved: Vec<Saved>,
+    /// What the file gives besides, and is left out because a model's server would not start with it (`Models::leave_out`).
+    pub left: Vec<LeftOut>,
     pub keep_alive: Option<Option<Duration>>,
     pub pin: bool,
     /// The servers of the model the service runs (`replicas` in its section; #257): 0 or 1, one. Each is a server of its own on its own GPUs
     /// (`replica_of`), and a request goes to the one with the fewest requests in flight (`Pool::replica_for`).
     pub replicas: usize,
+}
+
+/// A setting as the settings file has it: the flag, the section (`[global]`, `[model."NAME"]`) and the value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    pub flag: String,
+    pub at: String,
+    pub value: crate::config::Val,
+}
+
+/// A saved setting that a model is started without, and why: a model's server refused to start with it. Glyd Code opens all the same (`code::ForAgent`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LeftOut {
+    pub saved: Saved,
+    pub why: String,
+}
+
+impl LeftOut {
+    /// It for the person, by its name on the settings screen.
+    pub(crate) fn words(&self) -> String {
+        let key = self.saved.flag.replace('-', "_");
+        let why = self.why.lines().next().unwrap_or_default().trim_start_matches("glyd: ").trim_end_matches('.');
+        format!("{} ({key} in your settings) isn't in use: {why}", settings::title_of(&key).unwrap_or("A setting"))
+    }
+}
+
+/// Of the saved settings in `own`, the one that the refusal `why` of a model's server names first. None: it names none of them, or the memory is short, which a shorter chat helps
+/// (`STEP_DOWNS`).
+pub(crate) fn refused_by<'o>(why: &str, own: &'o Own) -> Option<&'o Saved> {
+    if for_memory(why) {
+        return None;
+    }
+    let named = |flag: &str| {
+        let f = crate::cmdtable::flag(flag);
+        let names = std::iter::once(flag).chain(f.into_iter().flat_map(|f| f.also.iter().copied()));
+        names
+            .filter_map(|n| {
+                let word = format!("--{n}");
+                why.match_indices(&word).map(|(at, _)| at).find(|at| !why[at + word.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-'))
+            })
+            .min()
+    };
+    own.saved.iter().filter(|s| own.flags.iter().any(|(f, _)| *f == s.flag)).filter_map(|s| Some((named(&s.flag)?, s))).min_by_key(|x| x.0).map(|x| x.1)
 }
 
 /// The files of 1 MiB or more in `dir`, links followed, each once, with its bytes: a model's weight files.
@@ -982,6 +1029,8 @@ pub struct Models {
     pub usual_max: usize,
     /// The flags of every model's server that a flag or an environment variable of the service set.
     pub fixed: Vec<(String, Option<String>)>,
+    /// What the file gives and no model is started with, for as long as it stands there as it is (`leave_out`).
+    pub left: Vec<LeftOut>,
     /// Whether a flag or the environment set the service's keep-alive (it then holds for every model, over a section's).
     pub keep_alive_fixed: bool,
     /// Where the variants are (`variant::dir`; none: a test's service with no variants).
@@ -1096,6 +1145,10 @@ impl Models {
     /// What every model's section of the file would be refused for when its server starts, found at the service's start: a chat template file that does not parse
     /// or render (with its line), a default for the template or the sampling that is not one, a keep-alive that is no time. Err: the section, and why.
     pub fn check(&self, ident: crate::config::Ident) -> Result<(), String> {
+        if self.agent {
+            let a = Args { pos: vec!["serve".to_string()], flags: self.own("", ident).flags };
+            crate::cli::template_check(&a).map_err(|r| r.what)?;
+        }
         for section in &self.file.models {
             let label = format!("[model.{}]", serde_json::Value::from(section.name.as_str()));
             let own = self.own(&section.name, ident);
@@ -1108,6 +1161,26 @@ impl Models {
         Ok(())
     }
 
+    /// Glyd Code's own service starts whatever was saved: a setting that no server of a model would start with (a template whose file is gone) is left out, each found by itself. What a
+    /// flag or a variable of this start gives is not: that one is refused, as `check` does.
+    pub fn leave_out(&mut self, ident: crate::config::Ident) {
+        let why = |m: &Models, name: &str| {
+            let a = Args { pos: vec!["serve".to_string(), name.to_string()], flags: m.own(name, ident).flags };
+            crate::cli::template_check(&a).err().map(|r| r.what)
+        };
+        for name in std::iter::once(String::new()).chain(self.file.models.iter().map(|s| s.name.clone()).collect::<Vec<_>>()) {
+            while let Some(now) = why(self, &name) {
+                let without = self.own(&name, ident).saved.into_iter().find_map(|saved| {
+                    let mut m = self.clone();
+                    m.left.push(LeftOut { saved, why: now.clone() });
+                    (why(&m, &name).as_ref() != Some(&now)).then_some(m.left)
+                });
+                let Some(left) = without else { break };
+                self.left = left;
+            }
+        }
+    }
+
     /// What `model` (as a request names it) has of its own: each of its server's flags from the service's command line or environment, else from its section of
     /// the file, else from `[global]`; its keep-alive from its section, unless the service's was set by a flag or the environment; `pin` from its section.
     pub fn own(&self, model: &str, ident: crate::config::Ident) -> Own {
@@ -1117,7 +1190,13 @@ impl Models {
         for f in worker_table() {
             if let Some((_, v)) = self.fixed.iter().find(|(n, _)| n == f.name) {
                 own.flags.push((f.name.to_string(), v.clone()));
-            } else if let Some((Some(v), _)) = self.file.value(f, Some(model), ident) {
+            } else if let Some((Some(v), at)) = self.file.value(f, Some(model), ident) {
+                let saved = Saved { flag: f.name.to_string(), at, value: Some(v.clone()) };
+                if let Some(left) = self.left.iter().find(|l| l.saved == saved) {
+                    own.left.push(left.clone());
+                    continue;
+                }
+                own.saved.push(saved);
                 own.flags.push((f.name.to_string(), if f.value.is_empty() { None } else { Some(v) }));
             }
         }
@@ -1189,6 +1268,10 @@ pub trait Handle: Send {
     fn alive(&mut self) -> bool;
     /// Ends the program (its memory is the GPU's again when it has).
     fn stop(&mut self);
+    /// The saved settings that it was started without, because it would not start with them.
+    fn left_out(&self) -> Vec<LeftOut> {
+        Vec::new()
+    }
 }
 
 /// How a model is loaded: the real one starts `glyd serve`; a test's starts a stand-in. (Not a `runtime::Backend`, which is a vendor's layer kinds: docs/design/runtime.md, decision 1.)
@@ -2529,6 +2612,13 @@ impl Pool {
     }
 
     /// Whether the model with this key is loaded now.
+    /// The saved settings that the loaded model `key` runs without (`LeftOut`).
+    pub(crate) fn left_out(&self, key: &str) -> Vec<LeftOut> {
+        let st = self.lock();
+        let found = st.entries.iter().find(|e| e.spec.arg == key || model_key(&e.spec.arg) == key);
+        found.map(|e| e.spec.own.left.iter().cloned().chain(e.handle.left_out()).collect()).unwrap_or_default()
+    }
+
     pub fn is_loaded(&self, key: &str) -> bool {
         // (a model with replicas is loaded where one of them is)
         self.lock().entries.iter().any(|e| e.spec.arg == key || model_key(&e.spec.arg) == key)
@@ -4380,8 +4470,8 @@ impl Server {
                 match self.lease(&spec, Some(true), window) {
                     Ok(lease) => {
                         self.pool.release_with(lease, keep);
-                        let body =
-                            serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64(), "slept": slept});
+                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64(), "slept": slept,
+                                "left_out": self.pool.left_out(&spec.arg).iter().map(LeftOut::words).collect::<Vec<_>>()});
                         respond(&mut s, 200, "application/json", &body.to_string());
                     }
                     Err((code, why)) => error(&mut s, code, &why),
@@ -5974,7 +6064,8 @@ pub fn run(a: &Args) -> i32 {
     };
     let scheme = if tls { "https" } else { "http" };
     // (what every model's server would refuse at its start is refused here, once: a chat template file that does not parse, a default for it that is not one)
-    if let Err(r) = crate::cli::template_check(a) {
+    // (Glyd Code's own service leaves out what was saved and is refused: `leave_out`, below)
+    if let Err(r) = crate::cli::template_check(a).or_else(|r| if for_agent { Ok(()) } else { Err(r) }) {
         eprintln!("glyd service: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
         return 1;
     }
@@ -5984,6 +6075,8 @@ pub fn run(a: &Args) -> i32 {
     models.usual_max = usual_max;
     if for_agent {
         models.for_an_agent();
+        models.leave_out(&crate::config::ident);
+        models.left.iter().for_each(|l| eprintln!("glyd service: {}", l.words()));
     }
     if let Err(why) = models.check(&crate::config::ident) {
         eprintln!("glyd service: {why}");
@@ -8185,7 +8278,9 @@ pub(crate) mod tests {
             (y.flags.clone(), y.keep_alive, y.pin),
             (vec![("context".to_string(), Some("8192".to_string())), ("no-think".to_string(), None)], Some(Some(Duration::ZERO)), false)
         );
-        assert_eq!(models.own("a/z", &id), Own { flags: y.flags, ..Own::default() });
+        let z = models.own("a/z", &id);
+        assert_eq!((&z.flags, z.keep_alive, z.pin, z.replicas, z.left.len()), (&y.flags, None, false, 0, 0));
+        assert!(z.saved.iter().all(|s| s.at == "[global]") && z.saved.len() == z.flags.len(), "{:?}", z.saved);
         // the service's own flag, or its variable, goes over the file for every model
         let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true, ..Models::default() };
         let x = fixed.own("a/x:wren", &id);

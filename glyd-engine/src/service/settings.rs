@@ -352,6 +352,11 @@ const NOT_SHOWN: &[(&str, &str)] = &[
     ("yes", "answers the questions of a command"),
 ];
 
+/// The name on the screen of the setting `key`.
+pub(super) fn title_of(key: &str) -> Option<&'static str> {
+    ROWS.iter().find(|r| r.key == key).map(|r| r.title)
+}
+
 impl Row {
     const fn own(self) -> Row {
         Row { own: true, ..self }
@@ -799,6 +804,7 @@ impl Server {
         let level = info.as_ref().and_then(|i| i["level"]["effective"].as_str().map(str::to_string));
         let packed = spec.as_ref().and_then(|s| self.packed(s));
         let packs = spec.as_ref().is_some_and(|s| flag_of(s, "kv") == Some("lossless"));
+        let left = spec.as_ref().map(|s| s.own.left.iter().cloned().chain(self.pool.left_out(&s.arg)).collect::<Vec<_>>()).unwrap_or_default();
         let row = |r: &'static Row| {
             let kind = r.kind()?;
             let (value, from) = stands(&models, &whose, r, spec.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
@@ -849,7 +855,11 @@ impl Server {
             };
             let own = matches!(&from, Origin::File(Some(_)) | Origin::Pinned) || from == Origin::File(None) && !r.own;
             let words = r.words_of();
+            // (a saved one that the model's server would not start with)
+            let unused =
+                left.iter().find(|l| r.flag().is_some_and(|f| f.name == l.saved.flag)).map(|l| l.why.lines().next().unwrap_or_default().trim_end_matches('.'));
             let text = match packed.as_ref().filter(|_| r.key == "kv") {
+                _ if unused.is_some() => format!("{} It isn't in use right now: {}.", r.text, unused.unwrap_or_default()),
                 Some(Ok(saves)) => format!("{} {saves}", r.text),
                 Some(Err(why)) if packs => format!("{} It has no effect right now: {why}.", r.text),
                 _ => r.text.to_string(),
@@ -1029,7 +1039,11 @@ impl Server {
             .ok_or_else(|| No { code: 404, why: "This setting can't be changed here. Use glyd config set instead.".into(), nearest: None })?;
         let models = self.models();
         if !works_in(row, models.agent) {
-            return Err(No { code: 409, why: format!("{} is a setting of Glyd's background service. It does nothing in Glyd Code itself.", row.title), nearest: None });
+            return Err(No {
+                code: 409,
+                why: format!("{} is a setting of Glyd's background service. It does nothing in Glyd Code itself.", row.title),
+                nearest: None,
+            });
         }
         let old = self.spec_named(&models, name)?;
         let whose = models.whose(name, &self.manifest);
@@ -1186,7 +1200,8 @@ impl Server {
     fn load_again(&self, v: &Value) -> Result<Value, No> {
         let spec = self.spec_now(&self.models(), v["model"].as_str().unwrap_or(""))?;
         self.pool.release(self.pool.acquire(&spec)?);
-        Ok(json!({"object": "glyd.settings.loaded", "words": format!("{} is loaded.", spec.name)}))
+        let left: Vec<String> = self.pool.left_out(&spec.arg).iter().map(|l| format!(" {}.", l.words())).collect();
+        Ok(json!({"object": "glyd.settings.loaded", "words": format!("{} is loaded.{}", spec.name, left.concat())}))
     }
 
     /// That the settings file is as the screen's window knows it: its text, and whether that window holds the file (`known`).
@@ -1935,6 +1950,49 @@ mod tests {
         assert_eq!(more, ["allow_remote_manage", "load_on_startup", "port", "tls_cert", "tls_client_auth", "tls_client_ca", "tls_key"]);
         let (code, why) = ask(addr, json!({"do": "save", "model": "", "part": "network", "key": "port", "value": "12000"}));
         assert!(code == 409 && why.to_string().contains("background service"), "{why}");
+    }
+
+    /// Whatever a person saved, Glyd Code opens: a setting that a model's server would not start with is left out, by itself, and named with the reason, and stands on the screen as it
+    /// was saved. One that was asked for with this start is refused as ever, and so is a new one that no server would start with.
+    #[test]
+    fn a_saved_setting_that_is_refused_is_left_out_and_said() {
+        let text = "[global]\nchat_template = \"/no/such.jinja\"\ntop_p = 0.9\nexact_replies = true\n\n[model.\"a/x\"]\nchat_template = \"/nor/this.jinja\"\nusers = 3\n";
+        let kept = Kept::new(text);
+        let mut models = kept.models();
+        assert!(models.check(&ident).is_err(), "the background service names it and stops");
+        models.for_an_agent();
+        models.leave_out(&ident);
+        assert_eq!(models.check(&ident), Ok(()));
+        let left = |m: &Models| m.left.iter().map(|l| (l.saved.flag.clone(), l.saved.at.clone())).collect::<Vec<_>>();
+        assert_eq!(left(&models), [("chat-template".to_string(), "[global]".to_string()), ("chat-template".to_string(), "[model.\"a/x\"]".to_string())]);
+        let own = models.own("a/x", &ident);
+        let has = |own: &Own| own.flags.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>();
+        assert!(!has(&own).contains(&"chat-template".into()) && has(&own).contains(&"top-p".into()) && has(&own).contains(&"users".into()), "{own:?}");
+        assert!(own.left[0].words().starts_with("Chat template (chat_template in your settings) isn't in use: "), "{}", own.left[0].words());
+        // (given with this start, by a flag or a variable, it is refused)
+        let mut asked = Models { fixed: vec![("chat-template".into(), Some("/no/such.jinja".into()))], ..kept.models() };
+        asked.for_an_agent();
+        asked.leave_out(&ident);
+        assert!(asked.check(&ident).is_err() && asked.own("a/x", &ident).saved.iter().all(|s| s.flag != "chat-template"));
+        // what a model's server says when it is started: the saved one that it names is the one, and where the memory is short none is
+        for (why, flag) in [
+            ("glyd: exact replies (--exact-replies) are not held on the CPU backend: nothing there checks it", Some("exact-replies")),
+            ("glyd: --top-p 0.9: with --exact-replies it is another", Some("top-p")),
+            ("glyd: --top-p-of-another: not a flag", None),
+            ("glyd: larger does not fit this computer's memory; --users 3", None),
+            ("glyd: the files are damaged", None),
+        ] {
+            assert_eq!(refused_by(why, &own).map(|s| s.flag.as_str()), flag, "{why}");
+        }
+        // the screen has it as it was saved, and says that it is not in use; another setting can be changed beside it, and a new one that no server takes is refused
+        let (addr, _sv) = live_with(&Fakes::new(), None, None, true, models);
+        let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
+        let r = row(&shown, "answers", "chat_template");
+        assert!(r["text"].as_str().unwrap().contains("It isn't in use right now: ") && r["value"] == "/nor/this.jinja", "{r}");
+        assert_eq!(ask(addr, json!({"do": "save", "model": "a/x", "part": "answers", "key": "top_p", "value": "0.8"})).0, 200);
+        let (code, why) = ask(addr, json!({"do": "save", "model": "a/x", "part": "answers", "key": "chat_template", "value": "/a/third.jinja"}));
+        assert!(code != 200 && kept.text().contains("/nor/this.jinja"), "{why}");
+        assert_eq!(ask(addr, json!({"do": "save", "model": "a/x", "part": "answers", "key": "chat_template", "value": null})).0, 200);
     }
 
     /// Every setting of `glyd serve` that stands in `[global]` is a model's server's, which the service then starts with it, or one that the service takes itself; and both ways that
