@@ -271,15 +271,18 @@ exports.add = (ctx, current, moved, plain) => {
     // The models that are not here: the list as Glyd finds them, and the one that is on its way.
     let offered = null;
     let looking = false;
+    // (the model whose download is waited for: once it is here the person is asked whether to use it. `pulls`: how many were asked for, by which an answer that is older is told)
+    let waited = null;
+    let pulls = 0;
     async function offers() {
         if (looking) {
             return;
         }
         looking = true;
-        let waited = null;
         // (how much of a stopped download is kept is known some seconds after)
         let settles = 20;
         while (!ended) {
+            const at = pulls;
             const answer = await ask("more", {});
             const said = answer.said || { models: [], why: answer.trouble };
             if (JSON.stringify(said) !== JSON.stringify(offered)) {
@@ -289,12 +292,13 @@ exports.add = (ctx, current, moved, plain) => {
             const one = said.download;
             if (one != null && one.state === "running") {
                 waited = one.model;
-            } else if (waited != null) {
-                if (one != null && one.model === waited && one.state === "done") {
-                    task.spawn(holds);
-                    task.spawn(() => use(waited));
-                }
+            } else if (waited != null && at === pulls) {
+                const model = waited;
                 waited = null;
+                if (one != null && one.model === model && one.state === "done") {
+                    task.spawn(holds);
+                    task.spawn(() => use(model));
+                }
             }
             const settled = one == null || one.state !== "stopped" || one.kept != null || settles-- <= 0;
             if (!said.looking && waited == null && settled) {
@@ -313,6 +317,10 @@ exports.add = (ctx, current, moved, plain) => {
         const answer = await ask("pull", { model: one.id });
         if (answer.trouble) {
             await Dialog.AlertAsync({ title: one.title || one.id, body: answer.trouble });
+        } else {
+            // (the last piece may come before anybody has seen it run)
+            waited = one.id;
+            pulls++;
         }
         task.spawn(offers);
     }
