@@ -9,7 +9,7 @@ sum=BUN_${target//-/_}
 sum=${!sum:?no Bun for $target}
 archive=bun-${target/arm64/aarch64}
 mkdir -p "$folder"
-curl -fsSL --retry 3 -o "$folder/$archive.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN/$archive.zip"
+curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$folder/$archive.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN/$archive.zip"
 got=$(if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi < "$folder/$archive.zip" | cut -d' ' -f1)
 [ "$got" = "$sum" ] || { rm -f "$folder/$archive.zip"; echo "bun.sh: $archive.zip has the sha256 $got, not $sum" >&2; exit 1; }
 if command -v unzip > /dev/null; then

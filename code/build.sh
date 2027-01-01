@@ -24,6 +24,10 @@ case $target in
   *) echo "glyd code: no target $target" >&2; exit 2 ;;
 esac
 [ -n "$version" ] || { echo "glyd code: no version in Cargo.toml" >&2; exit 1; }
+# (source.sh fetches this too, with fewer tries where the network breaks off: a change of it is another key for the page, which would be built anew)
+mkdir -p "$work"
+archive=$work/source-$COMMIT.tar.gz
+[ -f "$archive" ] || { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$archive.part" "https://codeload.github.com/anomalyco/opencode/tar.gz/$COMMIT" && mv "$archive.part" "$archive"; }
 . "$here/source.sh"
 # (the page is built apart and kept: page.sh)
 key=$(bash "$here/page.sh" key)
@@ -59,7 +63,7 @@ cp "$root/LICENSE" "$out/LICENSE" # (Glyd's: the patches and files of this folde
 cp "$root/NOTICE" "$out/NOTICE"   # (Glyd's credits, which name OpenCode)
 cp "$src/LICENSE" "$out/LICENSE-OpenCode"
 licence=$work/bun-licence-$BUN.md
-[ -f "$licence" ] || { curl -fsSL --retry 3 -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
+[ -f "$licence" ] || { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
 [ "$(sum < "$licence")" = "$BUN_LICENCE_SUM" ] || { rm -f "$licence"; stop "the licence of Bun $BUN is another than the one read"; }
 BUN_LICENCE=$licence "$bun" "$here/licences.ts" "$src" "$dist/inputs.json" "$out/LICENSES.txt" "$work/colours/licences.json" "$work/page/licences.json"
 if [ "$target" = windows-x64 ]; then
