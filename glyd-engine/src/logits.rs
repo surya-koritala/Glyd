@@ -13513,7 +13513,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         // (a scope of this check's own: what is named here stays in the pools, and the conversations below, in the scope of requests with no salt, are not to find it)
         let root = crate::kv::block_root(0x6b65_6570_6368_6563);
         let both: Vec<u32> = [&p[..], &g[..]].concat();
-        let keys = crate::kv::block_names(root, &both);
+        let keys = crate::kv::block_names(root, &both, &[]);
         // a prompt and steps, its blocks named, and the slot emptied: three blocks of it found
         fill(s, 0, &p, chunk, false)?;
         steps(s, 0, p.len(), &g)?;
@@ -13542,7 +13542,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         // a long sequence, named as it grows: a start of six chunks is found though the sequence no longer holds all a step there reads (its sliding layers gave blocks
         // back as it grew: they wait by their names); and the sequence is unharmed
         if all + alt.len() < s.window() {
-            let keys = crate::kv::block_names(root, &long);
+            let keys = crate::kv::block_names(root, &long, &[]);
             // (a recurrent model's start is found at a boundary)
             let at = (6 * chunk).next_multiple_of(every.max(1));
             fill_named(s, 0, &long, chunk, &keys)?;
@@ -13885,7 +13885,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         // very place it left, where the pool of states, kept by name and block, still lists what it held.
         let q = toks(p.len(), 5);
         let q2: Vec<u32> = [&q[..], &toks(32, 6)[..]].concat();
-        let names = crate::kv::block_names(crate::kv::block_root(9), &q);
+        let names = crate::kv::block_names(crate::kv::block_root(9), &q, &[]);
         let end = names.len() - 1;
         // (the second turn in slot 0 from the end of the first, and twelve tokens of its own choice, with each row's lead and the hash of its logits' bits: a random
         // model may choose the same tokens from states that are wrong, and its rows are other rows; the slot emptied)
@@ -14007,7 +14007,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
         // (first asked twice with the copy back made to fail, before the bytes are copied and after: the request ends with the error, as a server ends it, and no
         // block the copy took is found by the name it was for, or the turn asked again would go on from another conversation's keys and values)
-        let names = crate::kv::block_names(crate::kv::block_root(7), &p2);
+        let names = crate::kv::block_names(crate::kv::block_root(7), &p2, &[]);
         for at in [crate::dynamic::Fault::BeforeCopy, crate::dynamic::Fault::AfterCopy] {
             let before = sched.held_by_name(&names);
             crate::dynamic::fail_copy_back(at);

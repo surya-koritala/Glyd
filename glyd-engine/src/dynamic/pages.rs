@@ -2103,7 +2103,7 @@ mod tests {
     /// The names of the full blocks of `n` tokens of a stream: stream `a` to `fork`, stream `b` after.
     fn names(a: u32, b: u32, fork: usize, n: usize) -> Vec<u128> {
         let toks: Vec<u32> = (0..n).map(|i| (if i < fork { a } else { b }) * 100_003 + i as u32).collect();
-        crate::kv::block_names(crate::kv::block_root(0), &toks)
+        crate::kv::block_names(crate::kv::block_root(0), &toks, &[])
     }
 
     /// A sequence's full blocks are found by name after it has grown far past them, and after it has ended: every block of a full group, a sliding group's window behind

@@ -444,6 +444,43 @@ fn caller_secret() -> Option<String> {
     account_secret()
 }
 
+/// The header by which the door of Glyd Code (`Way`) puts a request into the cache scope of this account's Glyd Code: what it leaves in the cache is found by that alone, and its usage says how much of
+/// it was found, which a request with no scope is not told (`server::told`). The body goes on as the program sent it.
+pub(crate) const SCOPE_HEADER: &str = "X-Glyd-Scope";
+
+/// The longest `SCOPE_HEADER` value that is read: a scope, a time and a MAC fit in well under it.
+const SCOPE_MOST: usize = 256;
+
+/// The cache scope of this account's Glyd Code, made of its secret for that alone.
+fn code_scope(secret: &str) -> [u8; 32] {
+    hmac_sha256(secret.as_bytes(), b"glyd-code-scope")
+}
+
+/// The value of `SCOPE_HEADER` that puts one request to the server on `port` into `scope`: the scope, the time, and the MAC of this account's secret (under a key of its own) over both, the port, the
+/// method, the path as it is sent and the length of the body.
+pub(crate) fn scope_value(secret: &str, port: u16, method: &str, path: &str, len: usize, scope: &[u8; 32], ts: u64) -> String {
+    let (derived, scope) = (hmac_sha256(secret.as_bytes(), b"glyd-scope-key"), hex(scope));
+    let mac = hmac_sha256(&derived, format!("glyd-scope\0{port}\0{method}\0{path}\0{len}\0{scope}\0{ts}").as_bytes());
+    format!("{scope}.{ts}.{}", hex(&mac))
+}
+
+/// The scope that a request to the server on `port` was put into by its line `value` (`scope_value`), where that was signed within a minute for this port, method, path and length. `len`: the length
+/// that its head says; None: it says none (a body in chunks). None otherwise: the request is as any other.
+pub(crate) fn scope_check(port: u16, method: &str, path: &str, len: Option<usize>, value: Option<&str>) -> Option<[u8; 32]> {
+    let value = value.filter(|v| v.len() <= SCOPE_MOST)?;
+    let mut parts = value.split('.');
+    let (said, ts) = (parts.next().filter(|s| s.len() == 64 && s.is_ascii())?, parts.next()?.parse::<u64>().ok()?);
+    if now_secs().abs_diff(ts) > 60 {
+        return None;
+    }
+    let mut scope = [0u8; 32];
+    for (i, b) in scope.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&said[2 * i..2 * i + 2], 16).ok()?;
+    }
+    let want = scope_value(&caller_secret()?, port, method, path, len?, &scope, ts);
+    (value.len() == want.len() && value.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0).then_some(scope)
+}
+
 /// The challenge in a `/health` request's query (`challenge=...`), where it has one of a sane length.
 fn challenge_of(query: &str) -> Option<&str> {
     query.split('&').find_map(|kv| kv.strip_prefix("challenge=")).filter(|c| !c.is_empty() && c.len() <= 128)
@@ -3029,11 +3066,19 @@ struct Request {
     path: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// The cache scope it was put into (`scope_check`).
+    scope: Option<[u8; 32]>,
 }
 
 impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    /// The header `name` where it came once; one that came twice is none.
+    fn once(&self, name: &str) -> Option<&str> {
+        let mut all = self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        all.next().filter(|_| all.next().is_none()).map(|(_, v)| v.as_str())
     }
 }
 
@@ -3092,7 +3137,7 @@ fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request,
         return Err((400, "not an HTTP request".into()));
     }
     let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
-    let mut req = Request { method, path, headers, body: Vec::new() };
+    let mut req = Request { method, path, headers, body: Vec::new(), scope: None };
     // (as the model's server reads it: `chunked`, once and alone, with no Content-Length beside it, in HTTP/1.1; what is passed on has a length)
     let codings: Vec<&str> = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")).map(|(_, v)| v.as_str()).collect();
     if !codings.is_empty()
@@ -3494,7 +3539,7 @@ fn not_served(path: &str) -> Option<&'static str> {
 
 /// The request with another body (a variant's defaults written into it).
 fn with_body(req: &Request, body: Vec<u8>) -> Request {
-    Request { method: req.method.clone(), path: req.path.clone(), headers: req.headers.clone(), body }
+    Request { method: req.method.clone(), path: req.path.clone(), headers: req.headers.clone(), body, scope: req.scope }
 }
 
 /// Why a request that manages the models is refused for where it comes from (`peer`, its address where it is known): an address that is not this computer's own,
@@ -4305,10 +4350,11 @@ impl Server {
     /// One request on `s`; `first`: it is the connection's first, after which a challenge's answer may keep the connection for one request more (#1295).
     fn handle_on(&self, mut s: Stream, first: bool) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
-        let req = match read_request(&mut s, &self.times) {
+        let mut req = match read_request(&mut s, &self.times) {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
         };
+        req.scope = scope_check(self.port, &req.method, &req.path, req.header("content-length").and_then(|n| n.parse().ok()), req.once(SCOPE_HEADER));
         // (the request's id: its answer carries it, and the model's server is given it)
         let id = answer_id(req.header("x-request-id"));
         ANSWERED.with(|a| a.set(None));
@@ -4688,8 +4734,15 @@ fn send_up(req: &Request, port: u16, caller: Option<&str>) -> Result<TcpStream, 
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
     let caller = caller.map_or(String::new(), |c| format!("{CALLER_HEADER}: {c}\r\n"));
-    write_on(&mut up, req, port, &format!("{}{caller}", id_line()), &["x-request-id"]).map_err(|_| "the model's program is not answering")?;
+    // (one that Glyd Code's door put into its scope is in it at the model's server too: signed again, for that port)
+    let scope = req.scope.zip(account_secret()).map_or(String::new(), |(scope, secret)| scope_line(&secret, req, port, &scope));
+    write_on(&mut up, req, port, &format!("{}{caller}{scope}", id_line()), &["x-request-id"]).map_err(|_| "the model's program is not answering")?;
     Ok(up)
+}
+
+/// The header line that puts `req`, as `write_on` sends it to the server on `port`, into `scope` (`scope_value`).
+fn scope_line(secret: &str, req: &Request, port: u16, scope: &[u8; 32]) -> String {
+    format!("{SCOPE_HEADER}: {}\r\n", scope_value(secret, port, &req.method, &unchallenged(&req.path), req.body.len(), scope, now_secs()))
 }
 
 /// `req` written on `up`, a connection to the server on `port` of this computer that has proved itself: `lines` are its first headers, and of the client's own
@@ -4699,9 +4752,11 @@ fn write_on(up: &mut TcpStream, req: &Request, port: u16, lines: &str, not: &[&s
     for (k, v) in &req.headers {
         let name = k.to_ascii_lowercase();
         // (the worker is on this computer's own address: it takes the service's checks as done; hop-by-hop headers and the length, which is set below, are not passed;
-        // nor a caller's line a client sent: the worker is told the caller by the service alone)
-        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect", "x-glyd-caller"]
+        // nor a caller's line or a scope's that a client sent: the worker is told both by this program alone)
+        let ours = [CALLER_HEADER, SCOPE_HEADER].iter().any(|h| name.eq_ignore_ascii_case(h));
+        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect"]
             .contains(&name.as_str())
+            || ours
             || not.contains(&name.as_str())
         {
             continue;
@@ -5381,6 +5436,7 @@ impl Towards {
             let auth = control_auth(&self.secret, port, "POST", &req.path, &String::from_utf8_lossy(&req.body), now_secs());
             lines.push_str(&format!("X-Glyd-Auth: {auth}\r\n"));
         }
+        lines.push_str(&scope_line(&self.secret, &req, port, &code_scope(&self.secret)));
         // (the background service holds the model for as long as this window is open)
         if matches!(self.role, Role::Service) {
             lines.push_str(&format!("{FROM_A_WINDOW}: 1\r\n"));
@@ -8153,10 +8209,15 @@ pub(crate) mod tests {
                             // (every caller's line it was given: the service's own alone)
                             let callers: Vec<&str> = r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(CALLER_HEADER)).map(|(_, v)| v.as_str()).collect();
                             let callers = serde_json::json!(callers);
+                            // (and of every scope's line, whether it is good here)
+                            let scopes = r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(SCOPE_HEADER));
+                            let scopes: Vec<Option<String>> =
+                                scopes.map(|(_, v)| scope_check(port, &r.method, &r.path, Some(r.body.len()), Some(v)).map(|s| hex(&s))).collect();
+                            let scopes = serde_json::json!(scopes);
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
                             for piece in [
                                 format!(
-                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"passed\":{passed},\"callers\":{callers},\"body\":{}}}\n\n",
+                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"passed\":{passed},\"callers\":{callers},\"scopes\":{scopes},\"body\":{}}}\n\n",
                                     serde_json::Value::String(String::from_utf8_lossy(&r.body).into_owned())
                                 ),
                                 "data: [DONE]\n\n".to_string(),
@@ -9484,6 +9545,71 @@ pub(crate) mod tests {
         assert!(!good.contains(SECRET));
     }
 
+    /// A scope's line is good for the request that it was signed for, for a minute, with this account's secret alone, and for the scope it says.
+    #[test]
+    fn a_scopes_line_is_good_for_its_request_alone() {
+        let (path, now, scope) = ("/v1/chat/completions", now_secs(), code_scope(SECRET));
+        let good = scope_value(SECRET, 8001, "POST", path, 700, &scope, now);
+        let said = |port, method: &str, path: &str, len, line: &str| scope_check(port, method, path, len, Some(line));
+        assert_eq!(said(8001, "POST", path, Some(700), &good), Some(scope));
+        assert_eq!(said(8001, "POST", path, Some(700), &scope_value(SECRET, 8001, "POST", path, 700, &[7; 32], now - 50)), Some([7; 32]));
+        for bad in [
+            said(8002, "POST", path, Some(700), &good),
+            said(8001, "PUT", path, Some(700), &good),
+            said(8001, "POST", "/v1/completions", Some(700), &good),
+            said(8001, "POST", path, Some(701), &good),
+            said(8001, "POST", path, None, &good),
+            scope_check(8001, "POST", path, Some(700), None),
+        ] {
+            assert_eq!(bad, None);
+        }
+        let other = |t: u64, secret: &str| scope_value(secret, 8001, "POST", path, 700, &scope, t);
+        let caller = caller_value(SECRET, 8001, "127.0.0.1".parse().unwrap(), None, "r1", now);
+        let swapped = good.replacen(&hex(&scope), &hex(&[7; 32]), 1);
+        let wide = format!("{}{}", "\u{e9}".repeat(32), &good[64..]);
+        for bad in [
+            "",
+            ".",
+            "..",
+            &good[1..],
+            &good[..good.len() - 1],
+            &swapped,
+            &wide,
+            &format!("{good}.x"),
+            &other(now - 120, SECRET),
+            &other(now + 120, SECRET),
+            &other(now, "another"),
+            &caller,
+        ] {
+            assert_eq!(said(8001, "POST", path, Some(700), bad), None, "{bad}");
+        }
+        assert!(!good.contains(SECRET) && code_scope(SECRET) != code_scope("another"));
+    }
+
+    /// A request in Glyd Code's scope is in it at the model's server too: the service, which took its line, signs again for that port. A line that it did not take is not passed on.
+    #[test]
+    fn a_scoped_request_is_one_at_the_models_server_too() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        for stream in [true, false] {
+            let body = format!(r#"{{"model":"a/x","stream":{stream}}}"#);
+            let scopes = |lines: &[(&str, &str)]| {
+                let (c, b) = http(addr, "POST", "/v1/chat/completions", &[&[("Content-Type", "application/json")], lines].concat(), &body);
+                assert_eq!(c, 200, "{b}");
+                let line = b.lines().find(|l| l.contains("\"scopes\"")).unwrap_or_default();
+                serde_json::from_str::<serde_json::Value>(line.trim_start_matches("data: ")).unwrap()["scopes"].clone()
+            };
+            let scope = code_scope(SECRET);
+            let value = |port: u16| scope_value(SECRET, port, "POST", "/v1/chat/completions", body.len(), &scope, now_secs());
+            let (good, other) = (value(addr.port()), value(addr.port() ^ 1));
+            assert_eq!((scopes(&[]), scopes(&[("X-Glyd-Scope", &good)])), (serde_json::json!([]), serde_json::json!([hex(&scope)])), "{stream}");
+            for bad in [&[("X-Glyd-Scope", other.as_str())][..], &[("x-glyd-scope", "1.00")], &[("X-Glyd-Scope", &good), ("X-Glyd-Scope", &good)]] {
+                assert_eq!(scopes(bad), serde_json::json!([]), "{stream}");
+            }
+        }
+        sv.pool.shutdown();
+    }
+
     /// The service passes its own caller's line, and drops one its client sent (#1130).
     #[test]
     fn the_service_drops_a_callers_line_its_client_sends_and_passes_its_own() {
@@ -9937,7 +10063,7 @@ pub(crate) mod tests {
             }
         });
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let req = Request { method: "POST".into(), path: "/v1/chat/completions".into(), headers, body: b"the words".to_vec() };
+        let req = Request { method: "POST".into(), path: "/v1/chat/completions".into(), headers, body: b"the words".to_vec(), scope: None };
         let passed: Vec<Duration> = (0..5)
             .map(|_| {
                 let up = send_up(&req, port, None).unwrap();
@@ -11569,7 +11695,11 @@ mod way_tests {
                             s.write_all((head + &body).as_bytes()).unwrap();
                             continue;
                         }
-                        let own: Vec<String> = req.headers.iter().filter(|(k, _)| k != "Host").map(|(k, v)| format!("{k}: {v}")).collect();
+                        // (in Glyd Code's scope, by one line for this very request)
+                        let lines: Vec<&str> = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(SCOPE_HEADER)).map(|(_, v)| v.as_str()).collect();
+                        let ts = lines[0].split('.').nth(1).unwrap().parse().unwrap();
+                        assert_eq!(lines, [scope_value(secret, port, &req.method, &req.path, req.body.len(), &code_scope(secret), ts)]);
+                        let own: Vec<String> = req.headers.iter().filter(|(k, _)| k != "Host" && k != SCOPE_HEADER).map(|(k, v)| format!("{k}: {v}")).collect();
                         all.lock().unwrap().push(format!("{} {} {}", req.method, req.path, own.join(" ")));
                         return then(crate::os::another(s.tcp()).unwrap(), req);
                     }
@@ -11610,6 +11740,18 @@ mod way_tests {
         // the server is given its own key and not the way's, and the program's other headers as they are
         let one = "POST /v1/chat/completions?x=1 Connection: close Authorization: Bearer sk-server X-Of-Its-Own: 7 Content-Length: 5";
         assert_eq!(*asked.lock().unwrap(), [one]);
+        // the body goes on byte for byte, one that is no text and says so in its headers too, and no scope's line of the program's own does
+        let mut s = TcpStream::connect(("127.0.0.1", way.port)).unwrap();
+        let bytes: Vec<u8> = b"\x1f\x8b\0{\"cache_salt\":\"x\"}".iter().copied().chain(0..=255).collect();
+        let lines = format!("Content-Encoding: gzip\r\nx-glyd-scope: {}\r\n", "0".repeat(64));
+        s.write_all(
+            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: here\r\nAuthorization: Bearer {}\r\n{lines}Content-Length: {}\r\n\r\n", way.key, bytes.len())
+                .as_bytes(),
+        )
+        .unwrap();
+        s.write_all(&bytes).unwrap();
+        assert!(all_of(s).ends_with(&[b"\r\n\r\n", &bytes[..]].concat()));
+        assert!(asked.lock().unwrap().remove(1).contains("Content-Encoding: gzip"));
         // any other key, the server's too, and none: refused, and the server is not asked
         for key in ["sk-server", "", &way.key[1..], &way.key.to_uppercase()] {
             let said = text_of(ask(&way, key, b"words"));

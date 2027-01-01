@@ -139,7 +139,7 @@ impl KvSource for Sent {
 fn right(o: &Order) -> Sent {
     let root = crate::kv::block_root(o.scope);
     let tokens = o.tokens[o.from * PAGE..].to_vec();
-    let names = crate::kv::block_names(root, &o.tokens);
+    let names = crate::kv::block_names(root, &o.tokens, &[]);
     let blocks = tokens
         .chunks_exact(PAGE)
         .zip(&names[o.from..])

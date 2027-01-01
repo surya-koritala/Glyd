@@ -606,15 +606,15 @@ impl Hearing {
         let tokens = wave.len().div_ceil(self.per_token.max(1));
         let mut samples: Vec<u16> = wave.iter().map(|&v| bf16(v)).collect();
         samples.resize(tokens * self.per_token, 0);
-        use std::hash::{Hash, Hasher};
-        let mut key = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut key = crate::vision::KeyOf::default();
         (bytes, self.rate, "clip").hash(&mut key);
         Ok(crate::vision::Image {
             gh: 0,
             gw: 0,
             patches: Vec::new(),
             merge: 1,
-            key: key.finish(),
+            key: key.key(),
             tiles: None,
             slices: None,
             marks: Some(self.marks),

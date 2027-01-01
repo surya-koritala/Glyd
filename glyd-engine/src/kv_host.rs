@@ -1021,7 +1021,7 @@ mod tests {
     /// A chain of `n` blocks after `root`: their names (the scheduler's, `kv::block_names`).
     fn chain(root: u128, from: u32, n: usize) -> Vec<u128> {
         let toks: Vec<u32> = (from..from + (n * crate::kv::PAGE) as u32).collect();
-        crate::kv::block_names(root, &toks)
+        crate::kv::block_names(root, &toks, &[])
     }
 
     fn put_chain(h: &mut HostPages, keys: &[u128], parent: Option<u128>, part: Part, size: usize) {
@@ -1066,10 +1066,10 @@ mod tests {
         let system = chain(root, 1, 2);
         put_chain(&mut h, &system, None, Part::Prompt, size);
         // two conversations after the system prompt, the first older
-        let old = crate::kv::block_names(system[1], &(100..100 + 3 * 16).collect::<Vec<u32>>());
+        let old = crate::kv::block_names(system[1], &(100..100 + 3 * 16).collect::<Vec<u32>>(), &[]);
         put_chain(&mut h, &old, Some(system[1]), Part::Reply, size);
         h.tick();
-        let new = crate::kv::block_names(system[1], &(200..200 + 3 * 16).collect::<Vec<u32>>());
+        let new = crate::kv::block_names(system[1], &(200..200 + 3 * 16).collect::<Vec<u32>>(), &[]);
         put_chain(&mut h, &new, Some(system[1]), Part::Reply, size);
         assert_eq!(h.blocks(), 8);
         // room for three more: the old conversation goes from its end back, the system prompt and the new one stay
@@ -1192,12 +1192,12 @@ mod tests {
     fn a_block_is_found_in_its_scope_alone_and_where_states_are_needed_at_a_mark() {
         let mut h = HostPages::new(1 << 20);
         let toks: Vec<u32> = (0..64).collect();
-        let (mine, theirs) = (crate::kv::block_names(crate::kv::block_root(11), &toks), crate::kv::block_names(crate::kv::block_root(12), &toks));
+        let (mine, theirs) = (crate::kv::block_names(crate::kv::block_root(11), &toks, &[]), crate::kv::block_names(crate::kv::block_root(12), &toks, &[]));
         for (i, &k) in mine.iter().enumerate() {
             let states = (i == 1).then(|| vec![1u8; 8]);
             h.put(k, (i > 0).then(|| mine[i - 1]), Part::Prompt, HostBlock { form: Form::Bf16, bytes: vec![i as u8; 32], states }).unwrap();
         }
-        assert_eq!((h.run(&mine), h.run(&theirs), h.run(&crate::kv::block_names(crate::kv::block_root(0), &toks))), (4, 0, 0));
+        assert_eq!((h.run(&mine), h.run(&theirs), h.run(&crate::kv::block_names(crate::kv::block_root(0), &toks, &[]))), (4, 0, 0));
         assert_eq!((h.resume(&mine, false), h.resume(&mine, true), h.resume(&mine[2..], true)), (4, 2, 0));
     }
 

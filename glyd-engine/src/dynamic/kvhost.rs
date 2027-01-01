@@ -1091,8 +1091,8 @@ impl Dyn {
     /// The copy of the pool of states that one for `key` is about to be written over (`Lru::place`, `renew`) sent to the host first, with the block it ends, where
     /// the host has none of it: the pool keeps no more than a few large ones, and a conversation whose states are nowhere runs its tokens again however many of its
     /// blocks are held.
-    pub(super) fn host_states_leave(&mut self, key: u128, end: bool) -> Result<()> {
-        let (Some(hx), Some(pg), Some(k)) = (&self.host_kv, &self.paged, self.named.lru.leaves(key, end)) else { return Ok(()) };
+    pub(super) fn host_states_leave(&mut self, key: u128, kind: super::snaps::Kind) -> Result<()> {
+        let (Some(hx), Some(pg), Some(k)) = (&self.host_kv, &self.paged, self.named.lru.leaves(key, kind)) else { return Ok(()) };
         // (as with any block: where that would wait, for a conversation that came back alone)
         if !(pg.pages.came_back(k) || hx.stage.borrow().quiet()?) {
             return Ok(());
@@ -1568,7 +1568,7 @@ impl Dyn {
         self.host_note()?;
         self.host_copy(Which::Blocks(&taken), false)?;
         if !self.cuts() && self.kept_copy(keys, n).is_none() {
-            self.host_states_leave(keys[n - 1], false)?;
+            self.host_states_leave(keys[n - 1], super::snaps::Kind::Boundary)?;
         }
         fault(Fault::BeforeCopy)?;
         let began = std::time::Instant::now();
@@ -2060,7 +2060,7 @@ mod tests {
         let root = crate::kv::block_root(0);
         // the conversation: 160 tokens in passes of 32, its full blocks named after each pass (as the scheduler does)
         let conv = toks(1, 160);
-        let keys = crate::kv::block_names(root, &conv);
+        let keys = crate::kv::block_names(root, &conv, &[]);
         p.prompt_ends(0, prompt * BLOCK, BLOCK, slack);
         for to in (32..=160).step_by(32) {
             assert!(p.grow(0, to));
@@ -2173,7 +2173,7 @@ mod tests {
         };
         // the conversation: 320 tokens, its 20 blocks named, then given up (they wait by name: 20 of each group's 23 blocks)
         let conv = toks(1, 320);
-        let keys = crate::kv::block_names(crate::kv::block_root(0), &conv);
+        let keys = crate::kv::block_names(crate::kv::block_root(0), &conv, &[]);
         assert!(p.grow(0, 320));
         write(&mut gpu, &p, 0, 0, &conv);
         (0..20).for_each(|b| p.name(0, b, keys[b]));
