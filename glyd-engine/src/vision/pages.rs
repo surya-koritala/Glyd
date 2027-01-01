@@ -388,15 +388,15 @@ impl Prep {
         if page.tiles() > 1 {
             take(&sized(side, side), side, 0, 0);
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, side, cut.least, cut.most, cut.dense.map(|d| d.most), "page").hash(&mut k);
         Ok(Image {
             gh: page.tiles() * g,
             gw: g,
             patches,
             merge: 1,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,
@@ -554,6 +554,13 @@ mod tests {
         let one = PageCut { fine: None, routed: false, ..cut(512) };
         let p = page(&one, 1, 1);
         assert!(!p.open() && p.decide(true).unwrap_err().msg.contains("one route") && !p.is_fine());
+        // (the same page by each route is two images to the cache: their tokens are other rows)
+        let key = |fine: bool| {
+            let p = page(&c, 1, 1);
+            p.decide(fine).unwrap();
+            Image { page: Some(p), ..Image::made_up(5, 2, 2) }.seen_key()
+        };
+        assert_ne!(key(true), key(false));
         assert_eq!((p.rows_most(), page(&c, 2, 1).rows_most()), (0, 3 * 256 * 4 * 1024 * 2));
         p.keep(vec![7]);
         assert_eq!((p.kept(), p.kept()), (Some(vec![7]), None));

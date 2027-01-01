@@ -203,8 +203,8 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, cut.limit, cut.side, "navit").hash(&mut k);
         let named = Some(cut.words.around(w, h)?);
         Ok(Image {
@@ -212,7 +212,7 @@ impl Prep {
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,

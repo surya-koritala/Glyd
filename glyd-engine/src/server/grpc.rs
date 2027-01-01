@@ -387,6 +387,7 @@ impl Call {
             tracestate: self.tracestate.clone(),
             request_id: request_id.or_else(|| self.request_id.clone()),
             caller: None,
+            scope: None,
             range: None,
         };
         let (held, len) = (held(&self.ctx, self.peer, body.len())?, body.len());
@@ -755,6 +756,7 @@ async fn run(call: Call, path: &str, body: &mut RecvStream) -> Done {
         tracestate: None,
         request_id: None,
         caller: None,
+        scope: None,
         range: None,
     };
     if let Some((http, _, why)) = before_the_body(&h, &call.ctx) {

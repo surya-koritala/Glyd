@@ -1530,6 +1530,9 @@ impl ModelStep for MetalModel {
         let s = if slot < 0 { 0 } else { self.slot(&[slot])? };
         self.pictures(s, prompt, images)
     }
+    fn shown(&mut self, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<Vec<crate::kv::Shown>> {
+        self.sight.as_ref().map_or(Ok(Vec::new()), |s| s.places().shown(prompt, images))
+    }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
         self.logits_of(self.landed, row)
     }

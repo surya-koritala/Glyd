@@ -386,7 +386,7 @@ pub(super) fn as_client<T>(sh: &Shared, req: &Req, f: impl FnOnce() -> T) -> T {
     let own = sh.rt.afar.get().and_then(|_| bearer_of(req.auth.as_deref())).map(Arc::from);
     let before = BEARER.with(|b| b.replace(own));
     named("reply");
-    let r = as_caller(req.auth.as_deref(), f);
+    let r = super::put_into(req.scope, || as_caller(req.auth.as_deref(), f));
     BEARER.with(|b| b.replace(before));
     r
 }

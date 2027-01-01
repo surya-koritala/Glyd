@@ -388,6 +388,64 @@ impl SliceGrid {
     }
 }
 
+/// The key of an image or a clip (`Image::key`): the SHA-256 of what is hashed into it, its bytes and all that they are read by. A key is what tells one's keys and values from another's in the
+/// cache, whoever sent it, so it is made by a hash for which nobody finds two of the same.
+#[derive(Default)]
+pub struct KeyOf(sha2::Sha256);
+
+impl std::hash::Hasher for KeyOf {
+    fn write(&mut self, bytes: &[u8]) {
+        sha2::Digest::update(&mut self.0, bytes);
+    }
+    /// (the first bytes alone: `key` is the whole)
+    fn finish(&self) -> u64 {
+        let d: [u8; 32] = sha2::Digest::finalize(self.0.clone()).into();
+        u64::from_le_bytes(d[..8].try_into().expect("8 bytes"))
+    }
+}
+
+impl KeyOf {
+    pub fn key(self) -> [u8; 32] {
+        sha2::Digest::finalize(self.0).into()
+    }
+}
+
+/// What a prompt shows whose images are told by nothing but themselves: all of them, in order, before its first token. So it finds in the cache, and leaves there, only what prompts with the same
+/// images do.
+pub fn shown_whole(images: &[Arc<Image>]) -> Option<crate::kv::Shown> {
+    use std::hash::Hash;
+    let mut k = KeyOf::default();
+    images.iter().for_each(|i| i.seen_key().hash(&mut k));
+    (!images.is_empty()).then(|| crate::kv::Shown { at: 0, n: 1, key: k.key(), run: u32::MAX })
+}
+
+/// Where the images of a model's prompts lie, for whoever names a prompt's blocks (`shown`).
+#[derive(Clone, Debug)]
+pub struct Places {
+    pub prep: Prep,
+    /// The token of a clip, where the model hears any.
+    pub heard: Option<u32>,
+    /// A token's row turns on the images after it (`kinds::ImagePositions::Pages`, vision/walk.rs: the tokens after the last page are the reply's).
+    pub by_all: bool,
+}
+
+impl Places {
+    /// What `prompt` shows beside its token ids: each of `images` in the runs of its tokens (`laid`), in the order of their places; and before its first token all of them, where a row turns on
+    /// the images after it.
+    pub fn shown(&self, prompt: &[u32], images: &[Arc<Image>]) -> Result<Vec<crate::kv::Shown>> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let runs = laid(&self.prep, false, self.heard, prompt, images)?.runs;
+        let of = |(img, runs): (&Arc<Image>, Vec<(usize, usize)>)| {
+            let key = img.seen_key();
+            runs.into_iter().zip(0..).map(move |((at, n), run)| crate::kv::Shown { at, n, key, run }).collect::<Vec<_>>()
+        };
+        let all = shown_whole(images).filter(|_| self.by_all);
+        Ok(all.into_iter().chain(images.iter().zip(runs).flat_map(of)).collect())
+    }
+}
+
 /// An image as the tower reads it: its grid of patches (rows, columns: whole blocks), the patches (bf16 [rows cols, 3 x frames x patch x patch], in its blocks), the
 /// blocks' side in patches, and a key of the bytes it came from. An image read as tiles (`tiles`): the tiles' patches one tile after another, the base
 /// tile first, each tile's in row order (`gh` the rows of all of them, `gw` a tile's columns).
@@ -396,7 +454,8 @@ pub struct Image {
     pub gw: usize,
     pub patches: Vec<u16>,
     pub merge: usize,
-    pub key: u64,
+    /// The SHA-256 of the bytes it came from and of how they are read (`KeyOf`).
+    pub key: [u8; 32],
     pub tiles: Option<TileGrid>,
     /// An image read as a thumbnail and slices: its crops (their patches one crop after another, each in the cut `kinds::Slices` says; `gh` the
     /// patches of all of them, `gw` 1).
@@ -425,7 +484,7 @@ impl Image {
             gw,
             patches: Vec::new(),
             merge: 2,
-            key,
+            key: std::array::from_fn(|i| key.to_le_bytes()[i % 8]),
             tiles: None,
             slices: None,
             marks: None,
@@ -684,9 +743,9 @@ impl Image {
     }
 
     /// What tells its rows from another image's for the prompt cache: the key of its bytes and how they are read, a page's by its route.
-    pub fn seen_key(&self) -> u64 {
+    pub fn seen_key(&self) -> [u8; 32] {
         match &self.page {
-            Some(p) if p.is_fine() => !self.key,
+            Some(p) if p.is_fine() => self.key.map(|b| !b),
             _ => self.key,
         }
     }
@@ -927,15 +986,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, self.max_pixels, "padded").hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,
@@ -1130,15 +1189,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, cut.least, cut.most, "glm").hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,
@@ -1248,15 +1307,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, cut.least, cut.most, "grid").hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: Some(cut.marks),
@@ -1298,15 +1357,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, cut.longest, "pixtral").hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: Some(cut.marks),
@@ -1661,15 +1720,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, cut.most, "tokens").hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: cut.marks,
@@ -1786,8 +1845,8 @@ impl Prep {
                 cut(&canvas, grid.1, r * side, c * side);
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, side, tiles.grids.len()).hash(&mut k);
         let keep = kept(h, w, tr * per, tc * per);
         Ok(Image {
@@ -1795,7 +1854,7 @@ impl Prep {
             gw: g,
             patches,
             merge: 1,
-            key: k.finish(),
+            key: k.key(),
             tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }),
             slices: None,
             marks: None,
@@ -1869,8 +1928,8 @@ impl Prep {
                 text.push(marks.slice[1]);
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, s.scale, s.most, cell).hash(&mut k);
         let n = grids.iter().map(|g| g.0 * g.1).sum();
         Ok(Image {
@@ -1878,7 +1937,7 @@ impl Prep {
             gw: 1,
             patches,
             merge: cell,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered, cell, lined: false }),
             marks: None,
@@ -1966,15 +2025,15 @@ impl Prep {
                 }
             }
         }
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
         Ok(Image {
             gh,
             gw,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: None,
             marks: None,
@@ -4194,7 +4253,7 @@ mod tests {
                 gw,
                 patches: Vec::new(),
                 merge: 2,
-                key: 0,
+                key: [0; 32],
                 tiles: None,
                 slices: None,
                 marks: None,
@@ -4653,6 +4712,64 @@ mod tests {
         // (the template's place for each image made its number, its marks and its tokens; the first image 0)
         let ids = expand(&[5, 248_056, 198, 248_056, 7], 248_056, &[Arc::new(small), Arc::new(img)]).unwrap();
         assert_eq!((&ids[..5], ids[want.len()], ids.len()), (&[5, 248_090, 15, 248_091, 248_078][..], 198, 3 + (want.len() - 1) + 3 + 2 + 63));
+    }
+
+    /// Two prompts that begin with the same tokens and images turn those by the same positions, whatever follows: what `Places` says of a model whose rows turn by three positions, so that a prompt's
+    /// start is good for one with more images after it. By the rows and columns of an image, by its middle (`centred`), and on the canvas of an image of slices, next to another or after text.
+    #[test]
+    fn prompts_that_begin_alike_are_placed_alike() {
+        const IMG: u32 = 248_056;
+        let slices = minicpm_slices(448).slices.expect("slices").0;
+        let m = slices.marks().unwrap();
+        // (a piece of a prompt: its tokens, and its images' or crops' sizes; `kind` tells two images of the same tokens apart)
+        type Piece = (Vec<u32>, Vec<(usize, usize)>, u32);
+        let crop = |marks: [u32; 2]| [&[marks[0]][..], &[IMG; 16], &[marks[1]]].concat();
+        let sliced = |rows: usize, cols: usize| -> Vec<u32> {
+            let line = vec![crop(m.slice); cols].concat();
+            [crop(m.image), vec![line; rows].join(&m.newline)].concat()
+        };
+        let text: Vec<Piece> = vec![(vec![5, 6, 7], vec![], 0), (vec![9], vec![], 0)];
+        let grids: Vec<Piece> = [(4, 4), (2, 8), (1, 16)].iter().zip(1..).map(|(&g, k)| (vec![IMG; 16], vec![g], k)).collect();
+        let canvases: Vec<Piece> = [(0, 0), (2, 2), (1, 3)].iter().zip(1..).map(|(&(r, c), k)| (sliced(r, c), vec![(16, 16); 1 + r * c], k)).collect();
+        let place = |way: usize, of: &[&Piece]| -> Vec<[i64; 3]> {
+            let ids: Vec<u32> = of.iter().flat_map(|p| p.0.clone()).collect();
+            let sizes: Vec<(usize, usize)> = of.iter().flat_map(|p| p.1.clone()).collect();
+            match way {
+                2 => canvas_positions(&ids, IMG, &slices, &sizes).unwrap().0.into_iter().map(|p| p.map(i64::from)).collect(),
+                _ => positions(&ids, IMG, &sizes, way == 1).unwrap().0.into_iter().map(|p| p.map(i64::from)).collect(),
+            }
+        };
+        for (way, images) in [(0, &grids), (1, &grids), (2, &canvases)] {
+            let pieces: Vec<&Piece> = text.iter().chain(images).collect();
+            // (four pieces each, text before the first: every two prompts, compared as far as they are the same)
+            let n = pieces.len();
+            let prompts: Vec<Vec<&Piece>> = (0..n * n * n).map(|k| vec![&text[0], pieces[k % n], pieces[k / n % n], pieces[k / n / n]]).collect();
+            // (two runs of the image token with nothing between them are one place: `expand_media` puts marks there, or the prompt has none)
+            let apart = |p: &&Vec<&Piece>| way == 2 || p.windows(2).all(|w| w[0].1.is_empty() || w[1].1.is_empty());
+            let prompts: Vec<_> = prompts.iter().filter(apart).map(|p| (p, place(way, p))).collect();
+            for (a, x) in &prompts {
+                for (b, y) in &prompts {
+                    let mut same = 0;
+                    for (p, q) in a.iter().zip(b.iter()) {
+                        if p.2 != q.2 {
+                            // (the marks before the first token that shows something else)
+                            same += p.0.iter().zip(&q.0).take_while(|(t, u)| t == u && **t != IMG).count();
+                            break;
+                        }
+                        let n = p.0.iter().zip(&q.0).take_while(|(t, u)| t == u).count();
+                        same += n;
+                        if n < p.0.len().max(q.0.len()) {
+                            break;
+                        }
+                    }
+                    let at = x.iter().zip(y).take_while(|(p, q)| p == q).count();
+                    assert!(at >= same, "way {way}: {:?} and {:?} are the same for {same} tokens, and placed alike for {at}", kinds_of(a), kinds_of(b));
+                }
+            }
+        }
+        fn kinds_of(p: &[&Piece]) -> Vec<(usize, u32)> {
+            p.iter().map(|x| (x.0.len(), x.2)).collect()
+        }
     }
 
     /// MiniCPM-V 4.7's canvas positions are transformers 5.18.0's `MiniCPMV4_7Model.get_rope_index` of the release's own prompts (made by its processor

@@ -687,7 +687,7 @@ fn hand(sh: &Shared, tx: &Sender<Job>, a: &Apart, sub: &Submit) -> Result<Held, 
 /// the bytes the room has. All of them, or none.
 fn gather(source: &mut dyn KvSource, order: &Order, room: &Space) -> Result<Vec<(u128, HostBlock)>, String> {
     let root = crate::kv::block_root(order.scope);
-    let names = &crate::kv::block_names(root, &order.tokens)[order.from..];
+    let names = &crate::kv::block_names(root, &order.tokens, &[])[order.from..];
     let form = std::cell::Cell::new(Form::Bf16);
     let mut got: Vec<(u128, HostBlock)> = Vec::with_capacity(names.len());
     source.take(

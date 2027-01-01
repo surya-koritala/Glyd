@@ -419,6 +419,10 @@ Each client address has a share of what the server holds, so that one cannot tak
 
 Through `glyd service`, each caller has its own share at the model's server, not one for all: the service sends each request on from this computer's own address with a line `X-Glyd-Caller: ADDRESS KEY TIME MAC`, the caller's address as the service saw it (an IPv6 one by its prefix, as above), the key it matched (a digest, `-` for none), and the MAC of this account's service secret over them, the model's port and the request's id. The model's server reads that line only from this computer's own address and only with a good MAC from the last minute whose key is the request's own; then the request's connection, its body's bytes, its media decoding, a platform request's bytes and a background response's places count in that caller's share, and the access line says that caller's address. Any other such line (from another address, without the secret, for another request or port, stale, or sent twice) is not read and the request counts as its own address's, as before: a program on this computer that reaches the model's server directly is one client, 127.0.0.1. The MAC's key is derived from the secret (an HMAC of a fixed label), not the secret itself. Both the service and the model's server refuse (400) a request whose request line or a header holds a CR, LF or NUL, or whose header line is folded onto the last; the model's server also refuses a head line that does not end in CRLF, so no header can be slipped past the service inside another's value. The service drops any `X-Glyd-Caller` line its own clients send before adding its own, and its own listener holds each address to its share of its connections first. The secret is never sent, and no log line or metric label holds the line.
 
+What Glyd Code asks is in a cache scope of its own: its door sends each request on with a line `X-Glyd-Scope: SCOPE.TIME.MAC`, the scope made of this account's secret, and the MAC of that secret (under a
+key of its own) over the scope, the server's port, the method, the path, the body's length and the time, good for a minute. The body goes on as it was sent. The service reads the line and signs again for
+the model's port; such a line from anywhere else is dropped there, and one that proves nothing, or that came twice, makes a request as any other. A `cache_salt` in the body is a part of that scope.
+
 Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A body comes with a `Content-Length` or in chunks (`Transfer-Encoding: chunked`, as Envoy and the inference gateways built on it send one); a request with a repeated or non-numeric `Content-Length`, with both, with another `Transfer-Encoding`, or whose chunks are not as RFC 9112 writes them is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
 
 What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
@@ -1736,6 +1740,10 @@ minimal, low, medium, high, xhigh, max, the higher of two as near, so a client a
 and SGLang pass every effort to the template as it is (a template that refuses one answers 400 unless the operator gives vLLM a map); llama.cpp turns `none`
 into thinking off and refuses the others the template does not take.
 
+A chat that goes on with one request without thinking keeps the effort that stands in its first line where the template writes only that word differently (Qwen4's): the
+prompt stays the chat's, so what the cache holds of it is found, and the thinking is closed at the reply. The same messages asked again, or a new chat, are given `off`.
+A template that writes a whole sentence where it thinks and nothing where it does not (Qwen3.8's) is given what the request asks for, and that request reads its chat again.
+
 `reasoning_effort` as a string (the request's, or the one the table names) also turns thinking on, or off for `none`, where neither the request's
 `chat_template_kwargs` nor the table's arguments name `enable_thinking`: so a request that asks for an effort thinks on a server started with `--no-think`. The
 Anthropic endpoint always names `enable_thinking` (from the request's `thinking`), so the default does not reach it.
@@ -2432,6 +2440,10 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   ids (the earlier block's 16 digest bytes as they came, then each id as 4 bytes, little-endian), the 16 bytes read as a little-endian 128-bit number and written
   as 32 digits, so the digits are the digest's bytes in reverse (`kv::block_hash`). A request's chain begins at its scope's root (`cache_salt`):
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
+- A block that holds an image's (or a clip's) tokens has more in its hash, after its ids, for each run of them: the text `shown`, the 32 bytes of the image's key (SHA-256 of its bytes and of how
+  they are read), the run's number in its image as 4 bytes and where it begins, from the block's first token on, as 8 bytes (signed), little-endian (`kv::block_hash_at`). The blocks before a
+  prompt's first image are named as a text's, so they are found by any prompt that begins with them; those from it on are found by a prompt with the same image in the same place. (A model that
+  reads its images as pages has all of a prompt's images in its first block: there a token's place turns on the pages after it.)
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
   says some after `after` are not. The first batch of that answer then has the number of the last one let go and says all that the cache held after it:
   `cleared`, then every block, each after the one before it in its sequence. So a reader that applies what it is given holds what the cache holds, from
@@ -2445,9 +2457,9 @@ three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM
 `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
 indexer that reads vLLM's KV events (llm-d's, Dynamo's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
-vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block of a request with images, a `cache_salt` or an adapter is told by its
-hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of such a request, and one that
-matches by `token_ids` must not take its blocks for a plain request's.
+vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block from a request's first image on, and every block of one with a `cache_salt` or an adapter, is told by its
+hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of those, and one that
+matches by `token_ids` must not take them for a plain request's.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
 with a msgspec decoder of vLLM's shapes.
@@ -2495,7 +2507,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
   tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
   longer than any of them was away gets a place only once in 32 requests, and nothing is copied for one without a place.
-- A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- A block is found only in its scope (`cache_salt`): its name hashes the scope's root. One that shows part of an image is found only under that image, and so is every block after it.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks

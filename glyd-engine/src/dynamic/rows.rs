@@ -3906,8 +3906,8 @@ impl Dyn {
     }
 
     /// The states of the sequence in `t`, in `place` (`states_after`), kept under `key`, the name of its block `b`, which ends at the token they are after (a boundary):
-    /// where that block is the one the name finds and no copy of this run's is kept yet. `end`: they are a question's end (`snaps::Lru::ends`).
-    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place, end: bool) -> Result<()> {
+    /// where that block is the one the name finds and no copy of this run's is kept yet.
+    fn keep_states_at(&mut self, t: usize, b: usize, key: u128, place: super::places::Place, kind: super::snaps::Kind) -> Result<()> {
         let pg = self.paged.as_ref().expect("paged");
         let blk = pg.pages.table(t, 0)[b];
         if blk == 0 || pg.pages.named(0, key) != Some(blk) {
@@ -3915,11 +3915,11 @@ impl Dyn {
         }
         let from = self.states_in(t, place)?;
         match self.named.lru.find(key, blk) {
-            Some(i) if end => self.named.lru.ends(i),
+            Some(i) if kind == super::snaps::Kind::End => self.named.lru.ends(i),
             Some(_) => {}
-            None => self.host_states_leave(key, end)?,
+            None => self.host_states_leave(key, kind)?,
         }
-        let Some(i) = self.named.lru.place(key, blk, end) else { return Ok(()) };
+        let Some(i) = self.named.lru.place(key, blk, kind) else { return Ok(()) };
         self.fill_copy(i, |e, i| {
             if e.held.on() {
                 let to: Vec<u64> = e.named.bufs[i].iter().map(|b| b.ptr).collect();
@@ -5186,6 +5186,9 @@ impl ModelStep for Dyn {
             None => err("this model reads no images (its description has no vision tower)"),
         }
     }
+    fn shown(&mut self, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<Vec<crate::kv::Shown>> {
+        self.vis.as_ref().map_or(Ok(Vec::new()), |v| v.places().shown(prompt, images))
+    }
     /// The part of its reply the sequence holds, read by the images that are pages (`Images::told`).
     fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
         usize::try_from(slot).map_or(Ok(()), |slot| self.pages_told(slot, at, tokens))
@@ -5806,7 +5809,7 @@ impl ModelStep for Dyn {
         let end = (first + keys.len()) * BLOCK;
         if let Some(&key) = keys.last().filter(|_| !self.cuts() && self.pooled() && end % self.named.every == 0) {
             if let Some(place) = self.states_after(t, end) {
-                self.keep_states_at(t, end / BLOCK - 1, key, place, false)?;
+                self.keep_states_at(t, end / BLOCK - 1, key, place, super::snaps::Kind::of(end, self.named.every))?;
             }
         }
         Ok(())
@@ -5814,7 +5817,7 @@ impl ModelStep for Dyn {
     fn keep_question(&mut self, slot: i32, upto: usize, key: u128) -> Result<()> {
         if self.shares_starts() && !self.cuts() {
             if let Some(place) = self.states_after(slot as usize, upto) {
-                self.keep_states_at(slot as usize, upto / BLOCK - 1, key, place, true)?;
+                self.keep_states_at(slot as usize, upto / BLOCK - 1, key, place, super::snaps::Kind::End)?;
             }
         }
         Ok(())

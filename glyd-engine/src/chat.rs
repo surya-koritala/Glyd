@@ -723,6 +723,17 @@ impl Chat {
         })
     }
 
+    /// The names of the arguments that say whether and how hard the model thinks: the two of the API, and what the template's own table (`effort_table`) and the operator's `map` give for an effort.
+    pub fn thinking_names(&self, map: &[(String, Json)]) -> Vec<String> {
+        let mut names = vec!["enable_thinking".to_string(), "reasoning_effort".to_string()];
+        for (k, _) in self.effort_table().iter().chain(map).filter_map(|(_, v)| v.as_object()).flatten() {
+            if !names.iter().any(|n| n == k) {
+                names.push(k.to_string());
+            }
+        }
+        names
+    }
+
     /// Whether the template writes Kimi-K3's tag format (its replies are read through `xtml::Xtml`).
     pub fn is_xtml(&self) -> bool {
         self.mentions("<|open|>message")
