@@ -1,1 +1,0 @@
-- Glyd Code is told how much of a chat was found in the cache, and shows it with the tokens of each step.

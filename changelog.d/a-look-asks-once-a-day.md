@@ -1,1 +1,0 @@
-- `glyd`, `glyd code` and Glyd Code's list of models ask the Hugging Face Hub for much less when they look at what runs on your computer, and for nothing at the next start: what it said of a model is kept for a day in your own state folder, for these looks alone, and the catalog says which ready-made downloads there are. A download, a load and a check ask the Hub as it is now.

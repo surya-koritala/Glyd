@@ -1,2 +1,0 @@
-- *Resume* goes on at once with the stopped download of a model that you had found by its name. Pressed right after *Stop* it said that the model isn't one of those offered.
-- While a model downloads, the look for other models is not begun anew every second where one of them gave no answer.

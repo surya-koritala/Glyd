@@ -1,1 +1,0 @@
-- `glyd connect TOOL --check` and the *Test* button ask a model again where its first reply is not the tool call it was asked for, three times at most, and say which try it was.

@@ -1,1 +1,0 @@
-- One step without thinking in a chat keeps what the chat has in the cache, with a model whose template writes the effort as one word in its first line.

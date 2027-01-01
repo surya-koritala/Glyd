@@ -1,1 +1,0 @@
-- A picture added to a long chat costs its own tokens. Before, all of the chat was read again at every step that brought a new one, a wait of many seconds in a chat with a coding agent.

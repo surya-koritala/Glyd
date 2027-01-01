@@ -1,1 +1,0 @@
-- With a model that keeps states, the step after a summary finds the beginning of the chat again, also where conversations are not kept in the computer's memory.

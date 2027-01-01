@@ -1,4 +1,0 @@
-- Glyd runs on a computer with little memory: it keeps a quarter of the memory for the system where that is less than 6 GiB, as on a Mac with 8 GB, where nothing but the smallest models loaded. `--host-margin`, or `glyd config set host_margin GIB` for `glyd code` and the service, says another amount.
-- `glyd code NAME` says that a model does not fit this computer before it downloads it, with what it needs and what helps. Before, it downloaded all of it first, and then spoke of a service, a worker and an exit status.
-- Glyd breaks its lines at the width of the window on a Mac and on Windows too.
-- `glyd code --web` on Windows opens no browser there where it is run over SSH.

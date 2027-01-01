@@ -1,1 +1,0 @@
-- `glyd serve --share-weights` on the processor or on a Mac's GPU is refused at the start, with what to do instead: only a server on an NVIDIA GPU gives its model's files to other computers. Before, it started and gave none. A server on the processor can read its weights from one that shares.

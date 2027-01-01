@@ -1,1 +1,0 @@
-- Where Glyd Code shows the command that starts a connected app, or the lines for one that you set up yourself, a button copies it.

@@ -1,1 +1,0 @@
-- The head of an agent's, a command's or a skill's file is read as YAML or JSON. A file with another head is left out, and the chat names it.

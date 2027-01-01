@@ -1,1 +1,0 @@
-- When you turn on Glyd's background service from Glyd Code, the window goes over to it, so that there is one copy of the model for Glyd Code and your other apps. The answer that is being written is finished first, and you are told before you say yes that the model loads once more.
