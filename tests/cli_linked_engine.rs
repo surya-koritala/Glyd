@@ -317,7 +317,7 @@ fn a_cluster_counts_the_files_that_a_download_takes() {
                 tiktoken.model chat_template.jinja preprocessor_config.json tokenizer-compat/chat_template.jinja README.md LICENSE LICENSE-MODEL.pdf NOTICE USE_POLICY.md";
     let not = ".gitattributes .gitignore figure.png modeling_x.py encoding_x.py pytorch_model.bin model.gguf original/config.json original/consolidated.safetensors assets/a.json \
                SECURITY.md .license";
-    let entry = |path: &str| glyd_engine::hub::Entry { path: path.into(), size: 9, blob: String::new(), sha256: None };
+    let entry = |path: &str| glyd_engine::hub::Entry::new(path, 9);
     let files = weights.into_iter().chain(read.split_whitespace()).chain(not.split_whitespace()).map(entry).collect();
     let remote = glyd_engine::hub::Remote {
         repo: "org/name".into(),
