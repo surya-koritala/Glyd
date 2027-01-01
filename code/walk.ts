@@ -701,11 +701,11 @@ const parts: Record<string, () => Promise<void>> = {
     await byItself("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
     // (No is the first answer, and the question is in the prompt again)
     const ASKS = /Send this chat to Other \(this project's\) \/ There/
-    /** Until the window says `words`, however it breaks them into lines: an address, too, may stand on two. */
-    const says = async (window: Window, words: string) => {
+    /** Until the window says one of `words`, however it breaks them into lines: an address, too, may stand on two. */
+    const says = async (window: Window, ...words: string[]) => {
       const close = (text: string) => text.replace(/[\s\u2500-\u259f]+/g, "")
-      for (const end = Date.now() + 30_000; Date.now() < end; await Bun.sleep(50)) if (close(window.screen.text()).includes(close(words))) return
-      throw new Error(`it does not say: ${words}\n${window.screen.text()}`)
+      for (const end = Date.now() + 30_000; Date.now() < end; await Bun.sleep(50)) if (words.some((one) => close(window.screen.text()).includes(close(one)))) return
+      throw new Error(`it does not say: ${words.join(" or: ")}\n${window.screen.text()}`)
     }
     const yes = async (window: Window, asks: RegExp) => {
       await window.see(asks, 60)
@@ -722,7 +722,8 @@ const parts: Record<string, () => Promise<void>> = {
         await Bun.sleep(3000)
         must(other.came.length === 0, "it went there before they said yes")
         window.type("\r")
-        await says(window, "Nothing was sent. Your question is in the prompt again.")
+        // (one notice stands there at a time, and the order of the two is the computer's)
+        await says(window, "Nothing was sent. Your question is in the prompt again.", "it is asked only after your yes. Nothing was sent.")
         await Bun.sleep(1500)
         must(other.came.length === 0, "it went there after a no")
         must(/SECRET/.test(window.screen.text()), `their question is gone:\n${window.screen.text()}`)
