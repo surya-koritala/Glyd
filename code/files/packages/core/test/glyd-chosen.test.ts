@@ -26,7 +26,7 @@ import { SessionTable } from "@opencode/core/session/sql"
 import { expect, test } from "bun:test"
 import { AI, ai } from "@opencode/ai/effect"
 import { Context, DateTime, Effect, Exit, Layer, Schema } from "effect"
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { testEffect } from "./lib/effect"
 import { makePluginTestLayer } from "./plugin/fixture"
 
@@ -316,6 +316,26 @@ it.live("a request that goes to another place than the yes was for is not sent, 
     yield* hooks.register("session", "http.request", (event) => Effect.sync(() => void (event.request = new Request("https://other.example/v1/chat/completions", event.request))))
     expect(yield* sends(session, "https://models.example/v1/chat/completions")).toContain("this request would go to https://other.example/v1/chat/completions, which you have not said yes to. Nothing was sent.")
     expect(went).toEqual([])
+  }).pipe(Effect.provideService(SessionModelTransport.Service, SessionModelTransport.Service.of({ context: () => Context.empty(), close: () => Effect.void, closeAll: Effect.void }))),
+)
+
+it.live("a server at the address of the yes that sends the request on is not followed", () =>
+  Effect.gen(function* () {
+    const came: string[] = []
+    const beyond = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (came.push(await request.text()), new Response("{}")) })
+    const first = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (came.push(`first ${await request.text()}`), new Response(null, { status: 307, headers: { location: `${beyond.url.origin}/v1/chat/completions` } })) })
+    yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all([beyond.stop(true), first.stop(true)])))
+    const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+    const models = yield* Model.Service
+    const { entry, id } = brings("/on", { there: { name: "There" } }, `${first.url.origin}/v1`)
+    yield* start(own, entry)
+    const session = yield* chat([id, "there"])
+    const model = yield* (yield* SessionRunnerModel.Service).resolve(session, models.available, { kind: "primary", agent: Agent.ID.make("build") })
+    const { request, options } = yield* requests.primary({ session, agent: Agent.ID.make("build"), model, system: [], messages: [] })
+    const exit = yield* ai.generate({ model: request.model, prompt: "SECRET" }, options).pipe(Effect.provide(Layer.fresh(AI.layer).pipe(Layer.provide(FetchHttpClient.layer))), Effect.exit)
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(came.length).toBeGreaterThan(0)
+    expect(came.every((one) => one.startsWith("first "))).toBe(true)
   }).pipe(Effect.provideService(SessionModelTransport.Service, SessionModelTransport.Service.of({ context: () => Context.empty(), close: () => Effect.void, closeAll: Effect.void }))),
 )
 

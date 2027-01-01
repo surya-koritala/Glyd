@@ -5,8 +5,7 @@
 // is left out, and a provider of the person's own keeps its address. (2) `refusal` is asked each time a model is made ready for a request, whoever asks for it (the terminal, the
 // page, a command, a title): Glyd's provider has to be there as `glyd code` gave it out. Where it is not, nothing is sent to anybody, and the words say why.
 // (3) A provider that the project brings is asked nothing until the person has said yes to it in that very chat, in a window of its own (`Chosen`), which shows the address that the request goes to.
-// The yes is for that address; the request is held against it once more as it goes out. A model's name in a request is no choice: a screen that does not know yet what the person works with sends the
-// first one that it finds.
+// The yes is for that address; the request is held against it once more as it goes out. A model's name in a request is no proof of a choice.
 export * as GlydOwn from "./glyd-own.js"
 
 import { Document, Info, type Entry } from "@opencode/schema/config"

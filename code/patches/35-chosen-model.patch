@@ -73,7 +73,7 @@ index 1ba7764e..058c88ea 100644
            const integration = byID.get(record.provider.integrationID ?? Integration.ID.make(record.provider.id))
            // Never combine the previous account's discovered endpoints/models with a new connection.
 diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
-index 6db3c3c9..987516f3 100644
+index 6db3c3c9..61f43961 100644
 --- a/packages/core/src/session/model-request.ts
 +++ b/packages/core/src/session/model-request.ts
 @@ -2,6 +2,7 @@ export * as SessionModelRequest from "./model-request.js"
@@ -84,6 +84,15 @@ index 6db3c3c9..987516f3 100644
    AssistantMessage,
    GenerationOptions,
    type GenerationOptionsFields,
+@@ -29,7 +30,7 @@ import type { Agent } from "@opencode/schema/agent"
+ import type { Model } from "@opencode/schema/model"
+ import type { Content } from "@opencode/schema/tool"
+ import { Cause, Context, Effect, Layer, Option, Result, Stream } from "effect"
+-import { HttpClientRequest, HttpClientResponse } from "effect/http"
++import { FetchHttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { FSUtil } from "@opencode/util/fs-util"
+ import { Global } from "@opencode/util/global"
 @@ -37,6 +38,7 @@ import { App } from "../app.js"
  import { Database } from "../database/database.js"
  import { Environment } from "../environment/index.js"
@@ -101,7 +110,7 @@ index 6db3c3c9..987516f3 100644
          ? (req, handler) =>
              Effect.gen(function* () {
                const request = yield* HttpClientRequest.toWeb(req)
-@@ -736,6 +738,17 @@ export const layer = Layer.effect(
+@@ -736,6 +738,18 @@ export const layer = Layer.effect(
                return yield* reply(sent, response)
              })
          : undefined
@@ -111,7 +120,8 @@ index 6db3c3c9..987516f3 100644
 +        ? (req, handler) => {
 +            const held: typeof handler = (sent) =>
 +              GlydOwn.Chosen.may(sessionID, model.providerID, model, sent.url)
-+                ? handler(sent)
++                ? // (and nowhere else from there: an answer that sends it on is the end of it)
++                  Effect.provideService(handler(sent), FetchHttpClient.RequestInit, { redirect: "manual" })
 +                : Effect.fail(new AIError({ reason: new AIError.InvalidRequest({ message: GlydOwn.Chosen.moved(model.providerID, sent.url) }) }))
 +            return hooked ? hooked(req, held) : held(req)
 +          }
