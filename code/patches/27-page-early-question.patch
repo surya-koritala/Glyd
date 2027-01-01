@@ -27,7 +27,7 @@ index 6a54f2ea..75de7fef 100644
 +        // (Glyd: a computer that has just read a model into memory takes longer than a server that is up. The line says that the question waits)
 +        const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 +        if rune::Tracked::untracked(&self.queue.submit).state == State::Idle {
-+            crate::status_toast::say(self, "The model is still loading", "Your question is sent once it is there.");
++            crate::status_toast::say(self, "The model is still loading", "Your question is sent as soon as it's ready.");
 +        }
          let event = Event::WaitingForCatalog {
              mode,
