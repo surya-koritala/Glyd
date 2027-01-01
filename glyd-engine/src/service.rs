@@ -3968,6 +3968,19 @@ impl Server {
         true
     }
 
+    /// `claim` for the pull that `s` asks for, which waits for one that is ending: a person stops a download and goes on with it at once, and the service sees that the first one's client
+    /// left with its next look only. Another that goes on refuses this one, after that while.
+    fn claim_soon(&self, repos: &[String], s: &mut Stream) -> bool {
+        let until = Instant::now() + Duration::from_secs(15);
+        while !self.claim(repos) {
+            if Instant::now() >= until || client_left(s) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
     fn unclaim(&self, repos: &[String]) {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         for r in repos {
@@ -4020,8 +4033,8 @@ impl Server {
         let fit = stream.then(|| (self.admin.store.fit)(&level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"))));
         // (no delete of any copy of the model while it is pulled, nor a second pull of it)
         let claimed = models::repos_of(&repo, None).unwrap_or_else(|_| vec![repo.clone()]);
-        if !self.claim(&claimed) {
-            return fail(s, 409, &format!("{name} is being pulled or deleted now: GET /v1/glyd/events follows it"));
+        if !self.claim_soon(&claimed, s) {
+            return fail(s, 409, &format!("{name} is being downloaded or deleted right now. Try again once that's done."));
         }
         let mut alive = !stream
             || s
@@ -4188,7 +4201,7 @@ impl Server {
         let (repo, level) = hub_model(name, &self.manifest)?;
         let repos = models::repos_of(&repo, level.as_deref()).map_err(|why| (400, why))?;
         if !self.claim(&repos) {
-            return Err((409, format!("{name} is being pulled or deleted now")));
+            return Err((409, format!("{name} is being downloaded or deleted right now. Try again once that's done.")));
         }
         if let Err(why) = self.pool.hold_out(&repos) {
             self.unclaim(&repos);
@@ -10809,6 +10822,18 @@ pub(crate) mod tests {
         assert!(asked < 100, "{asked} of the 100 ranges asked for: the pull went on");
         let kept_now = kept();
         assert_eq!(kept_now, 25, "{kept_now} ranges kept, of the 25 the storage answered: a range it held was fetched after the pull stopped");
+        // gone on with before the service has seen that the client left: the next one waits for the first one's end, and is not refused
+        mock.hold_from(held_from);
+        let s = open(r#"{"model":"org/model"}"#);
+        let begun =
+            std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(20)).ok()).any(|v| v["event"] == "pulling" && v["file"] == "model.safetensors");
+        assert!(begun, "the third pull never began with the weights");
+        drop(s);
+        let next = std::thread::spawn(move || http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model","stream":false}"#));
+        std::thread::sleep(Duration::from_millis(300));
+        mock.open();
+        assert_eq!(next.join().unwrap(), (200, "{\"status\":\"success\"}".to_string()));
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), weights);
         sv.pool.shutdown();
         let _ = std::fs::remove_dir_all(&cache);
     }
