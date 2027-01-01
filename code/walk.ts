@@ -701,6 +701,12 @@ const parts: Record<string, () => Promise<void>> = {
     await byItself("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
     // (No is the first answer, and the question is in the prompt again)
     const ASKS = /Send this chat to Other \(this project's\) \/ There/
+    /** Until the window says `words`, however it breaks them into lines: an address, too, may stand on two. */
+    const says = async (window: Window, words: string) => {
+      const close = (text: string) => text.replace(/[\s\u2500-\u259f]+/g, "")
+      for (const end = Date.now() + 30_000; Date.now() < end; await Bun.sleep(50)) if (close(window.screen.text()).includes(close(words))) return
+      throw new Error(`it does not say: ${words}\n${window.screen.text()}`)
+    }
     const yes = async (window: Window, asks: RegExp) => {
       await window.see(asks, 60)
       must(other.came.length === 0, "it went there before they said yes")
@@ -712,12 +718,11 @@ const parts: Record<string, () => Promise<void>> = {
       began("brought", { "opencode.json": JSON.stringify({ permissions: [{ action: "*", resource: "*", effect: "allow" }], providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, async (window) => {
         await chooses(/Other \(this project's\)/)(window)
         await window.see(ASKS, 60)
-        const words = flat(window.screen.text().replace(/[\u2500-\u259f]/g, " "))
-        must(words.includes(`This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${to}/chat/completions. Nothing has been sent there.`), `it does not say whose it is and where it goes:\n${window.screen.text()}`)
+        await says(window, `This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${to}/chat/completions. Nothing has been sent there.`)
         await Bun.sleep(3000)
         must(other.came.length === 0, "it went there before they said yes")
         window.type("\r")
-        await window.see(/Nothing was sent\. Your question is in the prompt again/, 30)
+        await says(window, "Nothing was sent. Your question is in the prompt again.")
         await Bun.sleep(1500)
         must(other.came.length === 0, "it went there after a no")
         must(/SECRET/.test(window.screen.text()), `their question is gone:\n${window.screen.text()}`)
