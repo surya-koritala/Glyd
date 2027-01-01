@@ -96,7 +96,7 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=1" --jq '"runners: \(.total_count)"' || { echo "::error::GH_RUNNER_TOKEN cannot list the runners (Administration: read and write)"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/actions/variables/AWS_REGION" --jq '"variables: read"' || { echo "::error::GH_RUNNER_TOKEN cannot read variables (Variables: read and write)"; exit 1; }
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -169,7 +169,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts/aws
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
