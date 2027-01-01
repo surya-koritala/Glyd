@@ -1521,18 +1521,23 @@ impl Hub {
         done: &AtomicU64,
         has_come: &dyn Fn(u64, u64),
     ) -> Res<()> {
-        let mut from = 0;
-        self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, len, done, &mut |got, bytes| {
+        let (mut from, mut to) = (0, 0);
+        let r = self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, len, done, &mut |got, bytes| {
             file.write_all_at(bytes, at + got).map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })?;
             // (a try that is made again begins at the range's start)
             from = from.min(got);
-            let to = got + bytes.len() as u64;
+            to = got + bytes.len() as u64;
             if to - from >= PIECE {
                 has_come(a + from, a + to);
                 from = to;
             }
             Ok(())
-        })
+        });
+        // (stopped, or cut off for good: what came after the last whole piece is written, and told too)
+        if r.is_err() && to > from {
+            has_come(a + from, a + to);
+        }
+        r
     }
 
     /// Bytes `a .. a + out.len()` of a file of the repo into `out` (a weight read straight into memory: src/stream.rs), tried again as a download's are.
