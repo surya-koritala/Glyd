@@ -72,7 +72,7 @@ function Uninstall-Glyd {
     }
     foreach ($f in $ours) {
         # (and the file a running program was moved aside to: `.old`)
-        foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old"), (Join-Path $Home_ "$f.new")) {
+        foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old"), (Join-Path $Home_ "$f.new"), (Join-Path $Home_ "$f.writing")) {
             if (-not (Test-Path -LiteralPath $p)) { continue }
             try { Remove-Item -Force -LiteralPath $p; $gone += $p }
             catch { $stuck += $p }

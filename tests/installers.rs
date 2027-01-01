@@ -81,9 +81,10 @@ fn braces_pair(text: &str) -> Result<(), String> {
 }
 
 /// The endings under which one of the installer's files may lie beside itself in the install folder, and who puts it there.
-const BESIDE_ITSELF: [(&str, &str); 2] = [
+const BESIDE_ITSELF: [(&str, &str); 3] = [
     (".old", "the program that runs, moved aside by install.ps1 and by glyd update"),
     (".new", "the next one, copied beside it first by install.ps1 and by glyd update"),
+    (".writing", "the next one while glyd update still writes it"),
 ];
 
 /// The endings with which the uninstall removes each file `$f` of the installer's: "" for its own name. They are read from its one `foreach ($p in ...) {` with lines of its own
@@ -181,7 +182,7 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
     // (each of those names is one of the installer's files in its folder, as it is or with an ending that Glyd itself gives it there, and none of these is left behind)
     let mut endings = endings_removed(&body).unwrap();
     endings.sort();
-    assert_eq!(endings, ["", ".new", ".old"], "{BESIDE_ITSELF:?}");
+    assert_eq!(endings, ["", ".new", ".old", ".writing"], "{BESIDE_ITSELF:?}");
     // (and who gives them does: the install part of this script, and glyd update, which gives no other)
     let update = include_str!("../src/bin/glyd/update.rs");
     assert!(update.contains("let beside = |n: &str, what: &str| dir.join(format!(\"{n}.{what}\"));"), "how glyd update names a file beside another");
@@ -189,12 +190,12 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
     by_update.sort();
     by_update.dedup();
     assert_eq!(by_update, endings[1..], "what glyd update puts beside a file");
-    for (ending, who) in BESIDE_ITSELF {
+    for (ending, who) in BESIDE_ITSELF.iter().filter(|(_, who)| who.contains("install.ps1")) {
         let puts = |l: &str| l.contains(&format!("\"$f{ending}\"")) || l.contains(&format!("\"$dest{ending}\""));
         assert!(install.lines().any(|l| puts(l) && (l.contains("Copy-Item") || l.contains("Move-Item"))), "{ending}: {who}");
     }
     // (and the reading sees what would not be: a name from elsewhere, one that leads out of the folder, an ending that nobody writes, a pattern, a second list)
-    let planted = |by: &str| endings_removed(&body.replacen("(Join-Path $Home_ \"$f.new\")) {", &format!("(Join-Path $Home_ \"$f.new\"), {by}) {{"), 1));
+    let planted = |by: &str| endings_removed(&body.replacen("(Join-Path $Home_ \"$f.writing\")) {", &format!("(Join-Path $Home_ \"$f.writing\"), {by}) {{"), 1));
     for by in [
         "(Join-Path $env:USERPROFILE $f)",
         "(Join-Path $env:TEMP \"$f.new\")",

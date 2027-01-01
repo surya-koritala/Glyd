@@ -436,8 +436,9 @@ fn remove_soon(p: &Path, most: Duration) {
 
 /// How long a file that is ready waits for its place, while nothing has been changed yet.
 const PLACE: Duration = Duration::from_secs(60);
-/// How long one waits while others have been changed already, and what is taken away at the end.
-const SHORT: Duration = Duration::from_secs(10);
+/// How long one waits while others have been changed already, and what is taken away at the end. (Eight of a thousand programs just started were held by GitHub's Windows, most for less
+/// than half a second, two for 7 and 10.)
+const SHORT: Duration = Duration::from_secs(30);
 
 /// Where a test cuts off the swap (`Cut::No` in the program): `Stop(i)` before the i-th file as a power cut or a kill would (nothing is undone), `Fail(i)`
 /// at the i-th file as a file that cannot be moved would (what was done is undone), `Lost(i)` too, and none of those moved aside before it can be put back.
