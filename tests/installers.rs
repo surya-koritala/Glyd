@@ -532,7 +532,7 @@ fn install_sh_ends_on_what_doctor_finds_in_short_and_one_sentence() {
 fn install_sh_puts_one_line_in_the_shells_startup_file_and_takes_it_out_again() {
     let install = script("install.sh");
     let funcs = ["path_line", "on_path", "off_path"].map(|n| sh_function(&install, n)).concat();
-    assert!(sh_function(&install, "next_is").contains("\n  if on_path; then") && sh_function(&install, "first_chat").contains("elif on_path; then"));
+    assert!(sh_function(&install, "type_glyd").contains("elif on_path; then"));
     assert!(sh_function(&install, "uninstall").contains("&& off_path\n"));
     let dir = std::env::temp_dir().join(format!("glyd-install-path-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
