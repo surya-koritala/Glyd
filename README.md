@@ -48,7 +48,7 @@ Windows x86_64 (preview), in PowerShell:
 irm https://getglyd.com/install.ps1 | iex
 ```
 
-Then:
+Then type `glyd`: it lists the models that suit your computer and downloads the one you choose. With a model's name:
 
 ```bash
 glyd fit granite4.2:3b      # the plan for this machine: level, context, where each part lives
