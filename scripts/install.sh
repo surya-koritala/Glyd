@@ -3,7 +3,7 @@
 #
 # On Linux with an NVIDIA GPU (x86_64 or aarch64) or an AMD one (x86_64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
-# background service and ends with what `glyd doctor` finds, in short, and the command to type next. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
+# background service and ends on one sentence, `Type glyd to start.`, in a log after what `glyd doctor` finds. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
 # engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with neither,
 # or one older than the engine runs on (NVIDIA: Turing or newer; AMD: RX 6000 or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
 # Glyd's engine too, which runs models there on the CPU backend. An AMD GPU needs AMD's runtime (HIP), which the program brings from the release where the
@@ -32,8 +32,8 @@
 #   GLYD_NO_SERVICE   1: leave out the background service that the engine install sets up (a user unit of this account, 127.0.0.1:11434; docs/service.md)
 #   GLYD_NO_PATH      1: leave your shell's startup file as it is. Else, where typing glyd does not reach the one installed, one line at the end of it (.bashrc,
 #                     .zshrc, or a file of its own for fish) puts ~/.local/bin on the PATH of every new terminal; --uninstall takes that line out again
-#   GLYD_NO_START     1: end on the command to type. Else, with a person at the terminal, the install goes on with glyd run, which finds a model that fits this
-#                     computer, says how large its download is and asks before it
+#   GLYD_NO_START     1: end on that sentence. Else, with a person at the terminal, the install asks whether to start now, and glyd then lists the models that suit
+#                     this computer, each with the size of its download, and downloads none without a yes
 #   GLYD_VERBOSE      1: every step in full, as a log has it
 #   GLYD_ENGINE       gpu, cpu or none, or the option --engine=gpu|cpu|none (curl -LsSf https://getglyd.com/install.sh | sh -s -- --engine=cpu): on Linux, what to
 #                     install whatever GPU it finds: gpu, the compression program and Glyd's engine for a GPU (with the service and glyd doctor), even
@@ -131,7 +131,7 @@ glyd_reached() {
   [ "$first" = "$bin/glyd" ] || { [ -n "$first" ] && [ "$first" -ef "$bin/glyd" ]; } 2>/dev/null
 }
 
-# Where another glyd comes first on PATH (an earlier release's Python tool, a pip install of glyd, or a program of another's): said here, and next_is says last what to do.
+# Where another glyd comes first on PATH (an earlier release's Python tool, a pip install of glyd, or a program of another's): said here, and type_glyd says last what to type.
 check_first() {
   if glyd_reached || [ -z "$first" ]; then return 0; fi
   warn "another glyd comes first on your PATH: $first. Typing glyd reaches that one, not $bin/glyd, the one just installed, until $bin comes first."
@@ -152,7 +152,7 @@ path_line() {
   esac
 }
 
-# Every new terminal finds glyd: the line at the end of the shell's startup file, once. Returns 1 where it was not written (next_is then says what to type).
+# Every new terminal finds glyd: the line at the end of the shell's startup file, once. Returns 1 where it was not written (type_glyd then says the whole path).
 on_path() {
   [ "${GLYD_NO_PATH:-}" != 1 ] && path_line "${SHELL:-}" || return 1
   if [ -f "$rc" ] && grep -qxF -e "$line" "$rc" 2>/dev/null; then return 0; fi
@@ -185,44 +185,30 @@ goes_on() {
     && "$bin/glyd" help run 2>/dev/null | grep -q 'With no MODEL'
 }
 
-# The last step for a person (with the options $@): glyd run finds a model, asks and opens the chat. What it ends with is not this install's: Glyd is installed either way.
-first_chat() {
-  if glyd_reached; then again="To chat again: glyd run"
-  elif on_path; then again="To chat again, in a new terminal: glyd run"
-  else again="To chat again: $bin/glyd run"; fi
+# The last words of an install, one sentence ($1: what stands after `to start`; $2: what is typed behind glyd). An installer cannot change the PATH of the terminal it was typed in: where
+# typing glyd does not reach the one just installed there, a new terminal does, and the whole path does everywhere.
+type_glyd() {
+  if glyd_reached; then say "Type glyd${2:+ $2} to start${1:-}."
+  elif on_path; then say "Open a new terminal and type glyd${2:+ $2} to start${1:-}. (In this one: $bin/glyd${2:+ $2})"
+  else say "Type $bin/glyd${2:+ $2} to start${1:-}."; fi
+}
+
+# The last step for a person (with the options $@): glyd lists the models that suit this computer, asks and opens one. What it ends with is not this install's: Glyd is installed either way.
+start_now() {
+  # (an option is the command's own: glyd with nothing behind it is its run)
+  [ $# = 0 ] || set -- run "$@"
+  echo
+  printf 'Start now? [Y/n] '
+  read -r answer </dev/tty || answer=n
+  case "$answer" in
+    [nN]*) type_glyd "" "$*"; return 0 ;;
+  esac
   finish
   tmp=
   echo
-  "$bin/glyd" run "$@" </dev/tty || true
+  "$bin/glyd" "$@" </dev/tty || true
   echo
-  say "$again"
-}
-
-# The last words of an install: the command to type next ($1), and what there is to say of it (the lines after it). Where typing glyd does not reach the one just installed
-# (its folder is not on PATH, or another's comes first), the line that puts the folder first is said before the command, so that the two work as they are copied, and after
-# it how every new terminal has it.
-next_is() {
-  puts_first="export PATH=\"$bin:\$PATH\""
-  say "Next:"
-  echo
-  glyd_reached || printf '    %s\n' "$puts_first"
-  printf '    %s\n\n' "$1"
-  shift
-  printf '%s\n' "$@"
-  if glyd_reached; then return 0; fi
-  if on_path; then
-    echo "The export line is for this terminal."
-    return 0
-  fi
-  case "$os-${SHELL:-}" in
-    *-*/zsh) startup=.zshrc ;;
-    Darwin-*/bash) startup=.bash_profile ;;
-    *-*/bash) startup=.bashrc ;;
-    *)
-      printf '%s\n' "The export line is for this terminal. For every new one, put it in your shell's" "startup file (~/.bashrc for bash, ~/.zshrc for zsh)."
-      return 0 ;;
-  esac
-  printf 'The export line is for this terminal. For every new one:\n\n    echo '\''%s'\'' >> ~/%s\n' "$puts_first" "$startup"
+  type_glyd " again" "$*"
 }
 
 # What install_cli says it installs for the platform $1: on a Mac the release's glyd, whose engine is linked in and runs models on the Apple GPU or
@@ -277,7 +263,9 @@ install_cli() {
   for f in glyd glyd-store; do ln -sf "$cli/$f" "$bin/$f"; done
   step "$("$bin/glyd" --version | head -n 1) is installed in $cli, linked from $bin (glyd, glyd-store)"
   check_first
-  [ -n "${engine_follows:-}" ] || next_is "glyd" "It shows the commands. glyd FILE -o FILE.glyd compresses a file, and" "glyd FILE.glyd -o FILE gives it back."
+  [ -z "${engine_follows:-}" ] || return 0
+  say "glyd FILE -o FILE.glyd compresses a file, and glyd FILE.glyd -o FILE gives it back."
+  type_glyd
 }
 
 # Whether Glyd's Python tool of an earlier release is installed here (uv's tool list): the vLLM path, which was removed in v0.36.0. This installer
@@ -530,25 +518,23 @@ uninstall() {
   [ -z "$first" ] || say "Another glyd is still on your PATH: $first (Homebrew's, pip's or one of your own; this installer did not make it)."
 }
 
-# The end of an install of the engine for a GPU: what glyd doctor finds, and the command to type next. Of doctor, a few lines and in full only what there is to fix (--short;
-# all of it from a release that has no short form, up to 0.43.0). Where no GPU answered (`choose` left found empty; --engine=gpu asked for it all the same), doctor's
-# exit status 0 is true of the CPU backend, which is what a run uses until a GPU and its driver are here: it is said, not glyd run granite4.2:3b.
+# The end of an install for a GPU. A person is asked whether to start now where nothing is missing. Else what `glyd doctor` finds (its short form: a few lines, and in full only what there is to
+# fix; all of it from a release that has no short form, up to 0.43.0), and the sentence of every install. Where no GPU answered (`choose` left found empty; --engine=gpu asked for it all the
+# same), doctor's exit status 0 is true of the CPU backend, which is what a run uses until a GPU and its driver are here: that is said.
 ended() {
   if "$bin/glyd" help doctor 2>/dev/null | grep -q -e --short; then short=--short; else short=; fi
   [ -z "${brief:-}" ] || installed
   if [ -n "${found:-}" ] && goes_on && "$bin/glyd" doctor $short >/dev/null 2>&1; then
-    first_chat
+    start_now
     return 0
   fi
   say "This computer${short:+ (glyd doctor says all of it)}:"
   if ! "$bin/glyd" doctor $short; then
-    next_is "glyd doctor" "Do what each fix: line above says first: this then checks again."
+    say "Something is missing: do what each fix: line above says first."
   elif [ -z "${found:-}" ]; then
-    [ "${choice:-}" = gpu ] && [ -z "${GLYD_ENGINE:-}" ] || say "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor."
-    next_is "glyd fit granite4.2:3b" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b then runs it, on the CPU until a GPU answers."
-  else
-    next_is "glyd run granite4.2:3b" "glyd ls --all lists the models of the last six months, and glyd pull MODEL" "downloads one without running it."
+    [ "${choice:-}" = gpu ] && [ -z "${GLYD_ENGINE:-}" ] || say "No NVIDIA GPU answered here (nvidia-smi), so Glyd uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor."
   fi
+  type_glyd
 }
 
 main() {
@@ -589,13 +575,12 @@ main() {
     install_cli
     if [ -n "$brief" ]; then installed; fi
     if goes_on; then
-      first_chat
-    elif "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked'; then
-      next_is "glyd fit granite4.2:3b" "It says whether that model fits this Mac's memory, and whether the Apple GPU or" "the CPU runs it. glyd run granite4.2:3b then runs it."
-    else
-      say "Release $GLYD_VERSION's glyd for the Mac has the compression commands alone: the releases after 0.37.0 link the engine in (GLYD_VERSION=... chooses one)."
-      next_is "glyd" "It shows the commands."
+      start_now
+      return 0
     fi
+    "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked' \
+      || say "Release $GLYD_VERSION's glyd for the Mac has the compression commands alone: the releases after 0.37.0 link the engine in (GLYD_VERSION=... chooses one)."
+    type_glyd
     return 0
   fi
   choose
@@ -605,16 +590,17 @@ main() {
     install_engine
     if [ -n "${brief:-}" ]; then installed; fi
     if [ -n "${nodriver:-}" ]; then
-      next_is "sudo apt install nvidia-driver-$DRIVER_MIN" "That is Ubuntu's; other systems have NVIDIA's driver under another name." "Then restart the computer and type: glyd run granite4.2:3b"
+      say "First install NVIDIA's driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN) and restart the computer."
+      type_glyd
       return 0
     fi
     if goes_on; then
       # shellcheck disable=SC2086  # (two words, or none)
-      first_chat ${found:+--device cpu}
+      start_now ${found:+--device cpu}
       return 0
     fi
     # (--device cpu where a GPU answered: a run would take the GPU)
-    next_is "glyd fit granite4.2:3b${found:+ --device cpu}" "It says whether that model fits this computer's memory." "glyd run granite4.2:3b${found:+ --device cpu} then runs it on the CPU (correct and slow)."
+    type_glyd "" "${found:+run --device cpu}"
   elif [ "$choice" = none ]; then
     install_cli
   elif [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then
