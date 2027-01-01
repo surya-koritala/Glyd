@@ -12,17 +12,19 @@ export const MODELS = { "larger:1b": "stand/Larger", "smaller:1b": "stand/Smalle
 
 /** What the model of `tiny` answers, whatever it is asked. (No word stands in it twice: each leads to the next.) */
 export const ANSWER = "This is the small model on this computer."
+/** A model that is on the Hub and not in the catalog: it has the agent's tool start the agent `general`, whatever it is asked. */
+export const CALLER = "stand/Caller"
+export const CALL = ["<tool_call>", "\n<function=subagent>\n<parameter=agent>\ngeneral\n</parameter>\n<parameter=description>\nLook here\n</parameter>\n<parameter=prompt>\nSECRET for the agent\n</parameter>\n</function>\n", "</tool_call>"]
 
 /**
  * A model in `folder` that answers `ANSWER` at once on a processor, with the chat template of the one in `from`: one layer that adds nothing, and a last matrix that has after
- * each word of the answer the next one. A word is one token, known or not, as with a real model about four letters are.
+ * each word of the answer the next one. A word is one token, known or not, as with a real model about four letters are. `says`: what it says instead, a token each.
  */
-export async function tiny(folder: string, from: string) {
+export async function tiny(folder: string, from: string, says = ANSWER.match(/ ?[A-Za-z]+|[^]/g)!) {
   await mkdir(folder, { recursive: true })
   for (const name of ["tokenizer_config.json", "generation_config.json"]) await copyFile(path.join(from, name), path.join(folder, name))
   const words = JSON.parse(await readFile(path.join(from, "tokenizer.json"), "utf8")) as { pre_tokenizer: object; model: { vocab: Record<string, number> } }
   const vocab = words.model.vocab
-  const says = ANSWER.match(/ ?[A-Za-z]+|[^]/g)!
   for (const one of says) vocab[one] ??= Object.keys(vocab).length
   words.pre_tokenizer = { type: "Split", pattern: { Regex: " ?[A-Za-z]+|[\\s\\S]" }, behavior: "Isolated", invert: false }
   await writeFile(path.join(folder, "tokenizer.json"), JSON.stringify(words))
@@ -97,9 +99,9 @@ export class Hub {
 
   private constructor(private readonly repos: Record<string, Repo>) {}
 
-  /** With the files of these two folders. */
-  static async of(larger: string, smaller: string) {
-    const hub = new Hub({ [MODELS["larger:1b"]]: await repo(larger), [MODELS["smaller:1b"]]: await repo(smaller) })
+  /** With the files of these folders. */
+  static async of(larger: string, smaller: string, caller: string) {
+    const hub = new Hub({ [MODELS["larger:1b"]]: await repo(larger), [MODELS["smaller:1b"]]: await repo(smaller), [CALLER]: await repo(caller) })
     await hub.mend()
     return hub
   }
@@ -143,7 +145,7 @@ export class Hub {
   private async answer(url: string, method: string, range: string | undefined, response: import("node:http").ServerResponse) {
     const at = url.split("?")[0]!
     this.asked.push(range ? `${at} ${range}` : at)
-    const repo = Object.values(MODELS).find((one) => at === `/api/models/${one}` || at.startsWith(`/api/models/${one}/revision/`) || at.startsWith(`/${one}/resolve/`))
+    const repo = Object.keys(this.repos).find((one) => at === `/api/models/${one}` || at.startsWith(`/api/models/${one}/revision/`) || at.startsWith(`/${one}/resolve/`))
     let body: Buffer | undefined
     const headers: Record<string, string> = {}
     if (repo && at.startsWith("/api/")) body = Buffer.from(JSON.stringify({ id: repo, sha: COMMIT, gated: false, siblings: this.repos[repo]!.listing }))

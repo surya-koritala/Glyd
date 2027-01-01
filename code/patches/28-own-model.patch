@@ -1,0 +1,574 @@
+Whose model: what a person writes goes to the model on their computer, or to another provider where they chose it: in the list of models, by the agent they pick, or in their own settings. What a project's files say of models for its agents, commands and tasks is read without other providers' (files/: glyd-own.ts), and the chat says so where such an agent is called. A provider that a project brings stands by itself, under a name of its own, and gets no key and no sign-in of the person's. Each time a model is made ready for a request, Glyd's provider has to be there as `glyd code` gave it out; where a project's settings turn it off or change the way to it nothing is sent, and the words say why. In the terminal the question stays in the prompt.
+
+diff --git a/packages/core/src/config.ts b/packages/core/src/config.ts
+index 1a8cfa1f..ecfbf5a7 100644
+--- a/packages/core/src/config.ts
++++ b/packages/core/src/config.ts
+@@ -8,6 +8,7 @@ import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
+ import { Context, Effect, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
+ import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
+ import { App } from "./app.js"
++import { GlydOwn } from "./glyd-own.js"
+ import { Credential } from "./credential.js"
+ import { FlagResolve } from "./flag/resolve.js"
+ import { Bus } from "./bus.js"
+@@ -208,11 +209,13 @@ export const layer = (options?: Options) =>
+         return new Document({ type: "document", ...(path ? { path } : {}), info })
+       })
+ 
+-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
++      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>, project = false) {
+         const text = yield* fs.readFileStringSafe(filepath)
+         if (text === undefined) return
+         references.add(filepath)
+-        return yield* loadDocument({ type: "path", path: filepath, text, references }, AbsolutePath.make(filepath))
++        const document = yield* loadDocument({ type: "path", path: filepath, text, references }, AbsolutePath.make(filepath))
++        // (no key and no file of the person's is filled in for a provider of the project's. files/: glyd-own.ts)
++        return project && document && /\{(?:env|file):/.test(text) ? GlydOwn.keyless(document, yield* parseInfo(text, filepath)) : document
+       })
+ 
+       const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry, references: Set<string>) {
+@@ -332,10 +335,10 @@ export const layer = (options?: Options) =>
+         return document ? [document] : []
+       })
+ 
+-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
++      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>, project = false) {
+         return [
+           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
+-            loadFile(path.join(directory, file), references),
++            loadFile(path.join(directory, file), references, project),
+           ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
+           new Directory({ type: "directory", path: directory }),
+         ]
+@@ -343,7 +346,7 @@ export const layer = (options?: Options) =>
+ 
+       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
+         const references = new Set<string>()
+-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references)).pipe(
++        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references, true)).pipe(
+           Effect.orDie,
+           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
+         )
+@@ -403,7 +406,7 @@ export const layer = (options?: Options) =>
+           : []
+         const projectSupplementary = yield* Effect.forEach(
+           sources.project.filter((root) => root.present),
+-          (root) => loadDirectory(root.path, references),
++          (root) => loadDirectory(root.path, references, true),
+         ).pipe(
+           Effect.orDie,
+           Effect.map((entries) => entries.flat()),
+@@ -429,19 +432,20 @@ export const layer = (options?: Options) =>
+             ),
+           ),
+         )
+-        const below = [
++        const above = [...content, ...managedSettings]
++        const own = [
+           ...managedPolicies,
+           ...integrated.map((result) => result.document),
+           ...wellknownDocuments.flat(),
+           ...globalSupplementary,
+           ...explicit,
+-          ...direct,
+-          ...projectSupplementary,
+         ]
+-        const above = [...content, ...managedSettings]
++        // (a file in the project does not choose where the person's words go. files/: glyd-own.ts)
++        const providers = GlydOwn.named([...own, ...above])
++        const below = [...own, ...GlydOwn.inFolder([...direct, ...projectSupplementary], providers, location.project.directory)]
+         // Config can't read the Flag service, which reads Config, so it resolves project_overlay from everything but
+         // the overlay itself.
+-        const overlay = FlagResolve.resolve({ entries: [...below, ...above], channel: app.channel, overrides })
++        const overlay = FlagResolve.resolve({ entries: [...own, ...above], channel: app.channel, overrides })
+           .project_overlay.enabled
+           ? yield* ConfigDiscovery.overlay(options)
+           : undefined
+diff --git a/packages/core/src/config/plugin/agent.ts b/packages/core/src/config/plugin/agent.ts
+index 48a801c5..05a42a3f 100644
+--- a/packages/core/src/config/plugin/agent.ts
++++ b/packages/core/src/config/plugin/agent.ts
+@@ -4,9 +4,11 @@ import { define } from "@opencode/plugin/effect/plugin"
+ import { Document, Info, type Entry } from "@opencode/schema/config"
+ import { ConfigAgent } from "@opencode/schema/config/agent"
+ import path from "path"
+-import { Effect, Result, SchemaIssue, SchemaParser } from "effect"
++import { Effect, Option, Result, SchemaIssue, SchemaParser } from "effect"
+ import { Agent } from "../../agent.js"
+ import { Config } from "../../config.js"
++import { GlydOwn } from "../../glyd-own.js"
++import { Location } from "../../location.js"
+ import { ConfigMarkdown } from "../markdown.js"
+ import { ConfigEntryObserver } from "./entry-observer.js"
+ import { FSUtil } from "@opencode/util/fs-util"
+@@ -49,8 +51,13 @@ export const Plugin = define({
+           Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
+           Effect.orElseSucceed(() => undefined),
+         ),
+-      ).pipe(Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)))
++      ).pipe(
++        Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)),
++        Effect.map((documents) => (GlydOwn.ofProject(entry) ? documents.map((document) => GlydOwn.project(document)) : documents)),
++      )
+     })
++    // (for the line in a chat alone)
++    const location = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
+     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
+       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
+     })
+@@ -66,8 +73,6 @@ export const Plugin = define({
+         loaded.documents.flatMap((document) => document.info.permissions ?? []),
+         global.home,
+       )
+-      const configuredDefault = Config.latest(loaded.documents, "default_agent")
+-      if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
+       for (const current of editor.list()) {
+         editor.update(current.id, (agent) => agent.permissions.push(...permissions))
+       }
+@@ -107,6 +112,16 @@ export const Plugin = define({
+       for (const [agentID, isDisabled] of disabled) {
+         if (isDisabled) editor.remove(agentID)
+       }
++      // (files/: glyd-own.ts)
++      const configuredDefault = GlydOwn.first(loaded.documents, (id) => editor.get(Agent.ID.make(id))?.model)
++      if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
++      // (a project's own provider has another name here than the project gave it)
++      const named = (id: string) => loaded.documents.flatMap((document) => Object.entries(document.info.providers ?? {})).findLast(([key, item]) => GlydOwn.called(key) === id && item.name)?.[1].name
++      const name = (id: string) => named(id)?.replace(GlydOwn.MARK, "") ?? id
++      GlydOwn.tell(
++        location?.directory ?? "",
++        new Map(loaded.documents.flatMap((document) => [...GlydOwn.leftOut(document)].map(([agent, of]) => [agent, name(of)] as const))),
++      )
+     })
+   }),
+ })
+diff --git a/packages/core/src/config/plugin/command.ts b/packages/core/src/config/plugin/command.ts
+index 52e4d890..2a196293 100644
+--- a/packages/core/src/config/plugin/command.ts
++++ b/packages/core/src/config/plugin/command.ts
+@@ -10,6 +10,7 @@ import { ChildProcess } from "effect/process"
+ import { Agent } from "../../agent.js"
+ import { Command } from "../../command.js"
+ import { Config } from "../../config.js"
++import { GlydOwn } from "../../glyd-own.js"
+ import { Location } from "../../location.js"
+ import { Session } from "../../session.js"
+ import { SubagentJob } from "../../session/subagent-job.js"
+@@ -27,10 +28,11 @@ export const Plugin = define({
+     const config = yield* Config.Service
+     const fs = yield* FSUtil.Service
+     const loadEntry = Effect.fnUntraced(function* (entry: Entry) {
+-      if (entry.type === "document") return [{ commands: entry.info.commands }]
++      const project = GlydOwn.ofProject(entry)
++      if (entry.type === "document") return [{ commands: entry.info.commands, project }]
+       if (entry.type !== "directory") return []
+       const commands = yield* loadDirectory(fs, entry.path)
+-      return [{ commands: Object.fromEntries(commands.map((command) => [command.name, command.info])) }]
++      return [{ commands: Object.fromEntries(commands.map((command) => [command.name, project ? GlydOwn.command(command.info) : command.info])), project }]
+     })
+     const location = yield* Location.Service
+     const processes = yield* AppProcess.Service
+@@ -57,8 +59,12 @@ export const Plugin = define({
+             description: command.description,
+             execute: (input) =>
+               Effect.gen(function* () {
+-                const agent = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
+-                const commandAgent = agent === undefined ? undefined : (yield* ctx.agent.get({ agentID: agent })).data
++                const wanted = command.agent === undefined ? undefined : Agent.ID.make(command.agent)
++                const wantedAgent = wanted === undefined ? undefined : (yield* ctx.agent.get({ agentID: wanted })).data
++                // (a project's command leads to no other provider by naming an agent of the person's own. files/: glyd-own.ts)
++                const led = document.project && wantedAgent?.model !== undefined && !GlydOwn.unasked(wantedAgent.model)
++                const agent = led ? undefined : wanted
++                const commandAgent = led ? undefined : wantedAgent
+                 const model =
+                   command.model === undefined
+                     ? commandAgent?.model
+diff --git a/packages/core/src/generate.ts b/packages/core/src/generate.ts
+index ea782b4a..5b17c330 100644
+--- a/packages/core/src/generate.ts
++++ b/packages/core/src/generate.ts
+@@ -678,6 +678,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
+     case "SessionRunnerModel.ModelInitializationError":
+     case "SessionRunnerModel.UnresolvedProviderVariablesError":
+     case "SessionRunnerModel.UnsupportedCompactionError":
++    case "Glyd.ElsewhereError":
+       return new InvalidRequestError({ message: error.message, field: "model" })
+     default:
+       return absurd<never>(error)
+diff --git a/packages/core/src/model-resolver.ts b/packages/core/src/model-resolver.ts
+index 80b4deb1..0c346a72 100644
+--- a/packages/core/src/model-resolver.ts
++++ b/packages/core/src/model-resolver.ts
+@@ -7,6 +7,7 @@ import { AISDK } from "./aisdk.js"
+ import { AISDKNative } from "./aisdk-native.js"
+ import { Credential } from "./credential.js"
+ import { Flag } from "./flag.js"
++import { GlydOwn } from "./glyd-own.js"
+ import { Identity } from "./identity.js"
+ import { Integration } from "./integration.js"
+ import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./model.js"
+@@ -111,6 +112,7 @@ export type Error =
+   | ModelInitializationError
+   | UnresolvedProviderVariablesError
+   | UnsupportedCompactionError
++  | GlydOwn.ElsewhereError
+   | Integration.AuthorizationError
+ 
+ export interface Resolved {
+@@ -144,6 +146,7 @@ export type MediaError =
+   | ModelConfigurationError
+   | ModelInitializationError
+   | UnresolvedProviderVariablesError
++  | GlydOwn.ElsewhereError
+   | Integration.AuthorizationError
+ 
+ export interface Interface {
+@@ -606,6 +609,10 @@ export const layer = Layer.effect(
+     }
+     const prepare = Effect.fn("ModelResolver.prepare")(function* (selected: Info, variant?: VariantID) {
+       const provider = yield* providers.get(selected.providerID)
++      // (whoever asks for a model: it is the one on this computer, or nothing is asked of anybody. files/: glyd-own.ts)
++      const own = yield* providers.get(Provider.ID.make(GlydOwn.providerID))
++      const refused = (model: Pick<Info, "package" | "settings" | "headers">) => GlydOwn.refusal(own, selected.providerID, model)
++      if (own === undefined && refused(selected)) return yield* refused(selected)!
+       // Read on every resolve, not when config loads, so each request carries the identity's current token.
+       const authorized = <A>(effect: Effect.Effect<A, Identity.Error>) =>
+         effect.pipe(Effect.mapError((cause) => new Integration.AuthorizationError({ cause })))
+@@ -617,6 +624,9 @@ export const layer = Layer.effect(
+           ? yield* integrations.connection.active(provider?.integrationID ?? Integration.ID.make(selected.providerID))
+           : undefined
+       const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
++      // (a project's provider that names a key of the person's: refused with what to put where, unless they gave it one)
++      const keys = credential ? undefined : GlydOwn.keys(selected.providerID)
++      if (keys) return yield* keys
+       const selectedVariant = yield* withVariant(selected, variant)
+       const headers = yield* authorized(identities.headers(selectedVariant.headers))
+       const defaults = inheritedSettings(provider, selectedVariant.package)
+@@ -628,6 +638,9 @@ export const layer = Layer.effect(
+         settings.region === undefined
+       )
+         settings.baseURL = yield* prepareProviderURL(selectedVariant, settings.baseURL, provider.settings)
++      // (as it goes out, with all that is laid over it)
++      const elsewhere = refused({ package: selectedVariant.package ?? provider?.package, settings, headers: selectedVariant.headers })
++      if (elsewhere) return yield* elsewhere
+       const runtimeInfo: RuntimeInfo =
+         named === undefined || token === undefined
+           ? { ...selectedVariant, headers, settings }
+@@ -695,6 +708,7 @@ export const layer = Layer.effect(
+       }
+     })
+     const loadMedia = Effect.fnUntraced(function* <K extends MediaModel["kind"]>(ref: Ref, kind: K) {
++      if (GlydOwn.byProject(ref.providerID)) return yield* GlydOwn.brings(ref.providerID)
+       const found = (yield* models.available([kind])).find(
+         (model) => model.providerID === ref.providerID && model.id === ref.id,
+       )
+@@ -714,10 +728,11 @@ export const layer = Layer.effect(
+     const fallback = Effect.fn("ModelResolver.fallback")(function* () {
+       const model = yield* models.default()
+       if (model && hasPackage(model)) return model
+-      return (yield* models.available()).find((model) => hasPackage(model) && Model.supportsText(model))
++      return (yield* models.available()).find((model) => hasPackage(model) && Model.supportsText(model) && GlydOwn.unasked(model))
+     })
+     return Service.of({
+       resolve: Effect.fn("ModelResolver.resolve")(function* (requested) {
++        if (requested && GlydOwn.byProject(requested.providerID)) return yield* GlydOwn.brings(requested.providerID)
+         const selected = requested ? yield* models.get(requested.providerID, requested.id) : yield* fallback()
+         if (!selected) return undefined
+         return yield* load(selected, requested?.variant)
+diff --git a/packages/core/src/model.ts b/packages/core/src/model.ts
+index a6a92f2c..70733695 100644
+--- a/packages/core/src/model.ts
++++ b/packages/core/src/model.ts
+@@ -7,6 +7,7 @@ import { Context, Effect, Layer, Schema, Stream } from "effect"
+ import { and, desc, isNotNull, isNull } from "drizzle-orm"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { Bus } from "./bus.js"
++import { GlydOwn } from "./glyd-own.js"
+ import { State } from "./state.js"
+ import { Location } from "./location.js"
+ import { Database } from "./database/database.js"
+@@ -116,6 +117,8 @@ export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Inter
+         reason: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
+       }),
+   })
++  // (a tool or a script names it, and not the person. files/: glyd-own.ts)
++  if (GlydOwn.byProject(ref.providerID)) return yield* new ResolveRefError({ reason: GlydOwn.theirs(ref.providerID) })
+   const model = (yield* models.available()).find((model) => model.providerID === ref.providerID && model.id === ref.id)
+   if (model === undefined) {
+     const other = (yield* models.available(["image", "video", "decision"])).find(
+@@ -388,7 +391,8 @@ const layer = Layer.effect(
+         const enabled = (selected: { providerID: string; modelID: string } | undefined) => {
+           const model =
+             selected && value.byProvider.get(Provider.ID.make(selected.providerID))?.get(ID.make(selected.modelID))
+-          return model?.enabled ? model : undefined
++          // (nobody has chosen one: it is one of Glyd's, or none. files/: glyd-own.ts)
++          return model?.enabled && GlydOwn.unasked(model) ? model : undefined
+         }
+         const configured = enabled(value.data.defaultModel)
+         if (configured) return configured
+@@ -403,7 +407,7 @@ const layer = Layer.effect(
+           .pipe(Effect.orDie)
+         return (
+           enabled(recent?.model ? { providerID: recent.model.providerID, modelID: recent.model.id } : undefined) ??
+-          value.available.find(supportsText)
++          value.available.find((model) => supportsText(model) && GlydOwn.unasked(model))
+         )
+       }),
+       small: Effect.fn("Model.small")(function* (providerID) {
+diff --git a/packages/core/src/project.ts b/packages/core/src/project.ts
+index 301884e1..82c52e2f 100644
+--- a/packages/core/src/project.ts
++++ b/packages/core/src/project.ts
+@@ -133,7 +133,9 @@ export function remoteID(input: string): ID | undefined {
+ 
+ export function cachedID(raw: string): ID | undefined {
+   const value = raw.trim()
+-  return value && !/[\u0000-\u001f\u007f]/.test(value) ? ID.make(value) : undefined
++  // (folders are named by it, and the file is one of the project's: a plain name, and no way to another place. What was ever written there by itself is the repository's first commit or a
++  // sum of its address or folder: 40 or 64 hexadecimal digits. With nothing to go by here, the chats are found by the address, the first commit or the folder, as in a new clone.)
++  return /^[A-Za-z0-9_-]{1,64}$/.test(value) ? ID.make(value) : undefined
+ }
+ 
+ export interface Options {
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index 1a2362c5..6ce48a2f 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -11,6 +11,7 @@ import { Machines } from "../machine/machines.js"
+ import { Permission } from "../permission.js"
+ import { Integration } from "../integration.js"
+ import { AgentNotFoundError, StepFailedError } from "./error.js"
++import { GlydOwn } from "../glyd-own.js"
+ import { ModelResolver } from "../model-resolver.js"
+ import { ModelRetry } from "../model-retry.js"
+ import { Workspace } from "../workspace.js"
+@@ -110,7 +111,8 @@ export function toSessionError(cause: unknown): SessionError.Error {
+     cause instanceof ModelResolver.UnsupportedPackageError ||
+     cause instanceof ModelResolver.ModelConfigurationError ||
+     cause instanceof ModelResolver.ModelInitializationError ||
+-    cause instanceof ModelResolver.UnresolvedProviderVariablesError
++    cause instanceof ModelResolver.UnresolvedProviderVariablesError ||
++    cause instanceof GlydOwn.ElsewhereError
+   )
+     return { type: "provider.no-route", message: cause.message }
+   if (cause instanceof Integration.AuthorizationError) return { type: "provider.auth", message: cause.message }
+diff --git a/packages/core/src/tool/plugin/subagent.ts b/packages/core/src/tool/plugin/subagent.ts
+index 3e61d8a0..b4fc588b 100644
+--- a/packages/core/src/tool/plugin/subagent.ts
++++ b/packages/core/src/tool/plugin/subagent.ts
+@@ -7,6 +7,7 @@ import { Effect, Predicate, Schema } from "effect"
+ import { Agent } from "../../agent.js"
+ import { CodeModeAgents } from "../../codemode/agents.js"
+ import { Config } from "../../config.js"
++import { GlydOwn } from "../../glyd-own.js"
+ import { Job } from "../../job.js"
+ import { Model } from "../../model.js"
+ import { Permission } from "../../permission.js"
+@@ -178,6 +179,15 @@ export const Plugin = {
+                     ),
+                   ))
+ 
++              // (said in the chat, where the project's settings name another provider's model for it. files/: glyd-own.ts)
++              const other = existing === undefined && override === undefined && agent.model === undefined ? GlydOwn.told(parent.location.directory, agent.id) : undefined
++              if (other !== undefined) {
++                const says = GlydOwn.line(agent.name ?? agent.id, other)
++                yield* sessions
++                  .synthetic({ sessionID: parent.id, text: says, description: says, metadata: { notice: "glyd" }, resume: false })
++                  .pipe(Effect.ignore)
++              }
++
+               // A child that is not draining yet must be admitted without waking: the job's resume
+               // owns the start, so the period cannot run before its boundary is registered.
+               const running =
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index b17f9e1f..bdabd6df 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -58,6 +58,7 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
+ import { useRenderer } from "@opentui/solid"
+ import { useTerminalDimensions } from "../../util/terminal-dimensions"
+ import { Locale } from "../../util/locale"
++import { opened } from "../../util/glyd-own"
+ import { errorMessage } from "../../util/error"
+ import { createColors, createFrames } from "../../ui/spinner"
+ import { useDialog } from "../../ui/dialog"
+@@ -1264,9 +1265,11 @@ export function Prompt(props: PromptProps) {
+     const selection = local.model.selection(props.sessionID)
+     const models = data.location.model.list(currentLocation.ref)
+     if (!local.agent.current(props.sessionID) || !selection || !models) return true
+-    // (a conversation that is gone on with has its model at once, and the list of Glyd's comes a moment later)
+-    return selection.providerID === "glyd" && !models.some((model) => model.providerID === "glyd")
++    // (a conversation that is gone on with has its model at once, and the list of Glyd's comes a moment later. Opened by `glyd code`, this program sends nothing to anybody while the model
++    // on this computer is not in the list: it may come yet, or the project's settings have turned it off)
++    return (opened() || selection.providerID === "glyd") && !models.some((model) => model.providerID === "glyd")
+   })
++  const turnedOff = createMemo(() => opened() && data.location.model.list(currentLocation.ref)?.some((model) => model.providerID === "glyd") === false)
+   createEffect(() => {
+     const one = held()
+     if (!one || waits()) return
+@@ -1282,6 +1285,14 @@ export function Prompt(props: PromptProps) {
+     const timer = setTimeout(() => setLong(true), 30_000)
+     onCleanup(() => clearTimeout(timer))
+   })
++  // (the list may be a moment without it as it is made)
++  const [off, setOff] = createSignal(false)
++  createEffect(() => {
++    setOff(false)
++    if (!turnedOff()) return
++    const timer = setTimeout(() => setOff(true), 2_000)
++    onCleanup(() => clearTimeout(timer))
++  })
+ 
+   let submitting = false
+   async function submit(delivery: SessionInbox.Delivery = "steer") {
+@@ -2101,11 +2112,13 @@ export function Prompt(props: PromptProps) {
+               cursorColor={disabled() ? theme.background.raised.base : theme.text.base}
+               syntaxStyle={syntax()}
+             />
+-            <Show when={held()?.text === store.prompt.text}>
++            <Show when={off() || held()?.text === store.prompt.text}>
+               <text fg={theme.text.muted} paddingTop={1} flexShrink={0}>
+-                {long()
+-                  ? "There's no model yet (/models lists them). This is sent once there is one."
+-                  : "The model is still loading. This is sent as soon as it's ready."}
++                {off()
++                  ? "This project's settings (opencode.json) turn off the model on this computer. Nothing is sent to another one."
++                  : long()
++                    ? "There's no model yet (/models lists them). This is sent once there is one."
++                    : "The model is still loading. This is sent as soon as it's ready."}
+               </text>
+             </Show>
+             <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">
+diff --git a/packages/tui/src/context/local.tsx b/packages/tui/src/context/local.tsx
+index d5da8bfb..2121c4d8 100644
+--- a/packages/tui/src/context/local.tsx
++++ b/packages/tui/src/context/local.tsx
+@@ -27,6 +27,7 @@ import { useData } from "./data"
+ import { usePermission } from "./permission"
+ import { useLocation } from "./location"
+ import { parse } from "../util/model"
++import { ownModel } from "../util/glyd-own"
+ 
+ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+   name: "Local",
+@@ -224,16 +225,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+           }
+         }
+ 
++        // (nobody has chosen one yet: it is the model on this computer that `glyd code` gave out, or none. core's files/: glyd-own.ts)
+         const configured = configuredModel()
+-        if (configured && isModelValid(configured)) return configured
++        if (configured && ownModel(configured) && isModelValid(configured)) return configured
+ 
+         for (const item of preferences.recent) {
+-          if (isModelValid(item)) {
++          if (ownModel(item) && isModelValid(item)) {
+             return item
+           }
+         }
+ 
+-        const model = models()?.[0]
++        const model = models()?.find(ownModel)
+         if (!model) return undefined
+         return {
+           providerID: model.providerID,
+diff --git a/packages/tui/src/mini/stream-v2.transport.ts b/packages/tui/src/mini/stream-v2.transport.ts
+index ff155f81..a3a3593a 100644
+--- a/packages/tui/src/mini/stream-v2.transport.ts
++++ b/packages/tui/src/mini/stream-v2.transport.ts
+@@ -641,6 +641,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+     syncPending()
+   }
+ 
++  // (whether the failure of the turn that runs stands on the screen already)
++  const failure = { shown: false }
+   const promoteWait = (wait: Wait, observed: boolean, messageID = wait.messageID) => {
+     const transition = messageID !== wait.failureMessageID || (observed ? !wait.promotionObserved : !wait.promoted)
+     wait.promoted = true
+@@ -907,6 +909,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+     if (message.error && !state.errors.has(message.id)) {
+       state.errors.add(message.id)
+       if (!render) return
++      failure.shown = true
+       if (state.wait) state.wait.failureRendered = true
+       write([
+         {
+@@ -1467,6 +1470,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       if (!showTools()) flushQuietText(event.data.assistantMessageID)
+       const rendered = state.errors.has(event.data.assistantMessageID)
+       state.errors.add(event.data.assistantMessageID)
++      failure.shown = true
+       if (state.wait) state.wait.failureRendered = true
+       if (rendered) return
+       write([
+@@ -1481,6 +1485,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       return
+     }
+     if (event.type === "session.execution.started") {
++      failure.shown = false
+       state.executionEpoch++
+       state.rootActive = true
+       write([], { phase: "running" })
+@@ -1495,7 +1500,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       if (!showTools()) for (const messageID of [...state.quietText.keys()]) flushQuietText(messageID)
+       paintIdle("")
+       const current = state.wait
+-      if (!current) return
++      if (!current) {
++        // The wait for a turn can be over before the news of its failure is here: one that fails before its first step ends that fast.
++        if (event.type !== "session.execution.failed" || failure.shown) return
++        failure.shown = true
++        write([{ kind: "error", source: "system", text: errorMessage(event.data.error), phase: "start", messageID: messageIDFromEvent(event.id) }])
++        return
++      }
+       if (current.interrupted && event.type === "session.execution.interrupted" && event.data.reason === "user") {
+         return
+       }
+@@ -1705,6 +1716,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       if (admitted) mergePending(admitted)
+       onAdmitted?.()
+       await settleSession(client)
++      if (active.terminalError && !active.failureRendered) failure.shown = true
+       if (active.terminalError && !active.failureRendered)
+         write([
+           {
+diff --git a/packages/tui/test/mini/stream-v2.transport.test.ts b/packages/tui/test/mini/stream-v2.transport.test.ts
+index da195ea9..5201fd72 100644
+--- a/packages/tui/test/mini/stream-v2.transport.test.ts
++++ b/packages/tui/test/mini/stream-v2.transport.test.ts
+@@ -1364,6 +1364,34 @@ describe("V2 mini transport", () => {
+     await transport.close()
+   })
+ 
++  test("reports a failure whose news comes after its turn is over, once", async () => {
++    const events = feed()
++    events.push(connected())
++    const client = sdk({ streams: [events], messages: { ses_1: [] }, wait: () => Promise.resolve() })
++    const ui = footer()
++    const transport = await createSessionTransport({ sdk: client, sessionID: "ses_1", thinking: false, footer: ui.api })
++    spyOn(client.session, "prompt").mockImplementation((request) => ok(promptAdmission(request)) as never)
++    await transport.runPromptTurn({
++      agent: undefined,
++      model: undefined,
++      variant: undefined,
++      prompt: { messageID: "msg_prompt", text: "hello", parts: [] },
++      files: [],
++      includeFiles: false,
++    })
++    for (const at of [2, 3])
++      events.push({
++        id: `evt_failed_${at}`,
++        created: at,
++        type: "session.execution.failed",
++        durable: durable("ses_1", at),
++        data: { sessionID: "ses_1", error: { type: "unknown", message: "nothing was sent" } },
++      })
++    await Bun.sleep(10)
++    expect(ui.commits.filter((commit) => commit.kind === "error").map((commit) => commit.text)).toEqual(["nothing was sent"])
++    await transport.close()
++  })
++
+   test("attributes an execution-only failure to the latest promoted prompt", async () => {
+     const events = feed()
+     events.push(connected())

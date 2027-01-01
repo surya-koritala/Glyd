@@ -219,3 +219,6 @@ core	search tools > requires external_directory approval for an explicit externa
 core	search tools > requires external_directory approval for external grep files and directories
 tui	Node reloads the local ESM graph without relocating source files: ?mode=plugin#section
 tui	TUI plugins importing @opencode/plugin/tui and solid-js alongside effect resolve effect and effect/* to the host copy without rewriting host Effect or hijacking plugin dependencies
+
+# a project's file switches no trial function of the program, so the person's own folder for a project stays as they have it
+core	project overlay config directory > leaves the overlay alone when project_overlay is off

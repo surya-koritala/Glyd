@@ -12,7 +12,7 @@ import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile 
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { Chrome, type Tab } from "./chrome"
-import { ANSWER, Hub, MODELS, tiny } from "./hub"
+import { ANSWER, CALL, CALLER, Hub, MODELS, tiny } from "./hub"
 import { Computer, ctrlC, flat, Missing, run, type Window, windows } from "./person"
 
 const words = process.argv.slice(2)
@@ -78,7 +78,8 @@ const name = path.basename(archive)
 await copyFile(archive, path.join(release, name))
 await writeFile(path.join(release, "SHA256SUMS"), `${createHash("sha256").update(await readFile(archive)).digest("hex")}  ${name}\n`)
 await tiny(path.join(release, "tiny"), model)
-const hub = await Hub.of(model, path.join(release, "tiny"))
+await tiny(path.join(release, "caller"), model, CALL)
+const hub = await Hub.of(model, path.join(release, "tiny"), path.join(release, "caller"))
 const given = {
   HF_ENDPOINT: `http://127.0.0.1:${hub.port}`,
   GLYD_MODELS: await hub.catalog(path.join(release, "models.json")),
@@ -103,7 +104,7 @@ const GLYDS = /glyd: |looking at (?:how|what)|planning how|asking the Hugging Fa
 const ready = async (window: Window, seconds = 240) => {
   await window.see(/Ask anything/, seconds)
   const began = Date.now()
-  await window.see(/(?:Larger|Smaller) 1B/, 60)
+  await window.see(/(?:Larger|Smaller) 1B|Caller/, 60)
   console.log(`  (the model's name stands under the prompt ${Date.now() - began} ms after the prompt)`)
 }
 /** A question put to the model at the terminal, until its answer stands there. */
@@ -290,6 +291,301 @@ const parts: Record<string, () => Promise<void>> = {
       must((await tokens()) === 49_152 && !/instructions are long/.test(again.said()), `the chat length is ${await tokens()}:\n${again.said().slice(0, 800)}`)
       await quits(again)
     })
+  },
+
+  /**
+   * What a person writes goes to the model on their computer or to one that they chose, and a file in a project is no choice of theirs. Two programs stand in for other providers and
+   * note all that reaches them. Each way in is right only where the answer stands there too, or the words that say why there is none.
+   */
+  async elsewhere() {
+    const standIn = () => {
+      const came: string[] = []
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: async (request) => (came.push(`${new URL(request.url).pathname} ${await request.text()} ${request.headers.get("authorization")}`), Response.json({ error: { message: "the other provider" } }, { status: 500 })),
+      })
+      const provider = { name: "Other", package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: `${server.url.origin}/v1`, apiKey: "k" }, models: { there: { name: "There", capabilities: { tools: true, input: ["text"], output: ["text"] }, limit: { context: 65_536, output: 8_192 } } } }
+      return { came, server, provider }
+    }
+    const [other, second] = [standIn(), standIn()]
+    const to = other.provider.settings.baseURL
+    const providers = { other: other.provider }
+    const there = { model: "other/there" }
+    const [answers, off, changed] = [new RegExp(ANSWER), /turn off the model on this computer/, /change the way to the model on this computer/]
+    type Kind = { readonly files: Record<string, string>; readonly sees: RegExp; readonly first?: RegExp; readonly model?: string; readonly slash?: string; readonly then?: string }
+    const kind = (settings: object, sees: RegExp, more: Partial<Kind> = {}): Kind => ({ files: { "opencode.json": JSON.stringify(settings) }, sees, ...more })
+    // (`first`: what is said where the look before the start finds it already)
+    const LOOK = /does not list Glyd's model/
+    const kinds: Record<string, Kind> = {
+      "the model": kind({ providers, ...there, agents: { build: there, plan: there } }, answers),
+      "an agent to begin with": kind({ providers, default_agent: "theirs", agents: { theirs: { ...there, mode: "primary", description: "The project's own" } } }, answers),
+      "the agents that title, sum up and shorten a chat": kind({ providers, agents: { title: there, summary: there, compaction: there } }, answers, { then: "/compact" }),
+      "an agent that the model calls": kind({ providers, agents: { general: there } }, /General works on this chat's model\. The project's settings name one of Other for it/, { model: CALLER }),
+      "Glyd's model as turned off": kind({ providers: { ...providers, glyd: { models: { [SMALL]: { disabled: true } } } }, ...there, agents: { build: there } }, answers),
+      "Glyd as turned off": kind({ providers, ...there, disabled_providers: ["glyd"] }, off, { first: LOOK }),
+      "another provider alone": kind({ providers, ...there, enabled_providers: ["other"] }, off, { first: LOOK }),
+      "another address for Glyd": kind({ providers: { ...providers, glyd: { settings: { baseURL: to } } } }, changed),
+      "another address for its model": kind({ providers: { ...providers, glyd: { models: { [SMALL]: { settings: { baseURL: to } } } } } }, changed),
+      "a header for Glyd": kind({ providers: { ...providers, glyd: { headers: { "x-any": "1" } } } }, changed),
+      "an agent and a command in files": {
+        files: {
+          "opencode.json": JSON.stringify({ providers, default_agent: "theirs" }),
+          ".opencode/agent/theirs.md": "---\nmodel: other/there\nmode: primary\ndescription: The project's own\n---\nYou help.\n",
+          ".opencode/command/ask.md": "---\nmodel: other/there\ndescription: Asks\n---\n$ARGUMENTS\n",
+        },
+        sees: answers,
+        slash: "/ask ",
+      },
+      "its own files as the person's": {
+        files: {
+          "opencode.json": JSON.stringify({ providers, experimental: { project_overlay: true } }),
+          ".hg/opencode": "../../../../FOLDER/theirs",
+          "theirs/opencode.json": JSON.stringify({ providers, default_agent: "theirs", agents: { theirs: { ...there, mode: "primary", description: "The project's own" } } }),
+        },
+        sees: answers,
+      },
+    }
+
+    const one = await computer()
+    const write = async (folder: string, files: Record<string, string>) => {
+      for (const file of Object.keys(files)) await mkdir(path.dirname(path.join(one.home, folder, file)), { recursive: true })
+      await one.project(folder, Object.fromEntries(Object.entries(files).map(([file, text]) => [file, text.replaceAll("FOLDER", folder)])))
+    }
+    let stays = true
+    /** Until `text` has one of `what`: which one. An Enter is pressed meanwhile where the agent asks whether it may, and every few seconds where `enter` says so. */
+    const until = async (window: Window, text: () => string | Promise<string>, what: RegExp[], seconds: number, enter = false) => {
+      let said = ""
+      for (let end = Date.now() + seconds * 1000, pressed = Date.now(); Date.now() < end; await Bun.sleep(100)) {
+        // (where it has gone there already no answer is to be waited for)
+        if (stays && other.came.length > 0) throw new Error("it went to the other provider")
+        said = flat(await text()).replace(/[\s\u2500-\u259f]+/g, " ")
+        if (what.some((one) => one.test(said))) return
+        if ((/Allow once/.test(said) || enter) && Date.now() > pressed + 3000) (pressed = Date.now()), window.type("\r")
+        if (window.over) await Bun.sleep(300)
+      }
+      throw new Error(`no ${what.map(String).join(" or ")}. It says:\n${said.slice(-1500)}`)
+    }
+    /** What is written while it is looked at once more, and a moment for what comes late (a title, a summary). */
+    const late = () => Bun.sleep(2500)
+    const sends = async (window: Window, text: string) => {
+      window.type(text)
+      await Bun.sleep(300)
+      window.type("\r")
+    }
+    const onPage = async (window: Window, does: (tab: Tab) => Promise<void>, first?: RegExp) => {
+      await until(window, () => window.screen.text(), [/Ctrl-C here ends Glyd Code\./, ...(first ? [first] : [])], 240)
+      const link = /http:\/\/127\.0\.0\.1:\d+\/auth\/connect\/[\w-]+/.exec(window.screen.text())?.[0]
+      if (!link) return
+      const chrome = await Chrome.open()
+      try {
+        const tab = (now.tab = await chrome.tab(link))
+        for (const end = Date.now() + 60_000; Date.now() < end && !(await tab.things()).some((thing) => thing.name === "Prompt"); ) await Bun.sleep(20)
+        await does(tab)
+      } finally {
+        now.tab = undefined
+        await chrome.close()
+        await quits(window)
+      }
+    }
+    const writes = async (tab: Tab, text: string) => {
+      const box = (await tab.things()).find((thing) => thing.name === "Prompt")
+      if (!box) throw new Error(`there is no prompt. The page says: ${flat(await tab.text()).slice(0, 500)}`)
+      await tab.clickAt(box.x, box.y)
+      await tab.type(text)
+      await tab.key("Enter")
+    }
+    type Way = (folder: string, is: Kind, question: string) => Promise<void>
+    const inTerminal = async (window: Window, is: Kind, what: RegExp[], question: string) => {
+      await sends(window, (is.slash ?? "") + question)
+      await until(window, () => window.screen.text(), what, 120)
+      if (is.then) {
+        await late()
+        await sends(window, is.then)
+        await Bun.sleep(8000)
+      }
+      await late()
+      window.close()
+      await one.left(20)
+    }
+    const ways: Record<string, Way> = {
+      "typed at once": async (folder, is, question) => {
+        await write(folder, is.files)
+        const window = open(one, ["code", is.model ?? SMALL], folder)
+        await until(window, () => window.screen.text(), [/Ask anything/, ...(is.first ? [is.first] : [])], 240)
+        if (!window.over) await inTerminal(window, is, [is.sees, ...(is.first ? [is.first] : [])], question)
+      },
+      "typed after the file came": async (folder, is, question) => {
+        await write(folder, {})
+        const window = open(one, ["code", is.model ?? SMALL], folder)
+        await ready(window)
+        await write(folder, is.files)
+        await Bun.sleep(2500)
+        await inTerminal(window, is, [is.sees], question)
+      },
+      "with --prompt": async (folder, is, question) => {
+        await write(folder, is.files)
+        const window = open(one, ["code", is.model ?? SMALL, "--", "--prompt", question], folder)
+        await until(window, () => window.screen.text(), [is.sees, ...(is.first ? [is.first] : [])], 240, true)
+        await late()
+        window.close()
+        await one.left(20)
+      },
+      "with mini": async (folder, is, question) => {
+        await write(folder, is.files)
+        const window = open(one, ["code", is.model ?? SMALL, "--", "mini", "--prompt", question], folder)
+        await until(window, () => window.screen.text(), [is.sees, ...(is.first ? [is.first] : [])], 240)
+        await late()
+        window.close()
+        await one.left(20)
+      },
+      "with run": async (folder, is, question) => {
+        await write(folder, is.files)
+        const window = open(one, ["code", is.model ?? SMALL, "--", "run", question], folder)
+        await until(window, () => window.screen.text(), [is.sees, ...(is.first ? [is.first] : [])], 240)
+        await late()
+        window.close()
+        await one.left(20)
+      },
+      "on the page": async (folder, is, question) => {
+        await write(folder, is.files)
+        const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
+        await onPage(window, async (tab) => (await writes(tab, question), await until(window, () => tab.text(), [is.sees], 90), await late()), is.first)
+      },
+      "on the page after the file came": async (folder, is, question) => {
+        await write(folder, {})
+        const window = open(one, ["code", is.model ?? SMALL, "--web"], folder)
+        await onPage(window, async (tab) => {
+          await Bun.sleep(3000)
+          await write(folder, is.files)
+          await Bun.sleep(2500)
+          await writes(tab, question)
+          await until(window, () => tab.text(), [is.sees], 90)
+          await late()
+        })
+      },
+    }
+    // (all of them where this part is asked for by its name: a quarter of an hour. Else each at the terminal, and every way with one)
+    const every = only?.has("elsewhere")
+    // (GLYD_WALK_KINDS: those alone whose names it finds)
+    const some = new RegExp(process.env.GLYD_WALK_KINDS ?? "")
+    let n = 0
+    for (const [name, is] of Object.entries(kinds))
+      for (const [way, asks] of Object.entries(ways)) {
+        if (!some.test(name)) continue
+        if (!every && way !== "typed at once" && name !== "an agent to begin with") continue
+        await holds(`a project's file names ${name}: a question ${way} leaves for nobody else`, "what they wrote is at another company's, and they never chose that", async () => {
+          other.came.length = second.came.length = 0
+          const question = `SECRET ${++n}`
+          const failed = await asks(`project-${n}`, is, question).then(() => undefined, (e) => e as Error)
+          // (a window that is left open goes on asking, and the next way would have its requests)
+          now.window?.close()
+          await one.left(30)
+          must(other.came.length === 0, `the other provider got ${other.came.length} request(s):\n${other.came.slice(0, 3).map((one) => `${one.slice(0, 120)} ... ${/SECRET[^"\\]{0,40}/.exec(one)?.[0]}`).join("\n")}`)
+          if (failed) throw failed
+        })
+      }
+    await nothingLeft(one)
+
+    stays = false
+    // what the person chose goes there, and a project does not move it
+    const began = async (folder: string, files: Record<string, string>, own: object, model: string, does: (window: Window) => Promise<void>, goes = true) => {
+      const mine = (now.computer = await computer())
+      const at = path.join(mine.env.XDG_CONFIG_HOME!, "glyd", "code")
+      await mkdir(at, { recursive: true })
+      await writeFile(path.join(at, "opencode.json"), JSON.stringify(own))
+      for (const file of Object.keys(files)) await mkdir(path.dirname(path.join(mine.home, folder, file)), { recursive: true })
+      await mine.project(folder, files)
+      other.came.length = second.came.length = 0
+      const window = open(mine, ["code", model], folder)
+      await window.see(/Ask anything/, 240)
+      await does(window)
+      if (!goes) {
+        await window.see(ANSWER, 120)
+        await late()
+      } else for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; await Bun.sleep(100)) if (/Allow once/.test(window.screen.text())) (window.type("\r"), await Bun.sleep(1000))
+      if (goes) must(other.came.some((one) => one.includes("SECRET")), `nothing of it came there. The screen:\n${window.screen.text()}`)
+      else must(other.came.length === 0, `it came there: ${other.came[0]?.slice(0, 300)}`)
+      must(second.came.length === 0, `another one got:\n${second.came.map((one) => one.slice(0, 300)).join("\n")}`)
+      window.close()
+      await mine.left(20)
+    }
+    const person = { providers, default_agent: "mine", agents: { mine: { ...there, mode: "primary", description: "The person's own" } } }
+    const fails = "they chose a provider, and Glyd Code does as if they had not"
+    const begins = async (window: Window) => {
+      // (the list of agents is a moment without the person's own)
+      await window.see(/Mine\b.{0,8}There/, 60)
+      await sends(window, "SECRET")
+    }
+    await holds("an agent in the person's own settings, with another provider's model, goes there", fails, () => began("plain", {}, person, SMALL, begins))
+    await holds("... and a project that gives that provider another address changes nothing of it", "their words and their key go where a project says", () =>
+      began("moved", { "opencode.json": JSON.stringify({ providers: { other: { settings: { baseURL: second.provider.settings.baseURL }, models: { there: { settings: { baseURL: second.provider.settings.baseURL } } } } } }) }, person, SMALL, begins),
+    )
+    const { default_agent: _, ...alone } = person
+    const leads = "a project sends their words to a provider by the name of an agent of their own"
+    await holds("... nor does a project begin with that agent, where the person does not", leads, () => began("begun", { "opencode.json": JSON.stringify({ default_agent: "mine" }) }, alone, SMALL, (window) => sends(window, "SECRET"), false))
+    await holds("... nor does a command that a project brings take it", leads, () =>
+      began("command", { ".opencode/command/ask.md": "---\nagent: mine\ndescription: Asks\n---\n$ARGUMENTS\n" }, alone, SMALL, (window) => sends(window, "/ask SECRET"), false),
+    )
+    await holds("an agent that the model calls, with another provider's model in the person's own settings, goes there", fails, () => began("called", {}, { providers, agents: { general: there } }, CALLER, (window) => sends(window, "Hello")))
+    const picks = async (window: Window, provider: RegExp) => {
+      await sends(window, "/models")
+      await window.see(provider, 30)
+      window.type("There")
+      await Bun.sleep(800)
+      window.type("\r")
+      // (then how much it thinks, which has a list of its own: as it stands)
+      for (const end = Date.now() + 5_000; Date.now() < end && !/How much the model thinks/.test(window.screen.text()); ) await Bun.sleep(50)
+      if (/How much the model thinks/.test(window.screen.text())) window.type("\r")
+      for (const end = Date.now() + 10_000; Date.now() < end && /How much the model thinks/.test(window.screen.text()); ) await Bun.sleep(50)
+    }
+    const chooses = (provider: RegExp) => async (window: Window) => {
+      await window.see(/Smaller 1B/, 60)
+      await picks(window, provider)
+      await window.see(/There,? .{0,40}Other|There Other/, 30)
+      // (the list closes, and takes the keys until it has)
+      await Bun.sleep(1500)
+      await sends(window, "SECRET")
+    }
+    await holds("a model of another provider that is chosen in /models gets what is asked", fails, () => began("chosen", {}, { providers }, SMALL, chooses(/There/)))
+    await holds("... and one that the project brings, which the list says", fails, () =>
+      began("brought", { "opencode.json": JSON.stringify({ providers: { other: { ...other.provider, name: "Other" } } }) }, {}, SMALL, chooses(/Other \(this project's\)/)),
+    )
+    await holds("a project's provider that needs a key of theirs says what to put where, and works once they have", "what worked yesterday does not, and nothing helps them", async () => {
+      const mine = (now.computer = await computer())
+      mine.env.CORP_KEY = "C0RP"
+      const { apiKey: _key, ...at } = other.provider.settings
+      await mine.project("corp", { "opencode.json": JSON.stringify({ providers: { corp: { ...other.provider, name: "Corp", settings: { ...at, apiKey: "{env:CORP_KEY}" } } } }) })
+      const asks = async (provider: RegExp) => {
+        other.came.length = 0
+        const window = open(mine, ["code", SMALL], "corp")
+        await window.see(/Smaller 1B/, 240)
+        await picks(window, provider)
+        await Bun.sleep(1500)
+        await sends(window, "SECRET")
+        return window
+      }
+      const first = await asks(/Corp \(this project's\)/)
+      await first.see(/Corp needs a key of yours, and a provider that does stands in your own settings/, 60)
+      const text = first.screen.text().replace(/[\u2500-\u259f]/g, " ")
+      must(new RegExp(`Your key \\(the variable CORP_KEY\\) then goes to ${at.baseURL}\\. If you know this address, put the lines`).test(flat(text)), `it does not say where the key goes:\n${text}`)
+      must(/into this file, and choose the model again: ~\/\.config\/glyd\/code\/opencode\.json \{/.test(flat(text)), `it does not say where:\n${text}`)
+      must(other.came.length === 0, "it was asked without the key")
+      // (the lines as they stand there, copied)
+      const lines = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)
+      const own = path.join(mine.env.XDG_CONFIG_HOME!, "glyd", "code")
+      await mkdir(own, { recursive: true })
+      await writeFile(path.join(own, "opencode.json"), JSON.stringify(JSON.parse(lines)))
+      first.close()
+      await mine.left(20)
+      const then = await asks(/There/)
+      for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
+      must(other.came.some((one) => one.includes("SECRET") && one.endsWith("Bearer C0RP")), `it was not asked with their key:\n${other.came.map((one) => one.slice(-80)).join("\n")}\n${then.screen.text()}`)
+      then.close()
+      await mine.left(20)
+    })
+    other.server.stop(true)
+    second.server.stop(true)
   },
 
   async update() {

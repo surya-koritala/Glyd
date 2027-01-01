@@ -315,9 +315,26 @@ The releases up to v0.43.0 do not have it.
   --users N --kv lossless` shows the plan with it.
 - **What can leave this computer.** By itself, nothing: there is no check for updates, no report of use, no hosted model, no sharing of conversations. A provider,
   a tool server or a plugin that you add is asked when you use it, and so is a page your model fetches or a search you have allowed. The list of providers to connect
-  (`/connect`, and Providers in the page's settings) has those alone that you have set up, by naming them in the settings below. An agent that a project adds and
-  gives another model keeps that model, so work handed to it goes to that model's provider; the two agents Glyd Code starts with, `build` and `plan`, work on
-  Glyd's model whatever a project's settings say.
+  (`/connect`, and Providers in the page's settings) has those alone that you have set up, by naming them in the settings below.
+- **Where your words go.** What you write goes to Glyd's model, and to another provider only when you chose it: in `/models`, or for an agent in your own settings
+  (`~/.config/glyd/code/opencode.json`). An agent or a command that a project brings works on the chat's model. Where the project names another provider's model for an agent,
+  the chat says so in a line when the model calls that agent. With a project whose settings turn Glyd off, or change the way to its model, nothing is sent, and Glyd Code says why.
+  A provider that the project brings has "(this project's)" after its name in `/models`: it is asked once you choose one of its models for a chat, and never by the agent's own doing. A provider that needs a
+  key of yours stands in your own settings, `~/.config/glyd/code/opencode.json`; when you choose a model of one that only the project names, Glyd Code says which key goes to which address and shows the lines to put there. Put them there only if you know
+  that address. They look like this:
+
+  ```json
+  {
+    "providers": {
+      "corp": {
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": { "baseURL": "https://models.corp.example/v1", "apiKey": "{env:CORP_KEY}" }
+      }
+    }
+  }
+  ```
+
+  The project can go on naming the models of that provider.
 - **Thinking.** `/variants` in the agent lists what the model's own chat template can do: `none` and `thinking` where it has a switch, `low`, `medium` and `high`
   where it takes how much. With thinking on, a model thinks before it edits, and answers take longer; which setting suits a task depends on the model. A session
   begins as the model's template has it. Choose it before a long chat: some templates write the choice at the very start, and another choice then has the model read the whole chat again.
