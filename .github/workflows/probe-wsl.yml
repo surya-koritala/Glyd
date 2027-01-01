@@ -1,0 +1,98 @@
+# What a real WSL does with an address of this computer, on GitHub's Windows, on a branch of its own: which WSL runs there, who answers where a program on Windows and one in Linux have the same port,
+# whether Windows' programs can be called from Linux and how long that takes, and whose the connection is that comes from Windows.
+name: probe-wsl
+on:
+  push:
+    branches: [probe/wsl]
+permissions:
+  contents: read
+concurrency:
+  group: probe-wsl
+  cancel-in-progress: true
+jobs:
+  facts:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, net: nat }
+          - { os: windows-2025, net: mirrored }
+          - { os: windows-2025, net: nat-not-passed-on }
+          - { os: windows-2022, net: nat }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      NET: ${{ matrix.net }}
+      WSL_UTF8: "1"
+    steps:
+      - name: What is there
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          [Environment]::OSVersion.VersionString; "virtualization: $((Get-CimInstance Win32_ComputerSystem).HypervisorPresent)"
+          wsl --version; "== $LASTEXITCODE"; wsl --status; "== $LASTEXITCODE"; wsl --list --verbose; "== $LASTEXITCODE"; wsl --list --online; "== $LASTEXITCODE"
+          if ($env:NET -eq 'mirrored') { "[wsl2]`nnetworkingMode=mirrored" | Set-Content "$env:USERPROFILE\.wslconfig" }
+          if ($env:NET -eq 'nat-not-passed-on') { "[wsl2]`nlocalhostForwarding=false" | Set-Content "$env:USERPROFILE\.wslconfig" }
+          exit 0
+      - name: Ubuntu in it
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($v in 2, 1) {
+            wsl --set-default-version $v; "version ${v}: $LASTEXITCODE"
+            wsl --install -d Ubuntu-24.04 --no-launch; "install: $LASTEXITCODE"
+            wsl -d Ubuntu-24.04 -u root -- uname -a; "runs: $LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) { "IT IS WSL $v"; break }
+            wsl --unregister Ubuntu-24.04
+          }
+          wsl --list --verbose
+          wsl -d Ubuntu-24.04 -u root -- useradd -m -s /bin/bash person; "person: $LASTEXITCODE"
+          exit 0
+      - name: Inside
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          @'
+          echo "release: $(cat /proc/sys/kernel/osrelease)"; env | grep -iE "^WSL|^DISPLAY|^WAYLAND|^BROWSER" ; echo "PATH: $PATH" | cut -c1-600
+          ls -la /proc/sys/fs/binfmt_misc/ | head; cat /etc/resolv.conf | grep -v "^#"; ip -4 addr | grep inet; ip route | head -3; wslinfo --networking-mode 2>&1 | head -2
+          for c in curl.exe rundll32.exe powershell.exe cmd.exe; do echo "$c: $(command -v $c)"; done; ls /mnt/c/Windows/System32/curl.exe; which python3 curl xdg-open wslview
+          time curl.exe --version | head -1; time curl.exe --version | head -1
+          '@.Replace("`r", "") | Set-Content -NoNewline inside.sh
+          wsl -d Ubuntu-24.04 -u person -- bash ./inside.sh
+          exit 0
+      - name: The same port on both sides
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          'import http.server,sys' + "`n" + @'
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(s):
+                  b = (sys.argv[2] + " to " + s.client_address[0]).encode(); s.send_response(200); s.send_header("Content-Length", str(len(b))); s.end_headers(); s.wfile.write(b)
+              def log_message(*a): pass
+          class S(http.server.ThreadingHTTPServer): allow_reuse_address = len(sys.argv) > 4
+          try: s = S((sys.argv[3], int(sys.argv[1])), H)
+          except OSError as e: print("cannot listen:", sys.argv[2], e, flush=True); sys.exit(1)
+          print("listens:", sys.argv[2], sys.argv[3], sys.argv[1], flush=True); s.serve_forever()
+          '@.Replace("`r", "") | Set-Content answers.py
+          function FromWindows($Port, $At = '127.0.0.1') { "  from Windows $At`:$Port -> $(curl.exe -s -m 5 --noproxy '*' http://${At}:$Port/) [$LASTEXITCODE]" }
+          function FromLinux($Port, $At = '127.0.0.1') { "  from Linux $At`:$Port -> $(wsl -d Ubuntu-24.04 -u person -- curl -s -m 5 http://${At}:$Port/) [$LASTEXITCODE]; by Windows' curl from Linux -> $(wsl -d Ubuntu-24.04 -u person -- curl.exe -s -m 5 --noproxy '*' http://${At}:$Port/) [$LASTEXITCODE]" }
+          function OnWindows($Port, $At = '127.0.0.1') { Start-Process python -ArgumentList "answers.py $Port WINDOWS $At" -PassThru -NoNewWindow -RedirectStandardOutput "w$Port.txt"; Start-Sleep 2; Get-Content "w$Port.txt" }
+          function OnLinux($Port, $At = '127.0.0.1') { Start-Process wsl -ArgumentList "-d Ubuntu-24.04 -u person -- python3 ./answers.py $Port LINUX $At" -PassThru -NoNewWindow -RedirectStandardOutput "l$Port.txt"; Start-Sleep 4; Get-Content "l$Port.txt" }
+          "== 8101: Linux alone"; $null = OnLinux 8101; Get-Content l8101.txt; FromWindows 8101; FromWindows 8101 'localhost'; FromLinux 8101
+          "== 8102: Windows first, then Linux"; $null = OnWindows 8102; Get-Content w8102.txt; $null = OnLinux 8102; Get-Content l8102.txt; FromWindows 8102; FromWindows 8102 'localhost'; FromLinux 8102
+          "== 8103: Linux first, then Windows"; $null = OnLinux 8103; Get-Content l8103.txt; $null = OnWindows 8103; Get-Content w8103.txt; FromWindows 8103; FromLinux 8103
+          "== 8104: Windows on every address, then Linux"; $null = OnWindows 8104 '0.0.0.0'; Get-Content w8104.txt; $null = OnLinux 8104; Get-Content l8104.txt; FromWindows 8104; FromLinux 8104
+          "== 8105: Linux on every address, by the address of its own"; $null = OnLinux 8105 '0.0.0.0'; Get-Content l8105.txt; $ip = (wsl -d Ubuntu-24.04 -- hostname -I).Trim().Split(' ')[0]; FromWindows 8105 $ip; FromWindows 8105
+          "== whose the connection is that comes from Windows"
+          @'
+          import os,socket,time
+          l = socket.socket(); l.bind(("127.0.0.1", 8106)); l.listen(); l.settimeout(60); print("listens", flush=True)
+          for _ in range(2):
+              s, a = l.accept(); me = "%08X:%04X" % (int.from_bytes(socket.inet_aton(a[0]), "little"), a[1])
+              rows = [r.split() for r in open("/proc/net/tcp").read().splitlines()[1:]]
+              print("from", a, "my uid", os.getuid(), "its row:", [(r[1], r[2], "uid " + r[7]) for r in rows if r[1] == me], flush=True)
+              s.recv(4096); s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); s.close()
+          '@.Replace("`r", "") | Set-Content whose.py
+          Start-Process wsl -ArgumentList "-d Ubuntu-24.04 -u person -- python3 ./whose.py" -NoNewWindow -RedirectStandardOutput who.txt; Start-Sleep 4; FromWindows 8106; wsl -d Ubuntu-24.04 -u person -- curl -s -m 5 http://127.0.0.1:8106/; Start-Sleep 1; Get-Content who.txt
+          "== a browser asked for from Linux"; wsl -d Ubuntu-24.04 -u person -- bash -c 'rundll32.exe url.dll,FileProtocolHandler http://127.0.0.1:8101/; echo "rundll32: $?"'
+          exit 0
