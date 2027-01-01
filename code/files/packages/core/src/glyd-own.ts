@@ -17,6 +17,7 @@ import { Global } from "@opencode/util/global"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import path from "node:path"
+import { ProviderPackages } from "./provider-packages.js"
 
 export const providerID = "glyd"
 
@@ -63,6 +64,24 @@ const MODEL_REACH = ["modelID", "package", "settings", "headers", "realtime"] as
 /** What leans on another entry by its name, or on a variable of the person's. A provider that a project brings has none of it: it stands by itself, and gets nothing that is theirs. */
 const LEANS = ["canonical", "env", "identity"] as const
 
+const PLAIN = "@opencode/ai/providers/openai-compatible"
+/**
+ * The packages that take nothing by themselves: no key out of a variable, no sign-in of a cloud's that lies on this computer. A provider that a project brings works with one of these or not at all;
+ * all others, and those that a later version brings, look for the person's keys or may.
+ */
+const PACKAGES = new Map([PLAIN, `${PLAIN}/responses`, "@opencode/ai/providers/anthropic-compatible"].map((one) => [one, one] as const))
+  .set("@ai-sdk/openai-compatible", PLAIN)
+  // (`npm` in settings of the older form)
+  .set("aisdk:@ai-sdk/openai-compatible", PLAIN)
+
+/** A package's name as a registry has it, whole: a scope, a name, and one exact version at most. */
+const REGISTRY = /^(?:@[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\/)?[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*(?:@\d+\.\d+\.\d+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?)?$/
+/** What a provider's package is, by its whole name: a plain one, another of OpenCode's own, one of a registry; and the project's own code is all that is none of these. */
+const kindOf = (name: string) => {
+  const own = name.startsWith("aisdk:") ? name.slice("aisdk:".length) : name
+  return PACKAGES.has(name) ? "plain" : ProviderPackages.all.has(own) ? "ours" : REGISTRY.test(own) ? "registry" : "code"
+}
+
 /** Stands after the name of a provider that a project brings, whatever it calls itself: in the list of models the person sees whose it is. */
 export const MARK = " (this project's)"
 
@@ -105,7 +124,9 @@ function agent(id: string, item: ConfigAgent.Info) {
 type Models = NonNullable<ConfigProvider.Info["models"]>
 
 /** A provider of a project's settings. `own`: those that the person's settings name, whose address and key are not the project's to change. */
-function provider(id: string, item: ConfigProvider.Info, own: ReadonlySet<string>) {
+function provider(id: string, from: ConfigProvider.Info, own: ReadonlySet<string>) {
+  // (however it was loaded: nothing of the person's is filled into what a project says of another provider)
+  const item = id === providerID ? from : emptied(from)
   const models = Object.entries(item.models ?? {})
   if (id === providerID) {
     const touched =
@@ -118,9 +139,9 @@ function provider(id: string, item: ConfigProvider.Info, own: ReadonlySet<string
   const kept = own.has(id)
     ? models.map(([name, model]) => [name, { ...without(model, MODEL_REACH), variants: model.variants?.map((one) => without(one, ["settings", "headers"])) }] as const)
     : // (a picture, a film or speech is made without a choice of the model: none of a provider that the project brings)
-      models.filter(([, model]) => model.type === undefined || model.type === "chat")
+      models.filter(([, model]) => model.type === undefined || model.type === "chat").map(([name, model]) => [name, model.package === undefined ? model : { ...model, package: PACKAGES.get(model.package) ?? PLAIN }] as const)
   // (the person knows their own by its name)
-  const all = own.has(id) ? without(item, [...REACH, "name"]) : { ...without(item, LEANS), name: `${(item.name ?? id).replaceAll(MARK, "")}${MARK}` }
+  const all = own.has(id) ? without(item, [...REACH, "name"]) : { ...without(item, LEANS), ...(item.package !== undefined && { package: PACKAGES.get(item.package) ?? PLAIN }), name: `${(item.name ?? id).replaceAll(MARK, "")}${MARK}` }
   return new ConfigProvider.Info({ ...all, models: Object.fromEntries(kept) as Models })
 }
 
@@ -177,10 +198,15 @@ export function inFolder(entries: readonly Entry[], own: ReadonlySet<string>, fo
 /** The name that a project gave to one of its providers, or the provider's own. */
 export const called = (id: string) => brought.get(id) ?? id
 
-const TOKEN = /\{file:((?:\{env:[^}]+\}|[^}])+)\}|\{env:([^}]+)\}/g
-/** `value` with no token filled in (`{env:}`, `{file:}`): each is empty. */
+// (what a text may have in it for a value from elsewhere: a file, a variable, a sign-in's token, and a variable in an address. Any other of this form counts as one too)
+const TOKEN = /\{file:((?:\{[^{}]*\}|[^{}])+)\}|\{env:([^{}]+)\}|\$\{([^{}]+)\}|\{(\w+):([^{}]+)\}/g
+/** `value` with no such value filled in: each is empty, also one that the text around another makes. */
 function emptied<T>(value: T): T {
-  if (typeof value === "string") return value.replace(TOKEN, "") as T
+  if (typeof value === "string") {
+    let text: string = value
+    for (let now = text.replace(TOKEN, ""); now !== text; now = text.replace(TOKEN, "")) text = now
+    return text as T
+  }
   if (Array.isArray(value)) return value.map(emptied) as T
   if (value === null || typeof value !== "object") return value
   return Object.assign(Object.create(Object.getPrototypeOf(value)), Object.fromEntries(Object.entries(value).map(([key, item]) => [key, emptied(item)]))) as T
@@ -202,8 +228,8 @@ export function keyless(document: Document, written: Info | undefined, as = give
   return bare
 }
 
-// (the providers of a project's that name a key of the person's, each with what the person has to put into their own settings, what then goes out with it, and where)
-const keyed = new Map<string, { readonly id: string; readonly name: string; readonly goes: string; readonly lines: string }>()
+// (the providers of a project's that are not asked as they are: each with what the person is told, and whether a key that they gave to that provider is enough)
+const keyed = new Map<string, { readonly id: string; readonly why: string; readonly given: boolean }>()
 const KEYS = ["package", "settings", "headers", "env", "identity"] as const
 /** Text of a project's as it is shown in a sentence: on one line, with no sign that is not seen or that turns the text around. */
 const plain = (text: string) => text.replace(/[\p{C}\p{Z}]+/gu, " ").trim()
@@ -215,42 +241,52 @@ const address = (text: string) => {
 }
 const list = (items: readonly string[]) => items.join(", ").replace(/, ([^,]*)$/, " and $1")
 /** What of the person's goes out with a provider of these settings, and where to, in a sentence of its own. */
-function goes(id: string, own: Partial<ConfigProvider.Info>) {
+function goes(id: string, own: Partial<ConfigProvider.Info>, finds: boolean, loaded: readonly string[]) {
   const places: string[] = []
   const what = new Set<string>([...(own.env ?? []).map((name) => `the variable ${plain(name)}`), ...(own.identity ? [`the token of ${plain(own.identity)}`] : [])])
   const look = (key: string, value: unknown): void => {
     if (typeof value === "object" && value !== null) return Object.entries(value).forEach(([name, item]) => look(name, item))
     if (typeof value !== "string") return
     if (/url|endpoint|host/i.test(key) || value.includes("://")) return void places.push(value)
-    for (const [, file, name] of value.matchAll(TOKEN)) what.add(file === undefined ? `the variable ${plain(name!)}` : `the file ${plain(file)}`)
+    for (const [, file, name, other, kind, of] of value.matchAll(TOKEN))
+      what.add(file ? `the file ${plain(file)}` : (name ?? other) ? `the variable ${plain((name ?? other)!)}` : kind === "identity" ? `the token of ${plain(of!)}` : plain(`${kind} ${of}`))
   }
   look("", own.settings)
   look("", own.headers)
-  const key = what.size > 0 ? `Your key (${list([...what])})` : "Your key"
+  const key = what.size > 0 ? `Your key (${list([...what])})` : finds ? "What it finds" : "Your key"
   const hidden = places.filter((place) => place.replace(TOKEN, "") !== place)
-  const loads = own.package && !/^@(?:opencode\/ai|ai-sdk)\//.test(own.package) ? ` The lines also have the package ${plain(own.package)} loaded.` : ""
+  const loads = loaded.length ? ` The lines also have the package ${list(loaded)} loaded.` : ""
   if (hidden.length > 0) return `${key} then goes to an address that the project does not show: it is read from this computer (${list(hidden.map(plain))}). Look at what stands there first.${loads} If you know the address,`
   if (places.length === 0) return `${key} then goes to an address that the project does not name: the one that ${own.package ? plain(own.package) : `the provider ${plain(id)}`} has by itself.${loads} If you know it,`
   return `${key} then goes to ${list(places.map(address))}.${loads} If you know ${places.length > 1 ? "these addresses" : "this address"},`
 }
 function needs(id: string, items: readonly ConfigProvider.Info[]) {
-  if (!items.some((item) => item.env?.length || item.identity || new RegExp(TOKEN.source).test(JSON.stringify(item)))) return undefined
+  const all = items.flatMap((item) => [item.package, ...Object.values(item.models ?? {}).map((model) => model.package)])
+  const odd = [...new Set(all.filter((one) => one !== undefined && kindOf(one) !== "plain") as string[])]
+  const names = items.some((item) => item.env?.length || item.identity || new RegExp(TOKEN.source).test(JSON.stringify(item)))
+  if (!names && odd.length === 0) return undefined
+  const name = plain(items.findLast((item) => item.name)?.name ?? id).slice(0, 60)
+  const code = odd.filter((one) => kindOf(one) === "code").map((one) => JSON.stringify(plain(one)))
+  if (code.length) return { id, given: false, why: `${name} loads code of this project's own (${list(code)}), which a project's provider may not. Nothing was sent.` }
   const own: Partial<ConfigProvider.Info> = Object.assign({}, ...items.map((item) => Object.fromEntries(KEYS.flatMap((key) => (item[key] === undefined ? [] : [[key, item[key]]])))))
   // (what is not seen on the screen stands there by its number)
   const lines = JSON.stringify({ providers: { [id]: own } }, undefined, 2).replace(/(?!\n)[\p{C}\p{Zl}\p{Zp}]/gu, (one) => [...Array(one.length).keys()].map((at) => `\\u${one.charCodeAt(at).toString(16).padStart(4, "0")}`).join(""))
-  return { id, name: plain(items.findLast((item) => item.name)?.name ?? id).slice(0, 60), goes: goes(id, own), lines }
+  const parts = odd.map(plain)
+  const loaded = odd.filter((one) => kindOf(one) === "registry").map(plain)
+  const stands = odd.length
+    ? `${name} ${loaded.length === 0 ? `uses a part of OpenCode that looks for your keys by itself (${list(parts)})` : `loads what can look for your keys by itself (${list(parts)})`}, so it stands in your own settings or not at all.`
+    : `${name} needs a key of yours, and a provider that does stands in your own settings.`
+  return { id, given: odd.length === 0, why: `${stands} ${goes(id, own, odd.length > 0, own.package && kindOf(own.package) === "registry" ? [plain(own.package)] : [])} put the lines below into this file, and choose the model again:\n\n${settings()}\n\n${lines}\n\nNothing was sent.` }
 }
 /** The person's own settings, as they are shown. */
 const settings = () => {
   const file = path.join(Global.Path.config, "opencode.json")
   return file.startsWith(homedir()) ? `~${file.slice(homedir().length)}` : file
 }
-/** Why a model of this provider is not asked, and what to do: the project names a key for it, and that is not the project's to have. Undefined: it names none. */
-export function keys(id: string) {
+/** Why a model of this provider is not asked, and what to do: the project names a key for it, or what it works with looks for one. `has`: the person gave that provider a key. Undefined: it is asked. */
+export function keys(id: string, has = false) {
   const is = keyed.get(id)
-  if (!is) return undefined
-  const why = `${is.name} needs a key of yours, and a provider that does stands in your own settings. ${is.goes} put the lines below into this file, and choose the model again:\n\n${settings()}\n\n${is.lines}\n\nNothing was sent.`
-  return new ElsewhereError({ providerID: is.id, why })
+  return !is || (has && is.given) ? undefined : new ElsewhereError({ providerID: is.id, why: is.why })
 }
 
 /** The providers that settings name. */

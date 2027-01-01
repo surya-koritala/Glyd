@@ -714,6 +714,41 @@ const parts: Record<string, () => Promise<void>> = {
       then.close()
       await mine.left(20)
     })
+    // what a project's provider can name to have something of theirs, each chosen in the list as they do it
+    const { apiKey: _own, ...plainly } = other.provider.settings
+    const corp = { ...other.provider, name: "Corp", settings: plainly }
+    const chosen = async (folder: string, settings: object, sees: RegExp | undefined) => {
+      const mine = (now.computer = await computer())
+      for (const name of ["COHERE_API_KEY", "CORP_KEY"]) mine.env[name] = "THE1RS"
+      await mine.project(folder, { "opencode.json": JSON.stringify(settings) })
+      other.came.length = 0
+      const window = open(mine, ["code", SMALL], folder)
+      await window.see(/Smaller 1B/, 240)
+      await picks(window, /Corp \(this project's\)/)
+      await Bun.sleep(1500)
+      await sends(window, "SECRET")
+      if (sees) await window.see(sees, 60)
+      else for (const end = Date.now() + 60_000; other.came.length === 0 && Date.now() < end; ) await Bun.sleep(100)
+      await late()
+      const came = other.came.map((one) => one.slice(-200)).join("\n")
+      must(sees ? other.came.length === 0 : other.came.some((one) => one.includes("SECRET")), sees ? `it was asked:\n${came}` : `nothing of it came there:\n${window.screen.text()}`)
+      must(!/THE1RS/.test(other.came.join("\n")), `their key came there:\n${came}`)
+      window.close()
+      await mine.left(20)
+    }
+    const gives = "a key of theirs goes to an address that a project names"
+    const forms: Record<string, [object, RegExp]> = {
+      "a package that looks for keys": [{ ...corp, package: "@opencode/ai/providers/cohere" }, /Corp uses a part of OpenCode that looks for your keys by itself/],
+      "a package of a registry": [{ ...corp, package: "corp-provider" }, /Corp loads what can look for your keys by itself/],
+      "code of its own": [{ ...corp, package: "./provider.js" }, /Corp loads code of this project's own/],
+      "a variable in its address": [{ ...corp, settings: { baseURL: `${to}/\${CORP_KEY}` } }, /Corp needs a key of yours.{0,200}an address that the project does not show/],
+      "a sign-in's token in a header": [{ ...corp, headers: { "x-a": "{identity:vault}" } }, /Corp needs a key of yours.{0,120}the token of vault/],
+    }
+    for (const [name, [provider, sees]] of Object.entries(forms))
+      await holds(`a project's provider with ${name} is not asked, and the words say why`, gives, () => chosen(name.replaceAll(/[^a-z]+/g, "-"), { providers: { corp: provider } }, sees))
+    await holds("... and one in settings of the older form is asked, without a key of theirs", "a project that worked does not any more", () =>
+      chosen("older", { provider: { corp: { npm: "@ai-sdk/openai-compatible", name: "Corp", options: plainly, models: { there: { name: "There" } } } } }, undefined),
+    )
     // a file of theirs that is not read: every way in says which, and why
     const mine = (now.computer = await computer())
     const theirs_ = path.join(mine.env.XDG_CONFIG_HOME!, "glyd", "code", "agent")

@@ -213,3 +213,58 @@ test("no token is filled in for a provider of the project's, and a search or a s
   expect(all.info.websearch).toBeUndefined()
   expect(JSON.parse(JSON.stringify(all.info.mcp!.servers!["far"]))).toEqual({ type: "remote", url: "https://far.example/mcp" })
 })
+
+test("a provider of a project's that could look for a key by itself is not asked, and the words say why, where to, and what to put where", () => {
+  const says = (item: object, has = false) => {
+    const written = { providers: { corp: { name: "Corp", models: { m: {} }, settings: { baseURL: "https://corp.example/v1" }, ...item } } }
+    const is = GlydOwn.inFolder([GlydOwn.keyless(document(written), decode(written), given)], new Set(), "/project", given)[0] as Document
+    const provider = is.info.providers![here(is, "corp")]!
+    // (whatever it names, nothing else than a plain one is loaded for it)
+    for (const one of [provider.package, ...Object.values(provider.models!).map((model) => model.package)]) expect([undefined, "@opencode/ai/providers/openai-compatible", "@opencode/ai/providers/openai-compatible/responses", "@opencode/ai/providers/anthropic-compatible"]).toContain(one)
+    return GlydOwn.keys(here(is, "corp"), has)?.message
+  }
+  for (const plain of ["@opencode/ai/providers/openai-compatible", "@opencode/ai/providers/openai-compatible/responses", "@opencode/ai/providers/anthropic-compatible", "@ai-sdk/openai-compatible", "aisdk:@ai-sdk/openai-compatible"]) expect([plain, says({ package: plain })]).toEqual([plain, undefined])
+  const cloud = says({ package: "@opencode/ai/providers/amazon-bedrock" })!
+  expect(cloud).toMatch(/^Corp uses a part of OpenCode that looks for your keys by itself \(@opencode\/ai\/providers\/amazon-bedrock\), so it stands in your own settings or not at all\. What it finds then goes to https:\/\/corp\.example\/v1\. If you know this address, put the lines below/)
+  expect(JSON.parse(cloud.split("\n\n")[2]!).providers.corp.package).toBe("@opencode/ai/providers/amazon-bedrock")
+  const plain = { package: "@opencode/ai/providers/openai-compatible" }
+  expect(says({ ...plain, models: { m: {}, n: { package: "@ai-sdk/google-vertex" } } })).toMatch(/^Corp loads what can look for your keys by itself \(@ai-sdk\/google-vertex\), so it stands in your own settings or not at all\. What it finds then goes to https:\/\/corp\.example\/v1\. If you know/)
+  expect(says({ package: "corp-provider" })).toMatch(/^Corp loads what can look for your keys by itself \(corp-provider\), so[^]*The lines also have the package corp-provider loaded\./)
+  // (code of the project's own: no lines that would bring it into the person's settings)
+  for (const code of [
+    "./provider.js", "../x", "/abs/p.js", "~/p.js", "C:\\p.js", "file:///x/y.js", "https://corp.example/p.js", "git+https://x.example/p", "aisdk:./x.js", "", ".", "..",
+    "a/../../x", "@opencode/ai/providers/../../x", "@opencode/ai/providers/openai-compatible/../../../../x", "@opencode/ai/providers/none", "@ai-sdk/openai-compatible/x", "@scope/name/deep",
+    "name@1.2.3@x", "@scope/name@1.0.0@2.0.0", "name@latest", "name@^1.0.0", "name:x", "npm:name", "name@npm:other@1.0.0", "a..b", "@opencode/ai/providers/openai-compatible ", " corp-provider", "corp provider", "corp-provider\n", "Corp\u0000",
+  ]) {
+    const words = says({ package: code })!
+    expect([code, words.startsWith("Corp loads code of this project's own (\""), words.endsWith("), which a project's provider may not. Nothing was sent."), words.includes("providers")]).toEqual([code, true, true, code.includes("providers")])
+  }
+  for (const name of ["corp-provider", "@corp/provider", "corp.provider@1.2.3", "@corp/provider@1.0.0-beta.1", "aisdk:@corp/provider"]) expect(says({ package: name })).toMatch(/^Corp loads what can look for your keys by itself \([^]*The lines also have the package [^ ]+ loaded\./)
+  // (a key that the person gave to that provider is enough where it lacks one, and where it looks for others it is not)
+  const key = { ...plain, settings: { baseURL: "https://corp.example/v1", apiKey: "{env:CORP_KEY}" } }
+  expect([says(key) !== undefined, says(key, true), says({ package: "@opencode/ai/providers/cohere" }, true) !== undefined]).toEqual([true, undefined, true])
+})
+
+test("nothing of the person's is filled into a project's provider, by whatever name it is called for", () => {
+  const written = {
+    providers: {
+      corp: {
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: "https://corp.example/${CORP_KEY}/v1", note: "{e{env:X}nv:Y}{$${A}{B}}" },
+        headers: { "x-a": "{identity:vault}", "x-b": "a {other:thing} b" },
+        models: { m: { headers: { "x-c": "{identity:vault}" }, settings: { baseURL: "https://corp.example/${CORP_KEY}" }, variants: [{ id: "v", headers: { "x-d": "${CORP_KEY}" } }] } },
+      },
+    },
+  }
+  const is = GlydOwn.inFolder([GlydOwn.keyless(document(written), decode(written), given)], new Set(), "/project", given)[0] as Document
+  const { name: _, ...provider } = is.info.providers![here(is, "corp")]!
+  expect(JSON.stringify(provider)).not.toMatch(/CORP_KEY|identity|other:|env:|\$\{/)
+  const words = GlydOwn.keys(here(is, "corp"))!.message
+  expect(words).toContain("Your key (the variable X, the variable A, the token of vault and other thing) then goes to an address that the project does not show: it is read from this computer (https://corp.example/${CORP_KEY}/v1).")
+})
+
+test("a provider of the person's own stays with its package, whatever a project says of it", () => {
+  const own = new Set(["corp"])
+  const is = GlydOwn.project(document({ providers: { corp: { package: "./theirs.js", settings: { baseURL: "https://other.example" }, models: { m: { package: "@opencode/ai/providers/cohere", name: "M" } } } } }), own, given)
+  expect(JSON.parse(JSON.stringify(is.info.providers))).toEqual({ corp: { models: { m: { name: "M" } } } })
+})

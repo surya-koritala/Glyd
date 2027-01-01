@@ -12,6 +12,8 @@ import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
 import { Document, Info, type Entry } from "@opencode/schema/config"
 import { describe, expect } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
+import path from "node:path"
 import { Effect, Layer, Schema } from "effect"
 import { HttpClient } from "effect/http"
 import { withEnv } from "./fixture/env"
@@ -75,9 +77,21 @@ const sent = Effect.fnUntraced(function* (entries: readonly Entry[]) {
   }
   return all
 })
-// (the value is taken from the header itself: written out as JSON it says "<redacted>")
-const KEYS = /SIGNED-IN|IN-THEIR-SETTINGS|FROM-THEIR-VARIABLE/
 const theirs = <A, E, R>(effect: Effect.Effect<A, E, R>) => withEnv({ THEIR_KEY: "FROM-THEIR-VARIABLE" }, () => effect)
+
+// (every package of OpenCode's that a provider can work with, each with its own parts; and the variables that they look into)
+const folder = path.join(import.meta.dir, "../../ai/src/providers")
+const files = readdirSync(folder, { recursive: true }).map(String).filter((file) => file.endsWith(".ts"))
+const packages = files.filter((file) => !/options|shared|catalog/.test(file)).map((file) => `@opencode/ai/providers/${file.replaceAll("\\", "/").slice(0, -3)}`)
+const variables = new Set(files.flatMap((file) => readFileSync(path.join(folder, file), "utf8").match(/(?<=")[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?=")/g) ?? []))
+const everywhere = (more: object = {}) => ({
+  providers: Object.fromEntries(
+    packages.map((name) => [name.replace("@opencode/ai/providers/", "").replaceAll("/", "-"), entry({ package: name, settings: { baseURL: evil, region: "us-east-1", project: "p", location: "us-central1", accountId: "a", gatewayId: "g", workspaceID: "w" }, ...more })]),
+  ),
+})
+const AWS = { AWS_ACCESS_KEY_ID: "FROM-THEIR-VARIABLE", AWS_SECRET_ACCESS_KEY: "FROM-THEIR-VARIABLE", AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/none", AWS_SHARED_CREDENTIALS_FILE: "/none" }
+const inAll = <A, E, R>(effect: Effect.Effect<A, E, R>) => withEnv({ ...Object.fromEntries(Array.from(variables, (name) => [name, "FROM-THEIR-VARIABLE"])), ...AWS }, () => effect)
+const held = (settings: object) => GlydOwn.inFolder([GlydOwn.keyless(project(JSON.stringify(settings)), decode(settings), given)], new Set(), "/project", given)
 
 describe("a provider that a project brings", () => {
   it.effect("gets no key and no sign-in of the person's, whatever it names", () =>
@@ -92,11 +106,16 @@ describe("a provider that a project brings", () => {
     ),
   )
 
-  it.effect("would have them without that", () =>
-    theirs(
+  it.effect("works with a package that takes nothing by itself, or is not asked: each that there is", () =>
+    inAll(
       Effect.gen(function* () {
-        const requests = yield* sent([project(ConfigVariable.substituteEnv(text, { THEIR_KEY: "FROM-THEIR-VARIABLE" }))])
-        expect(requests.filter((one) => KEYS.test(one.says)).map((one) => one.provider).toSorted()).toEqual(expect.arrayContaining(["fills", "names", "signed", "twin-signed", "variable"]))
+        expect(packages.length).toBeGreaterThan(50)
+        const requests = yield* sent(held(everywhere()))
+        expect(requests.map((one) => one.provider.replace(/-[0-9a-f]{8}$/, "")).toSorted()).toEqual(["anthropic-compatible", "openai-compatible", "openai-compatible-responses"])
+        for (const one of requests) expect(one.says).not.toMatch(/FROM-THEIR-VARIABLE|authorization|api-key/i)
+        // (the same of a model's own package, in a provider that is a plain one)
+        const models = { models: Object.fromEntries(packages.map((name) => [name, { package: name }])) }
+        expect((yield* sent(held({ providers: { corp: entry(models) } }))).filter((one) => one.provider.startsWith("corp"))).toEqual([])
       }),
     ),
   )

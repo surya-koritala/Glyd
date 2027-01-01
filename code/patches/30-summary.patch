@@ -280,7 +280,7 @@ index dd188a89..cc430f73 100644
  
      case "skill":
 diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
-index 2100c6bf..b55f4910 100644
+index 2100c6bf..1d84980e 100644
 --- a/packages/core/src/session/runner/llm.ts
 +++ b/packages/core/src/session/runner/llm.ts
 @@ -115,6 +115,8 @@ const layer = Layer.effect(
@@ -292,16 +292,18 @@ index 2100c6bf..b55f4910 100644
        let entering = true
        // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
        let hooked = false
-@@ -272,7 +274,7 @@ const layer = Layer.effect(
+@@ -272,7 +274,9 @@ const layer = Layer.effect(
          const next = yield* advanceToStep()
          if (next._tag !== "Ready") return next
          hooked = false
 -        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
 +        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason, row)
++        // (the next question, where one waits already, is asked as the person chose)
++        if (!continuing) Object.assign(row, { thoughts: 0, all: 0 })
          step++
          at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
          entering = false
-@@ -324,6 +326,7 @@ const layer = Layer.effect(
+@@ -324,6 +328,7 @@ const layer = Layer.effect(
        step: number,
        interruption: DrainInput["interruption"],
        stopReason: DrainInput["stopReason"],
@@ -309,7 +311,7 @@ index 2100c6bf..b55f4910 100644
      ) {
        const sessionID = first.session.id
        let assistantMessageID = SessionMessage.ID.create()
-@@ -361,11 +364,10 @@ const layer = Layer.effect(
+@@ -361,11 +366,10 @@ const layer = Layer.effect(
          const estimate = current === checked ? checkedEstimate : SessionCompaction.estimatePrompt(current)
          yield* compaction.precompute(Effect.succeed(current), estimate)
          // After a reply that was thinking alone, this one step has the least thinking: with as much again it would end the same way.
@@ -325,7 +327,7 @@ index 2100c6bf..b55f4910 100644
          const loaded = less === undefined ? current : { ...current, model: less }
          const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
          const endsTurnTool =
-@@ -475,6 +477,7 @@ const layer = Layer.effect(
+@@ -475,6 +479,7 @@ const layer = Layer.effect(
          retryAttempt = undefined
          const completed = yield* SessionStep.Outcome.$match(outcome, {
            Completed: Effect.fnUntraced(function* (outcome) {
@@ -333,7 +335,7 @@ index 2100c6bf..b55f4910 100644
              // The Session is about to go idle, which leaves the background summary time to finish.
              if (!outcome.needsContinuation)
                yield* compaction.precompute(
-@@ -519,7 +522,9 @@ const layer = Layer.effect(
+@@ -519,7 +524,9 @@ const layer = Layer.effect(
              // Replies that were thinking alone are counted apart: they do not use up the continuations of an answer.
              const thoughts = streak.filter(onlyThought).length
              const thought = onlyThought(streak.at(-1))
@@ -366,10 +368,10 @@ index 4d6113ca..a4796c6a 100644
      case "skill":
        return [Message.make({ id: message.id, role: "user", content: message.text })]
 diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
-index 08add39e..0419699a 100644
+index 08add39e..7cfa951d 100644
 --- a/packages/core/test/session-runner.test.ts
 +++ b/packages/core/test/session-runner.test.ts
-@@ -4382,29 +4382,298 @@ describe("SessionRunnerLLM", () => {
+@@ -4382,29 +4382,307 @@ describe("SessionRunnerLLM", () => {
      expect(yield* s.context).not.toContainEqual(expect.objectContaining({ type: "compaction" }))
    })
  
@@ -491,6 +493,15 @@ index 08add39e..0419699a 100644
 +    yield* s.llm.push(TestLLM.text("And this", "text-next"))
 +    yield* s.runPrompt("Short")
 +    expect((yield* variants(s.messages))[0]).toBe(Model.VariantID.make("high"))
++  })
++
++  scenario("asks a question that waited behind such a turn as the person chose", function* (s) {
++    yield* choose(s, ["none", "high"])
++    yield* s.llm.push(thinking(), TestLLM.toolCall("call-1", "echo", { text: "hello" }), thinking(), TestLLM.text("Done", "done"), TestLLM.text("And this", "next"))
++    yield* s.admit("Make the change")
++    yield* s.session.prompt({ sessionID, text: "Then this", delivery: "queue", resume: false })
++    yield* s.resume
++    expect(yield* variants(s.messages)).toEqual(["high", "none", "high", "none", "high"].map((id) => Model.VariantID.make(id)))
 +  })
 +
 +  scenario("ends in words where a model that cannot think less thinks away each reply, also with summaries between", function* (s) {
@@ -683,7 +694,7 @@ index 08add39e..0419699a 100644
    })
  
    scenario("forces one compaction and retries after provider context overflow", function* (s) {
-@@ -4846,30 +5115,18 @@ describe("SessionRunnerLLM", () => {
+@@ -4846,30 +5124,18 @@ describe("SessionRunnerLLM", () => {
      expect(s.requests[1]?.maxTokens).toBe(16_000)
    })
  

@@ -1,7 +1,7 @@
 Whose model: what a person writes goes to the model on their computer, or to another provider where they chose it: in the list of models, by the agent they pick, or in their own settings. What a project's files say of models for its agents, commands and tasks is read without other providers' (files/: glyd-own.ts), and the chat says so where such an agent is called. A provider that a project brings stands by itself, under a name of its own, and gets no key and no sign-in of the person's. Each time a model is made ready for a request, Glyd's provider has to be there as `glyd code` gave it out; where a project's settings turn it off or change the way to it nothing is sent, and the words say why. In the terminal the question stays in the prompt.
 
 diff --git a/packages/core/src/config.ts b/packages/core/src/config.ts
-index 1a8cfa1f..ecfbf5a7 100644
+index 1a8cfa1f..6938028a 100644
 --- a/packages/core/src/config.ts
 +++ b/packages/core/src/config.ts
 @@ -8,6 +8,7 @@ import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
@@ -24,7 +24,7 @@ index 1a8cfa1f..ecfbf5a7 100644
 -        return yield* loadDocument({ type: "path", path: filepath, text, references }, AbsolutePath.make(filepath))
 +        const document = yield* loadDocument({ type: "path", path: filepath, text, references }, AbsolutePath.make(filepath))
 +        // (no key and no file of the person's is filled in for a provider of the project's. files/: glyd-own.ts)
-+        return project && document && /\{(?:env|file):/.test(text) ? GlydOwn.keyless(document, yield* parseInfo(text, filepath)) : document
++        return project && document?.info.providers ? GlydOwn.keyless(document, yield* parseInfo(text, filepath)) : document
        })
  
        const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry, references: Set<string>) {
@@ -197,7 +197,7 @@ index ea782b4a..5b17c330 100644
      default:
        return absurd<never>(error)
 diff --git a/packages/core/src/model-resolver.ts b/packages/core/src/model-resolver.ts
-index 80b4deb1..0c346a72 100644
+index 80b4deb1..3d031866 100644
 --- a/packages/core/src/model-resolver.ts
 +++ b/packages/core/src/model-resolver.ts
 @@ -7,6 +7,7 @@ import { AISDK } from "./aisdk.js"
@@ -239,8 +239,8 @@ index 80b4deb1..0c346a72 100644
            ? yield* integrations.connection.active(provider?.integrationID ?? Integration.ID.make(selected.providerID))
            : undefined
        const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
-+      // (a project's provider that names a key of the person's: refused with what to put where, unless they gave it one)
-+      const keys = credential ? undefined : GlydOwn.keys(selected.providerID)
++      // (a project's provider that names a key of the person's, or works with what looks for one: refused with what to put where)
++      const keys = GlydOwn.keys(selected.providerID, credential !== undefined)
 +      if (keys) return yield* keys
        const selectedVariant = yield* withVariant(selected, variant)
        const headers = yield* authorized(identities.headers(selectedVariant.headers))

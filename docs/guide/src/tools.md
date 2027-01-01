@@ -319,9 +319,10 @@ The releases up to v0.43.0 do not have it.
 - **Where your words go.** What you write goes to Glyd's model, and to another provider only when you chose it: in `/models`, or for an agent in your own settings
   (`~/.config/glyd/code/opencode.json`). An agent or a command that a project brings works on the chat's model. Where the project names another provider's model for an agent,
   the chat says so in a line when the model calls that agent. With a project whose settings turn Glyd off, or change the way to its model, nothing is sent, and Glyd Code says why.
-  A provider that the project brings has "(this project's)" after its name in `/models`: it is asked once you choose one of its models for a chat, and never by the agent's own doing. A provider that needs a
-  key of yours stands in your own settings, `~/.config/glyd/code/opencode.json`; when you choose a model of one that only the project names, Glyd Code says which key goes to which address and shows the lines to put there. Put them there only if you know
-  that address. They look like this:
+  A provider that the project brings has "(this project's)" after its name in `/models`: it is asked once you choose one of its models for a chat, and never by the agent's own doing. It
+  works with `openai-compatible` or `anthropic-compatible`, which take nothing by themselves. A provider that needs a key of yours, or works with another package, stands in your own
+  settings, `~/.config/glyd/code/opencode.json`. When you choose a model of one that only the project names, Glyd Code says which key goes to which address and shows the lines to put
+  there. Put them there only if you know that address. They look like this:
 
   ```json
   {
