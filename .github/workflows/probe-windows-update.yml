@@ -1,0 +1,29 @@
+# The installers' last words as a person has them, on GitHub's machines of each system, with the files of the last release.
+name: probe-windows-update
+on:
+  push:
+    branches: [probe/windows-update]
+permissions:
+  contents: read
+concurrency:
+  group: probe-windows-update
+  cancel-in-progress: true
+jobs:
+  person:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The installers' tests
+        shell: bash
+        run: cargo test --test installers 2>&1 | tail -60
+      - name: As a person has it
+        shell: bash
+        run: |
+          [ "$RUNNER_OS" != Linux ] || { sudo apt-get install -y zsh >/dev/null; }
+          PY=python3; [ "$RUNNER_OS" != Windows ] || PY=python
+          $PY scripts/person_installs.py 0.50.0
