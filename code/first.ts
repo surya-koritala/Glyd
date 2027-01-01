@@ -169,6 +169,8 @@ const kept = async () => (existsSync(programs) ? (await readdir(programs)).toSor
 const faults: string[] = []
 const holds = (what: string, right: boolean, said: string) => {
   console.log(`${right ? "right" : "WRONG"}: ${what}`)
+  // (said at once: a later step that cannot go on ends this with words of its own)
+  if (!right) console.log(said.slice(-3000))
   if (!right) faults.push(`${what}\n${said}`)
 }
 

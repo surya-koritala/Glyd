@@ -378,6 +378,21 @@ fn remove_any(p: &Path) {
     }
 }
 
+/// `from` renamed to `to`. Windows refuses that while another program looks into the file, or into one in the folder (a virus scanner does at a download that has
+/// just ended, and at a program that has run for the first time): there it is tried again for up to `most`.
+fn rename_soon(from: &Path, to: &Path, most: std::time::Duration) -> std::io::Result<()> {
+    let until = std::time::Instant::now() + most;
+    loop {
+        match std::fs::rename(from, to) {
+            // (5: access is denied; 32: another program uses the file)
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Where a test cuts off the swap (`Cut::No` in the program): `Stop(i)` before the i-th file as a power cut or a kill would (nothing is undone), `Fail(i)`
 /// at the i-th file as a file that cannot be moved would (what was done is undone).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -761,7 +776,7 @@ mod online {
                 format!("{}: {e} (cut off at {}: run it again and it goes on from there)", net::shown(url), size(so_far))
             })?;
             drop(f);
-            std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+            rename_soon(&part, to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))
         }
     }
 
@@ -1062,7 +1077,7 @@ mod online {
             return Err(why);
         }
         remove_any(&to);
-        std::fs::rename(&top, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        rename_soon(&top, &to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))?;
         drop(held);
         remove_any(&w);
         // (an older one that is open now is left on Windows, which removes no running program, and goes at the next update)
@@ -1695,6 +1710,38 @@ mod tests {
         ] {
             assert_eq!(as_typed(Path::new(canonical)), Path::new(typed));
         }
+    }
+
+    /// What another program looks into for a moment gets its new name all the same; what it looks into for longer, and what is not there, is said.
+    #[test]
+    fn a_new_name_waits_for_who_looks_into_it() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("glyd-rename-soon-{}", std::process::id()));
+        remove_any(&dir);
+        let (made, kept) = (dir.join("made"), dir.join("kept"));
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(made.join("program"), "x").unwrap();
+        #[cfg(windows)]
+        let looks = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (as a virus scanner has it: others may read the file meanwhile)
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(made.join("program")).unwrap();
+            assert!(std::fs::rename(&made, &kept).is_err(), "Windows renames a folder with an open file in it now: rename_soon has nothing to do");
+            let e = rename_soon(&made, &kept, Duration::from_millis(300)).unwrap_err();
+            assert!(matches!(e.raw_os_error(), Some(5 | 32)) && made.is_dir() && !kept.exists(), "{e}");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                drop(open)
+            })
+        };
+        rename_soon(&made, &kept, Duration::from_secs(30)).unwrap();
+        assert!(!made.exists() && kept.join("program").is_file());
+        #[cfg(windows)]
+        looks.join().unwrap();
+        let began = Instant::now();
+        assert!(rename_soon(&made, &dir.join("other"), Duration::from_secs(30)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(10), "what is not there is not waited for");
+        remove_any(&dir);
     }
 
     #[test]
