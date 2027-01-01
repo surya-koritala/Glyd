@@ -45,13 +45,14 @@ Every item is a file or a command in the pull request.
 
 The Models page needs no edit: it is generated from `support.rs`.
 
-Every entry in `glyd-engine/models.json` carries five fields, and a test in `glyd-engine/src/models.rs`
+Every entry in `glyd-engine/models.json` carries six fields, and a test in `glyd-engine/src/models.rs`
 (`every_entry_says_its_license_whether_it_is_gated_and_where_it_was_measured`) fails CI if one is missing:
 
 | Field | What it says |
 | :--- | :--- |
 | `license` | The model's license, as the Hub names it (`apache-2.0`, `mit`, or the license's own name where the Hub says `other`). |
 | `gated` | `false`, or `"auto"` or `"manual"` as the Hub says: the download needs a login and an accepted license. |
+| `ready` | The levels at which there is a ready-made download of the model (`glyd/NAME-LEVEL` on the Hub), an empty list where there is none. The first start and the list of models look for no other; `glyd pull` asks the Hub itself. |
 | `measured` | A record in this repository where the engine ran this model, which must exist, or `null` where there is none. |
 | `bytes`, `parameters` | The bytes of the release's safetensors files and the parameters in them, as the Hub counts them. The first start goes by them before a plan is made, and `glyd ls --all` says the size of a download by them. |
 

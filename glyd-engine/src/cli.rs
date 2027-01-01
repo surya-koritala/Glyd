@@ -692,6 +692,27 @@ fn key_of(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<St
     flag.map(str::to_string).or_else(|| ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| env(k))).filter(|k| !k.is_empty())
 }
 
+/// `--min-read-rate` and `--write-deadline-max` (#1443): the whole write of an answer of a stated length, by the slowest reader it is written for, and its ceiling. They are the
+/// process's, set here.
+pub(crate) fn write_rule(a: &Args) -> Done<()> {
+    let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
+        match a.flag(name) {
+            None => Ok(None),
+            Some(t) => t
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
+        }
+    };
+    let rate = zero_or("min-read-rate", "bytes a second")?;
+    let most = zero_or("write-deadline-max", "seconds")?;
+    if rate.is_some() || most.is_some() {
+        crate::server::set_write_rule(rate, most);
+    }
+    Ok(())
+}
+
 /// What the server says of each request (`server::logs`): `--access-log`, vLLM's `--enable-log-requests` and `--enable-log-outputs` (the requests' and the answers'
 /// bodies, which hold the users' text; off unless given), each body cut at `--max-log-len N` characters (2,048 where not given). A length that is not a number
 /// is a refusal, before the model loads.
@@ -703,7 +724,13 @@ fn logs_of(a: &Args) -> Done<server::logs::Logs> {
             .parse::<usize>()
             .map_err(|_| Refusal::new(format!("--max-log-len {t}: not a number of characters"), "Give the most characters of a body the log says, as 2048"))?,
     };
-    Ok(server::logs::Logs { access: a.has("access-log"), requests: a.has("enable-log-requests"), outputs: a.has("enable-log-outputs"), max_len })
+    Ok(server::logs::Logs {
+        access: a.has("access-log"),
+        requests: a.has("enable-log-requests"),
+        outputs: a.has("enable-log-outputs"),
+        max_len,
+        passed: crate::service::by_a_service(),
+    })
 }
 
 /// What `--host`, the key and `--insecure-no-auth` allow, and what the user let in (`--allowed-origins`, `--allowed-hosts`): the refusal where the server must not start. Called before the model is loaded, and again where the
@@ -1716,22 +1743,7 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     if let Some(n) = count(&["max-client-answer-bytes"], "bytes of an embedding, rerank, score or classify answer")? {
         b.max_answer_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    // (#1443: the whole write of an answer of a stated length: the slowest reader it is written for, and its ceiling; the process's, set here)
-    let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
-        match a.flag(name) {
-            None => Ok(None),
-            Some(t) => t
-                .trim()
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
-        }
-    };
-    let rate = zero_or("min-read-rate", "bytes a second")?;
-    let most = zero_or("write-deadline-max", "seconds")?;
-    if rate.is_some() || most.is_some() {
-        crate::server::set_write_rule(rate, most);
-    }
+    write_rule(a)?;
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -3747,6 +3759,10 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Lo
     if a.flags.iter().any(|(k, _)| k == "lora") {
         return Err(Refusal::unsupported(CPU_NO_ADAPTERS, "Serve the adapters on an NVIDIA GPU: glyd serve MODEL --lora NAME=PATH"));
     }
+    // (nor does it, or a Mac's GPU, give the model's files to other computers: refused here too, as a server that shares nothing says so to nobody but the computers that ask it)
+    if a.has("share-weights") {
+        return Err(Refusal::unsupported(CPU_SHARES_NOTHING, CPU_READS_SHARED));
+    }
     // (a GPU of AMD's that is here and would run it, but for one step)
     if a.flag("device").is_none() {
         if let Some((what, fix)) = crate::amd::state().step() {
@@ -3999,6 +4015,11 @@ fn exact_not_held(backend: &str) -> Refusal {
 
 /// `--lora` on the CPU backend, refused (`load_cpu`).
 const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
+
+/// `--share-weights` on the CPU backend or a Mac's GPU, refused (`load_cpu`), and what to do instead.
+const CPU_SHARES_NOTHING: &str =
+    "--share-weights: only a server on an NVIDIA GPU gives its model's files to other computers yet, and this one would run on the processor or a Mac's GPU";
+const CPU_READS_SHARED: &str = "Leave it out here, and share from a server on an NVIDIA GPU: one on the processor can read its weights from that, as glyd serve http://HOST:PORT/v1/glyd/weights --load-mode stream";
 
 /// The line of a pack whose routers' choice biases an earlier glyd rounded, before it loads (`store::rounded_words`): it runs as it is.
 fn say_rounded(name: &str, dir: &Path, ui: &RefCell<Ui>) {
@@ -5116,7 +5137,7 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         });
     }
     // (offline the Hub was not asked: nothing is said of what it has, but which file is missing here)
-    if store::looks_like_repo(model) && crate::net::offline().is_some() {
+    if store::looks_like_repo(crate::gguf::split_quant(model).0) && crate::net::offline().is_some() {
         let (what, fix) = hub::offline_refusal(model);
         return Err(Refusal::new(what, fix));
     }
@@ -5178,7 +5199,12 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
 /// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
 /// no builder takes it (`runtime::generic`); as it is elsewhere.
 pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
-    let c = files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+    with_files_of(text, c, model, &|| crate::sizes::Table::find(model))
+}
+
+/// `with_files_found`, with MODEL's tensors by `table`.
+pub(crate) fn with_files_of(text: &str, c: Arc<ModelConfig>, model: &str, table: &dyn Fn() -> Option<crate::sizes::Table>) -> Arc<ModelConfig> {
+    let c = files_kept(text, c, |c| match table() {
         Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
         None => c,
     });
@@ -5188,7 +5214,7 @@ pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> 
         match here {
             Some(dir) => c.with_names_in(&dir),
             // (not here: the Hub's headers, which a plan reads too, asked for where the type is a wrapper's text model's by its name)
-            None if c.text_type.ends_with("_text") => match crate::sizes::Table::find(model) {
+            None if c.text_type.ends_with("_text") => match table() {
                 Some(t) => c.with_names(t.rows.iter().map(|r| r.name.as_str())),
                 None => c,
             },
@@ -5481,7 +5507,7 @@ pub fn fetch(a: &Args) -> i32 {
         store::download(&hub, &remote, &wanted, model, &ui)?;
         // (the model's license as the Hub states it, with its card's link: said by every pull, and by a download's end where it fetched something, #243)
         if !fetched {
-            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, &hub.address()));
         }
         Ok(())
     })();
@@ -5653,6 +5679,9 @@ pub fn login(_a: &Args) -> i32 {
         Ok(who) => match hub::save_token(&token) {
             Ok(p) => {
                 println!("Logged in{}; the token is saved in {}.", if who.is_empty() { String::new() } else { format!(" as {who}") }, p.display());
+                if let Some(k) = hub::token_variable().filter(|k| std::env::var(k).is_ok_and(|v| v.trim() != token)) {
+                    println!("{k} is set in the environment and goes before it: take it out there for this login to be used.");
+                }
                 0
             }
             Err(e) => fail(&ui, &Refusal::new(format!("cannot save the token: {e}"), "Set HF_TOKEN=TOKEN in the environment instead")),
@@ -6818,6 +6847,21 @@ mod tests {
         // (without --lora the same arguments reach the model, which is not there)
         let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
+    }
+
+    /// `--share-weights` where a server shares nothing is refused before anything is read, with where it can be done and what this one can do; a server that is to read from one that
+    /// shares is not.
+    #[test]
+    fn a_server_on_the_cpu_that_is_to_share_its_weights_is_refused() {
+        let ui = RefCell::new(Ui::silent());
+        let load = |more: &[&str]| {
+            load_cpu(&args(&[&["serve", "/nonexistent/model", "--device", "cpu"], more].concat()), Layout::Tiered, "m", &ui).err().expect("refused")
+        };
+        let r = load(&["--share-weights"]);
+        assert!(r.what == CPU_SHARES_NOTHING && r.code == 3 && r.fix.contains("on an NVIDIA GPU") && r.fix.contains("--load-mode stream"), "{r}");
+        for with in [&[][..], &["--load-mode", "stream"], &["--weights-address", "http://gpu-1:8000"]] {
+            assert!(load(with).what != CPU_SHARES_NOTHING, "{with:?}");
+        }
     }
 
     /// On a Mac whose GPU lacks a kind of the model's layers the line names that kind, once, and what happens instead; it said that no GPU was found. Anywhere

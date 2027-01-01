@@ -53,8 +53,8 @@ test("a loaded model's level and memory", async () => {
 test("a model with part of its weights in the computer's memory", async () => {
   const words = async (held: object, host: unknown) => memory(await ask(at, server(one, info(held, { load: { host_weights_bytes: host } })).get))
   const card = { gpu: 0, engine_bytes: 9.4 * GIB, device_total_bytes: 16 * GIB }
-  expect(await words(card, 15.2 * GIB)).toBe("9.4 of 16.0 GiB on the graphics card, 15.2 GiB in the computer's memory")
-  expect(await words({ ...card, devices: [{ gpu: 0 }, { gpu: 1 }] }, 15.2 * GIB)).toBe("9.4 GiB on 2 graphics cards, 15.2 GiB in the computer's memory")
+  expect(await words(card, 15.2 * GIB)).toBe("9.4 of 16.0 GiB on the graphics card, 15.2 GiB in system memory")
+  expect(await words({ ...card, devices: [{ gpu: 0 }, { gpu: 1 }] }, 15.2 * GIB)).toBe("9.4 GiB on 2 graphics cards, 15.2 GiB in system memory")
   expect([await words(card, 0), await words(card, null)]).toEqual(Array(2).fill("9.4 of 16.0 GiB on the graphics card"))
   expect(await words({ gpu: null, engine_bytes: 9 * GIB }, 9 * GIB)).toBe("9.0 GiB of memory")
 })
@@ -77,7 +77,7 @@ test("two cards, no card, and a server that does not say", async () => {
 
 test("a context with little room is said, before the conversation is shortened", async () => {
   const words = async (tokens?: number) => shortens(await ask(at, server(one, info({}, { limits: { context_tokens: tokens } })).get))
-  expect(await words(32_768)).toContain("shortened to a summary")
+  expect(await words(32_768)).toContain("older messages are summarized")
   expect([await words(65_536), await words(262_144), await words(), shortens(undefined), shortens({ state: "silent" })]).toEqual([undefined, undefined, undefined, undefined, undefined])
 })
 
@@ -99,8 +99,8 @@ test("a model is loaded by asking about it, and what stands in the way is said",
   expect(await go(server(one, info({}, { limits: { context_tokens: 40_960 } })))).toEqual({ window: 40_960 })
   expect(await go(server(one, { error: { message: "it needs 20 GiB and 9 are free" } }, undefined, 507))).toEqual({ trouble: "it needs 20 GiB and 9 are free" })
   expect(await go(server(one, "x", undefined, 503))).toEqual({ trouble: "Glyd answered 503" })
-  expect(await go(server(one, info({}, { capabilities: ["chat"] })))).toEqual({ trouble: expect.stringContaining("calls no tools") })
-  expect(await go({ get: async () => { throw new Error("refused") } })).toEqual({ trouble: "Glyd does not answer: refused" })
+  expect(await go(server(one, info({}, { capabilities: ["chat"] })))).toEqual({ trouble: expect.stringContaining("can't use tools") })
+  expect(await go({ get: async () => { throw new Error("refused") } })).toEqual({ trouble: "Glyd isn't responding: refused" })
 })
 
 test("the models that can be downloaded, and a server that offers none", async () => {
@@ -123,7 +123,7 @@ test("a download says how far it is, and what stands in its way", async () => {
     const ask = async (asked: unknown) => (yes.push(asked), answer)
     const get = async (url: string, init: RequestInit) => {
       sent.push([new URL(url).pathname, init.method, init.body])
-      // (cut where a line is not over)
+      // (cut where a line isn't over)
       const text = new TextEncoder().encode(lines.join("\n"))
       const cut = Math.floor(text.length / 3)
       const parts = [text.slice(0, cut), text.slice(cut, 2 * cut), text.slice(2 * cut)]
@@ -137,11 +137,11 @@ test("a download says how far it is, and what stands in its way", async () => {
   expect(well.said).toBeUndefined()
   expect(yes).toEqual([{ do: "download", model: "org/model:wren", bytes: 100 }])
   expect(well.sent).toEqual([["/v1/glyd/more", "POST", '{"model":"org/model:wren","ticket":"t1"}']])
-  // (no yes, no download: another size by now, a screen that is not open)
+  // (no yes, no download: another size by now, a screen that isn't open)
   const no = await go([], 200, { trouble: "The size of org/model:wren is 2.0 GB by now" })
   expect([no.said, no.sent]).toEqual([{ trouble: "The size of org/model:wren is 2.0 GB by now" }, []])
   expect(well.seen.slice(0, 4)).toEqual([[0, 100], [60, 100], [60, 100], [100, 100]])
-  expect((await go(lines.map((line) => JSON.stringify(line)))).said?.trouble).toContain("What came is kept")
+  expect((await go(lines.map((line) => JSON.stringify(line)))).said?.trouble).toContain("pick up where it left off")
   expect((await go([JSON.stringify({ error: "the disk has 2.0 GB left" })])).said).toEqual({ trouble: "the disk has 2.0 GB left" })
   expect((await go([JSON.stringify({ error: { message: "none of the models offered" } })], 404)).said).toEqual({ trouble: "none of the models offered" })
 })

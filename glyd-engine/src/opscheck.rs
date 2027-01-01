@@ -456,7 +456,7 @@ impl Collector {
 
     /// One request (HTTP/1.0: answered, then the connection closed).
     fn one(c: std::net::TcpStream, kept: &std::sync::Mutex<Vec<Value>>) -> std::io::Result<()> {
-        let mut r = BufReader::new(c.try_clone()?);
+        let mut r = BufReader::new(crate::os::another(&c)?);
         let mut first = String::new();
         r.read_line(&mut first)?;
         let mut len = 0usize;

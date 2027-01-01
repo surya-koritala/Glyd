@@ -13,7 +13,7 @@ import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
-const model = { id: "qwen4:35b-a3b:wren", repo: "Qwen/Qwen4-35B-A3B", released: "2026-11-01", bytes: 19_500_000_000, into: "~/models", takes: "26 minutes at 100 Mbit/s", runs: "on the graphics card" }
+const model = { id: "qwen4:35b-a3b:wren", repo: "Qwen/Qwen4-35B-A3B", released: "2026-11-01", bytes: 19_500_000_000, into: "~/models", takes: "26 minutes at 100 Mbps", runs: "on the graphics card" }
 
 test("a download is said yes to with its size, and once it is over the keys are the prompt's again", async () => {
   await using tmp = await tmpdir()
@@ -50,7 +50,7 @@ test("a download is said yes to with its size, and once it is over the keys are 
     const ask = () => dialog.replace(() => <DialogGlydMore model={model} onYes={() => (yes++, dialog.replace(() => <text>it comes</text>))} />)
     // no: nothing is downloaded
     ask()
-    await app.waitForFrame((frame) => frame.includes("Download Qwen 4 35B, small?") && frame.includes("19.5 GB to download into ~/models"))
+    await app.waitForFrame((frame) => frame.includes("Download Qwen 4 35B, small?") && frame.includes("19.5 GB download, about"))
     app.mockInput.pressEscape()
     await app.waitFor(() => app.renderer.currentFocusedRenderable === prompt)
     expect(yes).toBe(0)

@@ -1237,7 +1237,7 @@ pub(super) fn head_comes_back(case: &str, dir: &Path, o: &DynOpts) -> Result<usi
     e.host_spill(1 << 28);
     let vocab = e.desc().vocab;
     let text: Vec<u32> = (0..=n).map(|i| ((i * 7919) % (vocab - 3) + 3) as u32).collect();
-    let keys = crate::kv::block_names(crate::kv::block_root(0), &text[..n]);
+    let keys = crate::kv::block_names(crate::kv::block_root(0), &text[..n], &[]);
     for at in (0..n).step_by(chunk) {
         e.grow(0, at + chunk)?;
         e.prefill_many(&[PrefillJob { pages: &[0], start: at, tokens: &text[at..at + chunk], last: at + chunk == n }])?;
@@ -1714,7 +1714,7 @@ fn users_guessed(case: &str, level: &str, users: usize, tokens: usize, who: By, 
         let read = |scope: u64, replies: Vec<Vec<u32>>| -> Result<Vec<_>> {
             let of = |(p, r): (&Vec<u32>, Vec<u32>)| {
                 let all: Vec<u32> = p.iter().chain(&r).copied().collect();
-                let keys = crate::kv::block_names(crate::kv::block_root(scope), &all);
+                let keys = crate::kv::block_names(crate::kv::block_root(scope), &all, &[]);
                 Ok((e.kept_states(&keys, BOUNDARY)?, r))
             };
             few.iter().zip(replies).map(of).collect()

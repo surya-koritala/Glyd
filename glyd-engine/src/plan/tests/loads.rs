@@ -52,6 +52,16 @@ fn the_plan_that_loaded_is_remembered() {
     assert!(remembered(&root, &model, f.plan.chosen.as_ref().unwrap()).unwrap().contains("a different plan"));
     // (another GPU, another level: not the same memory)
     assert!(recall_in(&root, &model, "linnet", &lp.gpu).is_none() && recall_in(&root, &model, lp.level, "NVIDIA L4").is_none());
+    // a ready-made download's is found by the model's name, and the model's by the download's; so is one that an earlier version kept under the download's own name
+    let (named, repo) = ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", "glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren");
+    let there = |model: &str| recall_in(&root, model, "wren", "NVIDIA L4").is_some();
+    assert!(![named, repo].into_iter().any(there));
+    std::fs::write(memo_under(&root, repo, "wren", "NVIDIA L4"), "{}").unwrap();
+    assert_eq!([named, repo].map(there), [false, true]);
+    let at = memo_file(&root, repo, "wren", "NVIDIA L4");
+    assert_eq!(at, memo_file(&root, &format!("{named}:wren"), "wren", "NVIDIA L4"));
+    std::fs::write(&at, "{}").unwrap();
+    assert_eq!([named, repo].map(there), [true, true]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

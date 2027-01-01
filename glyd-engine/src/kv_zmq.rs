@@ -10,7 +10,7 @@
 //! always sets it, and Dynamo reads no batch without it); each event a map with its `type` first, `BlockStored` (`block_hashes`,
 //! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`), `BlockRemoved` (`block_hashes`, `medium`), `AllBlocksCleared`. A
 //! block's hash is the low 64 bits of its name (`kv::block_hash`), an unsigned integer; `medium` is `GPU` or `CPU`. Not written: the fields vLLM leaves out
-//! when they are unset, and `extra_keys`, where vLLM names what else than its tokens a block's hash is made of (its images, its request's `cache_salt`, its adapter): the
+//! when they are unset, and `extra_keys`, where vLLM names what else than its tokens a block's hash is made of (the images in it, its request's `cache_salt`, its adapter): the
 //! event of such a block is told from a plain request's by its hash alone.
 //!
 //! Beside it, on an endpoint of its own, vLLM's replay socket (`serve_replays`): a ROUTER that a subscriber asks, with a batch's number, for every batch from
@@ -488,7 +488,8 @@ pub fn publish(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<std::n
     let taken = subs.clone();
     let heard = topic.clone();
     accept(listener, "PUB", move |s| {
-        let (Ok(out), Ok(mut wire), prefixes, gone) = (s.try_clone(), s.try_clone(), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
+        let (Ok(out), Ok(mut wire), prefixes, gone) =
+            (crate::os::another(&s), crate::os::another(&s), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
         else {
             return;
         };

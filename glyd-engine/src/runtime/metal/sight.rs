@@ -75,6 +75,11 @@ impl Sight {
         Ok(Sight { tower, prep, way, blocks, hidden: d.desc.hidden })
     }
 
+    /// Where a prompt's pictures lie, for the names of its blocks (no picture is a page here: `towers::way`).
+    pub fn places(&self) -> crate::vision::Places {
+        crate::vision::Places { prep: self.prep.clone(), heard: None, by_all: false }
+    }
+
     /// The pictures `images` of the sequence that begins with `prompt`, of up to `ctx` positions.
     pub fn sequence(&self, gpu: &Gpu, prompt: &[u32], images: &[Arc<Image>], ctx: usize) -> Result<Pictures> {
         if images.is_empty() {

@@ -196,7 +196,7 @@ index 0ef6cbd9..6c577fa6 100644
        },
 +      {
 +        name: "glyd.settings",
-+        title: "Glyd's settings: chat length, level, memory",
++        title: "Glyd settings: chat length, quality, memory",
 +        slash: { name: "glyd" },
 +        run: () => {
 +          dialog.replace(() => <DialogGlydSettings />)
@@ -241,7 +241,7 @@ index 38b75f35..69266403 100644
 +      searchText: "glyd chat length context level users requests drafting keep alive pin thinking temperature model settings",
 +      footer: "open",
 +      footerOverhang: undefined,
-+      detail: "How Glyd runs the model: its chat length, its level, how long it stays in memory",
++      detail: "How Glyd runs the model: chat length, quality, and how long it stays loaded",
 +      value: GLYD,
 +    },
 +    ...settings.map((setting, index) => ({

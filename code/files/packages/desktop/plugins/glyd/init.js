@@ -3,6 +3,7 @@
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
+const running = require("./running");
 const settings = require("./settings");
 
 const RPC = "glyd";
@@ -197,11 +198,16 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
+    const command = running.part(ctx, changed);
     ctx.AddSlot({
         id: "state",
         at: "composer.before",
         render: () => {
             const model = current();
+            const waits = command.line();
+            if (waits != null) {
+                return waits;
+            }
             if (model != null && model.state === "ready" && speed.now != null) {
                 return ui.text(I18n.T("speed.now", { speed: rate(speed.now) }), Object.assign({ key: "glyd-speed" }, FACT));
             }

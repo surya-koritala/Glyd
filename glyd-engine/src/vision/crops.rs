@@ -222,15 +222,15 @@ impl Prep {
         text.push(c.image[0]);
         text.extend(run(c.whole));
         text.push(c.image[1]);
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, c.whole, c.side).hash(&mut k);
         Ok(Image {
             gh: grids.iter().map(|g| g.0 * g.1).sum(),
             gw: 1,
             patches,
             merge: m,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: Some(SliceGrid { crops: grids, grid: (rows, cols), text, numbered: None, cell: m, lined: false }),
             marks: None,

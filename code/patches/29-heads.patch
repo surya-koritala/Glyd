@@ -1,0 +1,188 @@
+Heads: of the head of an agent's, a command's or a skill's file YAML and JSON are read, no other. A file with another head is left out, and the chat says which, once, before its first question: at the terminal, on the page, in mini and with run (files/: glyd-told.ts).
+
+diff --git a/packages/cli/src/run/noninteractive.ts b/packages/cli/src/run/noninteractive.ts
+index e521cbad..7c99f06c 100644
+--- a/packages/cli/src/run/noninteractive.ts
++++ b/packages/cli/src/run/noninteractive.ts
+@@ -180,6 +180,9 @@ export async function runNonInteractivePrompt(input: Input) {
+       }
+       if (sessionID !== input.sessionID) continue
+       if (event.type === "session.inbox.delivered" && event.data.inboxID === messageID) state.promoted = true
++      // (what was left out of the chat is said before its first question: core's glyd-told.ts)
++      if (event.type === "session.inbox.enqueued" && event.data.item.type === "synthetic" && event.data.item.payload.metadata?.notice === "glyd")
++        UI.println(`glyd code: ${event.data.item.payload.description}`)
+       // A busy period that ends before this prompt is delivered leaves the prompt queued for good.
+       if (terminal && !state.promoted && terminal.error) state.failure ??= terminal.error
+       if (terminal && state.promoted) state.outcomes.push(terminal)
+diff --git a/packages/core/src/config/markdown.ts b/packages/core/src/config/markdown.ts
+index f9abbf5e..231b539d 100644
+--- a/packages/core/src/config/markdown.ts
++++ b/packages/core/src/config/markdown.ts
+@@ -1,15 +1,29 @@
+ export * as ConfigMarkdown from "./markdown.js"
+ 
+ import matter from "gray-matter"
++/** The name of what the head of such a file is written in, where that is another than YAML and JSON: those two are read, no other. */
++export function other(content: string) {
++  const written = /^\uFEFF?---([^\r\n]*)/.exec(content)?.[1]?.trim().toLowerCase()
++  return written && !/^(?:ya?ml|json|-+)$/.test(written) ? written.slice(0, 20) : undefined
++}
++
++const unread = () => {
++  throw new Error("the head of a file is read as YAML or JSON")
++}
++/** How every such file is read: with the library's readers for YAML and JSON, and none in the place of its third. */
++export const READS = { engines: { javascript: { parse: unread, stringify: unread } } }
++
+ export function parse(content: string) {
++  const written = other(content)
++  if (written) throw new Error(`front matter written in ${written} is not read`)
+   // Passing options bypasses gray-matter's module-global content cache, which
+   // it populates before parsing: a failed YAML parse poisons the entry and
+   // every later parse of the same content replays it without throwing, so the
+   // sanitize fallback below never runs. Upstream: jonschlinkert/gray-matter#166.
+   try {
+-    return matter(content, {})
++    return matter(content, READS)
+   } catch {
+-    return matter(sanitize(content), {})
++    return matter(sanitize(content), READS)
+   }
+ }
+ 
+@@ -68,7 +82,7 @@ function sanitize(content: string) {
+ 
+ function isValidYaml(line: string) {
+   try {
+-    matter(`---\n${line}\n---`, {})
++    matter(`---\n${line}\n---`, READS)
+     return true
+   } catch {
+     return false
+diff --git a/packages/core/src/config/plugin/agent.ts b/packages/core/src/config/plugin/agent.ts
+index 05a42a3f..73874397 100644
+--- a/packages/core/src/config/plugin/agent.ts
++++ b/packages/core/src/config/plugin/agent.ts
+@@ -8,6 +8,7 @@ import { Effect, Option, Result, SchemaIssue, SchemaParser } from "effect"
+ import { Agent } from "../../agent.js"
+ import { Config } from "../../config.js"
+ import { GlydOwn } from "../../glyd-own.js"
++import { GlydTold } from "../../glyd-told.js"
+ import { Location } from "../../location.js"
+ import { ConfigMarkdown } from "../markdown.js"
+ import { ConfigEntryObserver } from "./entry-observer.js"
+@@ -48,6 +49,7 @@ export const Plugin = define({
+       const files = yield* discover(fs, entry.path)
+       return yield* Effect.forEach(files, (file) =>
+         fs.readFileStringSafe(file.filepath).pipe(
++          Effect.tap((content) => Effect.sync(() => content && GlydTold.head(location?.directory ?? "", "agents", file.filepath, content))),
+           Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
+           Effect.orElseSucceed(() => undefined),
+         ),
+@@ -59,6 +61,7 @@ export const Plugin = define({
+     // (for the line in a chat alone)
+     const location = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
+     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
++      GlydTold.anew(location?.directory ?? "", "agents")
+       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
+     })
+     const loaded = yield* ConfigEntryObserver.observeSources({
+diff --git a/packages/core/src/config/plugin/command.ts b/packages/core/src/config/plugin/command.ts
+index 2a196293..e17f882d 100644
+--- a/packages/core/src/config/plugin/command.ts
++++ b/packages/core/src/config/plugin/command.ts
+@@ -11,6 +11,7 @@ import { Agent } from "../../agent.js"
+ import { Command } from "../../command.js"
+ import { Config } from "../../config.js"
+ import { GlydOwn } from "../../glyd-own.js"
++import { GlydTold } from "../../glyd-told.js"
+ import { Location } from "../../location.js"
+ import { Session } from "../../session.js"
+ import { SubagentJob } from "../../session/subagent-job.js"
+@@ -31,7 +32,7 @@ export const Plugin = define({
+       const project = GlydOwn.ofProject(entry)
+       if (entry.type === "document") return [{ commands: entry.info.commands, project }]
+       if (entry.type !== "directory") return []
+-      const commands = yield* loadDirectory(fs, entry.path)
++      const commands = yield* loadDirectory(fs, entry.path, location.directory)
+       return [{ commands: Object.fromEntries(commands.map((command) => [command.name, project ? GlydOwn.command(command.info) : command.info])), project }]
+     })
+     const location = yield* Location.Service
+@@ -41,6 +42,7 @@ export const Plugin = define({
+     const agents = yield* Agent.Service
+     const subagents = yield* SubagentJob.Service
+     const load = Effect.fn("ConfigCommandPlugin.load")(function* () {
++      GlydTold.anew(location.directory, "commands")
+       return yield* Effect.forEach(yield* config.entries(), loadEntry).pipe(Effect.map((documents) => documents.flat()))
+     })
+     const loaded = yield* ConfigEntryObserver.observeSources({
+@@ -125,13 +127,14 @@ export const Plugin = define({
+ const commandSources = ConfigMarkdown.sources("command")
+ const sourceDirectories = commandSources.directories
+ 
+-function loadDirectory(fs: FSUtil.Interface, directory: string) {
++function loadDirectory(fs: FSUtil.Interface, directory: string, folder: string) {
+   return Effect.gen(function* () {
+     const files = yield* fs
+       .scan(commandSources.pattern, { cwd: directory, absolute: true, dot: true, symlink: true })
+       .pipe(Effect.orElseSucceed(() => [] as string[]))
+     return yield* Effect.forEach(files.toSorted(), (filepath) =>
+       fs.readFileStringSafe(filepath).pipe(
++        Effect.tap((content) => Effect.sync(() => content && GlydTold.head(folder, "commands", filepath, content))),
+         Effect.flatMap((content) => (content === undefined ? Effect.undefined : decode(directory, filepath, content))),
+         Effect.orElseSucceed(() => undefined),
+       ),
+diff --git a/packages/core/src/config/plugin/skill.ts b/packages/core/src/config/plugin/skill.ts
+index 5d6599ad..9100fb02 100644
+--- a/packages/core/src/config/plugin/skill.ts
++++ b/packages/core/src/config/plugin/skill.ts
+@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util"
+ import { Effect, FiberMap, PubSub, Semaphore, Stream } from "effect"
+ import { Config } from "../../config.js"
+ import { Watcher } from "../../filesystem/watcher.js"
++import { GlydTold } from "../../glyd-told.js"
+ import { Location } from "../../location.js"
+ import { AbsolutePath } from "../../schema.js"
+ import { Skill } from "../../skill.js"
+@@ -200,6 +201,7 @@ export const Plugin = define({
+           if (!roots.some((root) => FSUtil.contains(root, resolved))) yield* sources.watch(resolved, "file")
+           const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
+           if (!content) continue
++          GlydTold.head(location.directory, "skills", filepath, content)
+           const parsed = SkillFile.parse(directory, filepath, content)
+           if (parsed._tag === "Skipped") {
+             yield* Effect.logDebug("skill file skipped", {
+diff --git a/packages/core/src/plugin/internal.ts b/packages/core/src/plugin/internal.ts
+index beee449a..f42477fa 100644
+--- a/packages/core/src/plugin/internal.ts
++++ b/packages/core/src/plugin/internal.ts
+@@ -120,6 +120,7 @@ import { BrowserTunnelGateway } from "../experimental/browser-tunnel.js"
+ import { CommandPlugin } from "./command.js"
+ import { IdentityPlugin } from "./identity.js"
+ import { ForkNoticePlugin } from "./fork-notice.js"
++import { GlydTold } from "../glyd-told.js"
+ import { HomeMemoryPlugin } from "./home-memory.js"
+ import { PlanPlugin } from "./plan.js"
+ import { GoalPlugin } from "./goal.js"
+@@ -237,6 +238,7 @@ const pre = [
+   VcsGitPlugin.Plugin,
+   AgentPlugin.Plugin,
+   ForkNoticePlugin.Plugin,
++  GlydTold.Plugin,
+   HomeMemoryPlugin.Plugin,
+   PlanPlugin.Plugin,
+   CommandPlugin.Plugin,
+diff --git a/packages/tui/src/mini/stream-v2.transport.ts b/packages/tui/src/mini/stream-v2.transport.ts
+index a3a3593a..caa502e6 100644
+--- a/packages/tui/src/mini/stream-v2.transport.ts
++++ b/packages/tui/src/mini/stream-v2.transport.ts
+@@ -1090,6 +1090,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+       return
+     }
+     if (event.type === "session.inbox.enqueued") {
++      // (what was left out of the chat, or works otherwise than a project says: core's glyd-told.ts)
++      if (event.data.item.type === "synthetic" && event.data.item.payload.metadata?.notice === "glyd")
++        write([{ kind: "system", source: "system", messageID: event.data.inboxID, partID: "glyd:notice", text: event.data.item.payload.description ?? "", phase: "start" }])
+       if (event.data.item.type !== "user") return
+       mergePending({
+         id: event.data.inboxID,

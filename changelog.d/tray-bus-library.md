@@ -1,1 +1,0 @@
-- The icon in the system tray on Linux uses version 6.12 of its D-Bus library (zbus), in which a service no longer stops answering by a deadlock (RUSTSEC-2026-0752).

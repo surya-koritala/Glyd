@@ -118,10 +118,10 @@ export async function load(at: Where, signal: AbortSignal, get: Ask = fetch): Pr
     const said = (await answer.json().catch(() => undefined)) as any
     if (!answer.ok) return { trouble: said?.error?.message ?? `Glyd answered ${answer.status}` }
     if (Array.isArray(said?.capabilities) && !said.capabilities.includes("tools"))
-      return { trouble: "This model calls no tools, and a coding agent does all of its work through them." }
+      return { trouble: "This model can't use tools, and a coding agent needs them for everything it does." }
     return { window: number(said?.limits?.context_tokens) || undefined }
   } catch (error) {
-    return { trouble: `Glyd does not answer: ${error instanceof Error ? error.message : error}` }
+    return { trouble: `Glyd isn't responding: ${error instanceof Error ? error.message : error}` }
   }
 }
 
@@ -131,7 +131,7 @@ const ROOM = 65_536
 /** What a person is to know of a context with little room; nothing where there is enough, or where the server does not say. */
 export function shortens(said: Said | undefined): string | undefined {
   if (said && "window" in said && said.window !== undefined && said.window < ROOM)
-    return "Little context: early messages are shortened to a summary as it fills"
+    return "Short chat length: older messages are summarized as it fills up"
 }
 
 /** The model's name without its level, which stands beside it. */
@@ -145,7 +145,7 @@ const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(1)
 export function memory(said: Said): string | undefined {
   if (!("held" in said) || said.held === undefined) return
   if (said.cards === 0) return `${gib(said.held)} GiB of memory`
-  const rest = said.ram ? `, ${gib(said.ram)} GiB in the computer's memory` : ""
+  const rest = said.ram ? `, ${gib(said.ram)} GiB in system memory` : ""
   if (said.cards > 1) return `${gib(said.held)} GiB on ${said.cards} graphics cards${rest}`
   return `${said.card ? `${gib(said.held)} of ${gib(said.card)}` : gib(said.held)} GiB on the graphics card${rest}`
 }

@@ -68,7 +68,8 @@ load_on_startup = true    # loaded when the service starts, not at the first req
 chat_template_kwargs = { enable_thinking = false }
 ```
 
-Each model's `glyd serve` is started with its section over `[global]`; a flag of the service, or its environment variable (`GLYD_` and the flag's name:
+Each model's `glyd serve` is started with its section over `[global]`, with the settings that `[global]` alone has too (`host_margin`, `host_memory`, `access_log`,
+`max_body_bytes_per_address`; only `grpc_port`, a port of one server, is for a `glyd serve` of your own); a flag of the service, or its environment variable (`GLYD_` and the flag's name:
 `GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a keep-alive that is no time). `glyd config show service`
 prints what the service would start with and where each value came from; `glyd config show serve NAME` the same for one model. `glyd service install` writes a
 `--config FILE` given to it into the unit with its whole path; the default file needs nothing. `glyd ps`, `stop` and `run` find a service whose port the file sets.
@@ -104,6 +105,15 @@ service runs, from `glyd service pin MODEL` and `glyd service unpin MODEL`, whic
 A model whose section says `load_on_startup = true` (llama.cpp's preset key) is loaded when the service starts, one after another in the file's order,
 before any request names it (`loading` and `ready` events as for any load; a load that fails is said on the service's standard error). It is then a model
 like the others: unloaded when idle by its keep-alive unless it is pinned too.
+
+### Models that an agent works on
+
+`glyd code` works on this service where it runs, and so do the tools that you connected with `glyd connect` or on Glyd Code's screen. Their models are loaded with a chat length for an
+agent: up to 65,536 tokens, the longest that fits. A chat length that you set yourself (`context`) stays as you set it, and a model that no agent works on is loaded as before. A
+model that is loaded with less already is loaded again when an agent asks for it, but not while it answers somebody.
+
+While a window of Glyd Code is open, the models it works on are not unloaded for being idle; a request's `keep_alive: 0` does not unload them either. Another model that needs their
+room still gets it, as always. When the last window closes, their keep-alive begins; the service and the models of other programs are not touched.
 
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
@@ -190,7 +200,7 @@ progress, deletes one, loads and unloads one, and follows every change.
 | `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.8:27b`, `granite4.2:3b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`, but for a download that a person says yes to on Glyd Code's screen (below). |
 | `DELETE /api/delete` (Ollama's), `POST /v1/glyd/delete` | `{"model": NAME}`: the model's files taken out of the store (the Hub cache's directories of its repos, and their packed copies), as `glyd rm NAME` does, by the names the store knows. A model that is loaded and idle is unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409). |
 | `POST /v1/glyd/load` | `{"model": NAME, "keep_alive": T}`: the model loaded; the answer comes when it is ready (`{"loaded": true, "secs": ...}`). `keep_alive` as in a request (below). |
-| `POST /v1/glyd/settings` | the settings a screen shows, and a change of one, which is kept in the config file (Glyd Code's own screen asks it): `{"do": "show", "model": NAME}`, `fits` for the longest context, `check` and `save` with `key` and `value`. From this computer's own address alone, whatever `--allow-remote-manage` says. |
+| `POST /v1/glyd/settings` | the settings a screen shows, and a change of one, which is kept in the config file (Glyd Code's own screen asks it): `{"do": "show", "model": NAME}`, `fits` for the longest context, `check` and `save` with `key` and `value`. `{"do": "health"}` is what `glyd doctor` finds, `{"do": "mend", "mend": NAME}` says what Glyd would mend and does it where the answer's `shown` is sent back as `yes` (`start`, `login`, `kernels`, `downloads`, `resume`, `look`, `download`, `install`), `{"do": "logs"}` is the last lines of the logs without what people wrote. From this computer's own address alone, whatever `--allow-remote-manage` says. |
 | `POST /v1/glyd/unload` | `{"model": NAME}` or `{"all": true}`: what `glyd stop` sends. |
 | `GET /v1/glyd/events` | Server-sent events, one JSON object each: first `status` (what `/v1/glyd/service` says), then each change as it happens (below). Behind the API key, as `/v1` is; it needs no secret. |
 
@@ -255,8 +265,8 @@ What it opens, and what it does not:
 - A pull by such a client still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
 - Any program or user of this computer that reaches the port can then pull and delete models, as with Ollama. Leave it off on a computer you share.
 
-Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model
-where it is not loaded, then unloads it (`keep_alive` "0s") before the delete.
+Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, then unloads
+the model (`keep_alive` "0s") before the delete.
 
 ## Variants
 
@@ -303,7 +313,7 @@ client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) an
 
 ## Probes, metrics and stopping
 
-`GET /health` (up), `GET /ready` (takes requests; 503 while draining), `GET /version` (the build's version, which is every model's), and KServe's `GET /v2/health/live`, `/v2/health/ready` (400 while draining, as the protocol has a false) and `/v2` (the server's metadata) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set. The service answers each connection on a thread of its own, up to 1,024 at once, or half its open-file limit less 256 where that is fewer (each connection passed to a model's server holds two files); the soft open-file limit is raised to the hard one at the start, and the start says the number. One client address (an IPv4 address, or an IPv6 /64: `--ipv6-share-prefix`) holds at most a quarter of them (`--max-connections-per-address N`; 0 for a proxy that is every client's one address). Past either, a connection is answered 503 `too many connections` with `Retry-After: 1` at once and let go (over TLS it is closed with no answer), and the service goes on; where the system will not start a thread for a connection, that connection is answered 503 the same way and the service goes on. `GET /health` says `connections`: `open`, `most`, and `full` where its own connection took the last place. Each request the service passes to a model's server tells that server the caller's address, signed with this account's secret, so the model's server keeps its shares of connections, request bodies and media decoding for each caller, not one for every caller behind the service (docs/serve-api.md, Connections).
+`GET /health` (up), `GET /ready` (takes requests; 503 while draining), `GET /version` (the build's version, which is every model's), and KServe's `GET /v2/health/live`, `/v2/health/ready` (400 while draining, as the protocol has a false) and `/v2` (the server's metadata) are open; `GET /metrics` (Prometheus text: models loaded, requests, refusals, in flight) needs the key where one is set, unless `--metrics-no-auth` is given. With `--access-log` the service writes a line for each request that it answers itself, and a model's server, in its own log, one for each that it answers. The service answers each connection on a thread of its own, up to 1,024 at once, or half its open-file limit less 256 where that is fewer (each connection passed to a model's server holds two files); the soft open-file limit is raised to the hard one at the start, and the start says the number. One client address (an IPv4 address, or an IPv6 /64: `--ipv6-share-prefix`) holds at most a quarter of them (`--max-connections-per-address N`; 0 for a proxy that is every client's one address). Past either, a connection is answered 503 `too many connections` with `Retry-After: 1` at once and let go (over TLS it is closed with no answer), and the service goes on; where the system will not start a thread for a connection, that connection is answered 503 the same way and the service goes on. `GET /health` says `connections`: `open`, `most`, and `full` where its own connection took the last place. Each request the service passes to a model's server tells that server the caller's address, signed with this account's secret, so the model's server keeps its shares of connections, request bodies and media decoding for each caller, not one for every caller behind the service (docs/serve-api.md, Connections).
 
 SIGTERM drains: `/ready` answers 503 for `--drain-delay SECS` (0 by default) while requests are still served, then no new request for a model is taken (503), the ones in flight finish, up to `--drain-timeout SECS` (30), then the models are unloaded and the service exits 0 (1 if some were still running at the bound). `glyd service stop` and `restart` of the service that `glyd service install` made send that SIGTERM on Linux and macOS, so the replies being written finish within the bound (launchd may end the program before it); on Windows, and for a service run by hand, `glyd service stop` is the immediate stop.
 

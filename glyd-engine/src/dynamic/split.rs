@@ -76,6 +76,8 @@ enum Cmd {
     Describe,
     /// Sequence `slot`'s prompt and its images (`Dyn::set_images`): the first stage runs the tower over them, each stage turns its rows by their positions.
     Images(usize, Vec<u32>, Vec<std::sync::Arc<crate::vision::Image>>),
+    /// Where a prompt's images lie.
+    Places,
 }
 
 enum Out {
@@ -91,6 +93,7 @@ enum Out {
     Logprob(Result<f32>),
     Row(RowGot),
     Text(String),
+    Places(Option<crate::vision::Places>),
 }
 
 struct Worker {
@@ -119,6 +122,8 @@ pub struct Split {
     rounds_n: [u64; 3],
     /// The images of the next reply's prompt (`Gen::see`).
     next: Vec<std::sync::Arc<crate::vision::Image>>,
+    /// Where a prompt's images lie, as the first stage says; None: the model reads none.
+    places: Option<crate::vision::Places>,
 }
 
 fn gone() -> Error {
@@ -249,6 +254,7 @@ impl Split {
                                 Out::Done(Ok(()))
                             }
                             Cmd::Describe => Out::Text(e.describe()),
+                            Cmd::Places => Out::Places(e.vis.as_ref().map(|v| v.places())),
                             Cmd::Images(slot, prompt, images) => Out::Done(e.select(slot).and_then(|_| e.set_images(&prompt, &images))),
                         };
                         drop(step);
@@ -278,9 +284,13 @@ impl Split {
             drafting: false,
             rounds_n: [0; 3],
             next: Vec::new(),
+            places: None,
         };
         let last = s.w.len() - 1;
         s.drafting = matches!(s.ask(last, Cmd::Drafting)?, Out::Flag(true));
+        if let Out::Places(p) = s.ask(0, Cmd::Places)? {
+            s.places = p;
+        }
         Ok(s)
     }
 
@@ -1077,6 +1087,13 @@ impl crate::sched::ModelStep for Run {
             Run::Split(e) => e.set_images_of(slot.max(0) as usize, prompt, images),
             Run::Tp(_) if images.is_empty() => Ok(()),
             Run::Tp(_) => err("a model with every layer across GPUs reads no images yet"),
+        }
+    }
+    fn shown(&mut self, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<Vec<crate::kv::Shown>> {
+        match self {
+            Run::One(e) => crate::sched::ModelStep::shown(e, prompt, images),
+            Run::Split(e) => e.places.as_ref().map_or(Ok(Vec::new()), |p| p.shown(prompt, images)),
+            Run::Tp(_) => Ok(Vec::new()),
         }
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {

@@ -14,10 +14,29 @@ pub fn plain(p: &Path) -> PathBuf {
     }
 }
 
+/// An update on Windows that was cut off as it put the new glyd.exe in place (`glyd update`) left none, or half of one, and the old one whole beside it: the icon, which starts at
+/// login, puts that one back, and it updates again. `starts`: whether a program runs. An update that is at work (it holds the lock of its folder) is left alone.
+fn mend(dir: &Path, starts: &dyn Fn(&Path) -> bool) {
+    let (glyd, old) = (dir.join("glyd.exe"), dir.join("glyd.exe.old"));
+    if !old.is_file() || glyd.is_file() && starts(&glyd) {
+        return;
+    }
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(dir.with_file_name(format!(".{name}.update")).join("lock"));
+    if lock.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))) {
+        return;
+    }
+    let _ = std::fs::remove_file(&glyd);
+    let _ = std::fs::rename(&old, &glyd);
+}
+
 /// The `glyd` to run: the one beside this program (an install's folder has both), else the first on the PATH, else one where the installers put it (a program
 /// started at login has a short PATH).
 pub fn find() -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| plain(&e).parent().map(Path::to_path_buf));
+    if let Some(dir) = beside.as_deref().filter(|_| cfg!(windows)) {
+        mend(dir, &|p| run(p, &["--version"]).is_ok());
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let home = crate::client::home();
     beside
@@ -130,6 +149,34 @@ mod tests {
     use super::*;
 
     /// The icon says that it is the old one after an update that put another version in place, and not where nothing was newer.
+    /// What a cut-off update left is put right: no glyd.exe, or one that does not start, gives way to the old one beside it; one that starts stays, and so does all while an update is at work.
+    #[test]
+    fn what_a_cut_off_update_left_is_put_right() {
+        let t = std::env::temp_dir().join(format!("glyd-tray-mend-{}", std::process::id()));
+        let (dir, lock) = (t.join("Glyd"), t.join(".Glyd.update"));
+        let starts = |p: &Path| std::fs::read_to_string(p).is_ok_and(|s| s != "half");
+        for (now, old, held, then) in [
+            (None, Some("old"), false, Some("old")),
+            (Some("half"), Some("old"), false, Some("old")),
+            (Some("new"), Some("old"), false, Some("new")),
+            (Some("half"), None, false, Some("half")),
+            (None, Some("old"), true, None),
+        ] {
+            let _ = std::fs::remove_dir_all(&t);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(&lock).unwrap();
+            let f = std::fs::File::create(lock.join("lock")).unwrap();
+            if held {
+                f.lock().unwrap();
+            }
+            now.iter().for_each(|s| std::fs::write(dir.join("glyd.exe"), s).unwrap());
+            old.iter().for_each(|s| std::fs::write(dir.join("glyd.exe.old"), s).unwrap());
+            mend(&dir, &starts);
+            assert_eq!(std::fs::read_to_string(dir.join("glyd.exe")).ok().as_deref(), then, "{now:?} {old:?} {held}");
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn the_icon_is_said_to_be_the_old_one_only_after_another_version_came() {
         let said = "==> glyd 0.44.0 is installed in /x (it was 0.43.0)\n==> To go back: glyd update 0.43.0";

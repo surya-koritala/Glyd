@@ -18,7 +18,7 @@ afterAll(() => glyd.stop(true))
 const at = `http://127.0.0.1:${glyd.port}/v1/glyd/screen`
 
 test("the key of the screen is taken once, and goes to Glyd's settings alone", async () => {
-  expect(await settings({ do: "show" })).toEqual({ trouble: "Glyd's settings cannot be changed from here: glyd config set changes them, in a terminal." })
+  expect(await settings({ do: "show" })).toEqual({ trouble: "Glyd's settings can't be changed from here. Use glyd config set in a terminal." })
   // without an address nothing is asked
   await open({ GLYD_CODE_KEY: "way" })
   expect(asked).toEqual([])

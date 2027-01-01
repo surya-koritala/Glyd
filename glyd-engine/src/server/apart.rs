@@ -29,6 +29,7 @@ use super::kvwire::{self, KvTransport, Limits, Receipt};
 use super::{Job, Shared};
 use crate::kv::PAGE;
 use crate::kv_host::{Form, HostBlock};
+use crate::proofs::{nonce, same_mac, Proofs};
 use crate::sched::{Ev, Reply, Space, Submit};
 use glyd_gpu::json::{self, Value};
 use std::io::{Read, Write};
@@ -191,35 +192,9 @@ fn text_of(v: &Value, k: &str) -> Result<String, String> {
 
 // ---- the greeting and the order --------------------------------------------------------------------------------------------------------------------------
 
-/// What both sides know once each has proved itself: the key and what every MAC of this connection is over.
-struct Proofs {
-    key: [u8; 32],
-    over: Vec<u8>,
-}
-
-impl Proofs {
-    fn new(key: [u8; 32], at: SocketAddr, answers: &[u8; 32], prompts: &[u8; 32]) -> Proofs {
-        let mut over = format!("{}\0{}\0", at.ip().to_canonical(), at.port()).into_bytes();
-        over.extend_from_slice(answers);
-        over.extend_from_slice(prompts);
-        Proofs { key, over }
-    }
-
-    fn mac(&self, what: &str, bytes: &[u8]) -> [u8; 32] {
-        let mut m = format!("glyd-handover {what}\0").into_bytes();
-        m.extend_from_slice(&self.over);
-        m.extend_from_slice(bytes);
-        crate::service::hmac_sha256(&self.key, &m)
-    }
-}
-
-/// Compared whole, however early they part.
-fn same_mac(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
-fn nonce() -> [u8; 32] {
-    crate::service::random_hex(16).into_bytes().try_into().expect("32 hex digits")
+/// What both sides know once each has proved itself (src/proofs.rs): what every MAC of this connection is over. `answers`, `prompts`: the two sides' numbers.
+fn proofs(key: [u8; 32], at: SocketAddr, answers: &[u8; 32], prompts: &[u8; 32]) -> Proofs {
+    Proofs::new("glyd-handover", key, &format!("{}\0{}", at.ip().to_canonical(), at.port()), answers, prompts)
 }
 
 fn take<const N: usize>(s: &mut impl Read, what: &str) -> Result<[u8; N], String> {
@@ -245,7 +220,7 @@ fn greet_prompts(s: &mut (impl Read + Write), key: [u8; 32], at: SocketAddr) -> 
     put(s, &[&MAGIC[..], &VERSION.to_le_bytes(), &mine].concat())?;
     let theirs = take::<32>(s, "the reading side's greeting")?;
     let proof = take::<32>(s, "the reading side's proof")?;
-    let p = Proofs::new(key, at, &mine, &theirs);
+    let p = proofs(key, at, &mine, &theirs);
     if !same_mac(&proof, &p.mac("prompts", &[])) {
         return Err(format!("{at} did not prove that it is this account's glyd serve"));
     }
@@ -264,7 +239,7 @@ fn greet_answers(s: &mut (impl Read + Write), key: [u8; 32], at: SocketAddr) -> 
     }
     let theirs = take::<32>(s, "the greeting")?;
     let mine = nonce();
-    let p = Proofs::new(key, at, &theirs, &mine);
+    let p = proofs(key, at, &theirs, &mine);
     put(s, &[&mine[..], &p.mac("prompts", &[])].concat())?;
     if !same_mac(&take(s, "the writing side's proof")?, &p.mac("answers", &[])) {
         return Err("the writing side did not prove that it is this account's glyd serve".into());
@@ -712,7 +687,7 @@ fn hand(sh: &Shared, tx: &Sender<Job>, a: &Apart, sub: &Submit) -> Result<Held, 
 /// the bytes the room has. All of them, or none.
 fn gather(source: &mut dyn KvSource, order: &Order, room: &Space) -> Result<Vec<(u128, HostBlock)>, String> {
     let root = crate::kv::block_root(order.scope);
-    let names = &crate::kv::block_names(root, &order.tokens)[order.from..];
+    let names = &crate::kv::block_names(root, &order.tokens, &[])[order.from..];
     let form = std::cell::Cell::new(Form::Bf16);
     let mut got: Vec<(u128, HostBlock)> = Vec::with_capacity(names.len());
     source.take(
@@ -797,7 +772,7 @@ pub fn listen(sh: &Arc<Shared>, tx: &Sender<Job>, at: SocketAddr) -> Result<Sock
 
 /// One connection to the reading side: the greeting, the order, and the blocks it asks for. The tokens read for it.
 fn serve(sh: &Shared, tx: &Sender<Job>, tcp: TcpStream, key: [u8; 32], at: SocketAddr) -> Result<usize, String> {
-    let watch = tcp.try_clone().map_err(|e| e.to_string())?;
+    let watch = crate::os::another(&tcp).map_err(|e| e.to_string())?;
     let mut s = Timed::new(tcp, Default::default());
     let p = greet_answers(&mut s, key, at)?;
     let order = Order::read(&mut s, &p, sh.window.saturating_sub(1).min(super::kvfile::MAX_TOKENS))?;

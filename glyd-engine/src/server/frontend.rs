@@ -470,6 +470,8 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // account's secret (#1130), else the connection's own address; the connection's place and the body's bytes go to that client's share, past it 503)
         let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
         let client = crate::service::caller_check(peer, ctx.port, h.caller.as_deref(), h.request_id.as_deref(), auth.as_deref());
+        // (the cache scope that Glyd Code's door, or the service after it, put the request into, by a line signed for this very request)
+        let scope = crate::service::scope_check(ctx.port, &h.method, &h.path, (!h.chunked).then_some(h.len), h.scope.as_deref());
         if h.caller.is_some() {
             super::conns::CALLER_LINES[usize::from(client.is_none())].fetch_add(1, Ordering::Relaxed);
         }
@@ -555,6 +557,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let body: Vec<u8> = if h.chunked { body } else { buf.drain(..h.len).collect() };
         let head_request = h.method == "HEAD";
         let mut req = super::req_held(h, body, held);
+        req.scope = scope;
         req.most = most;
         req.peer = peer;
         req.local = local;
@@ -565,7 +568,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its
         // spans and its log lines say it too)
         let rid = answer_id(req.request_id.as_deref(), id);
-        let logs = super::logs::of(&ctx.rt);
+        let logs = super::logs::of(&ctx.rt).for_one(client.is_some());
         let (method, path, received) = (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received);
         // (the request's body, where the operator turned that on: it holds the users' text; no header is said)
         if logs.requests {

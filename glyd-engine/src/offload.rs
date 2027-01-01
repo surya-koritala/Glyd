@@ -5003,8 +5003,8 @@ mod tests {
         assert_eq!(total_within(meminfo, parse_group_limit("max\n")), Some(63_906_604 * 1024));
         assert_eq!(total_within(meminfo, parse_group_limit("9223372036854771712\n")), Some(63_906_604 * 1024));
         assert_eq!(total_within("MemFree: 1 kB\n", Some(gib)), None);
-        // (the margin by it: 6 GiB in the 9 GiB container, a tenth of the host's 60.9 GiB outside one; and a test's own process says nothing)
-        assert_eq!(crate::plan::margin_of(total_within(meminfo, Some(9 * gib)), None), crate::plan::HOST_MARGIN);
+        // (the margin by it: a quarter of the 9 GiB container, a tenth of the host's 60.9 GiB outside one; and a test's own process says nothing)
+        assert_eq!(crate::plan::margin_of(total_within(meminfo, Some(9 * gib)), None), 9 * gib / crate::plan::HOST_MARGIN_PART);
         assert_eq!(crate::plan::margin_of(total_within(meminfo, None), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
         assert_eq!((host_total(), crate::plan::host_margin()), (None, crate::plan::HOST_MARGIN));
         // (what the plan counts is never more than the group may hold: the pack's leftover is part of what the group holds now)

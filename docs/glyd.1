@@ -496,6 +496,8 @@ With no word it runs in the foreground; install makes it a user unit started at 
 .br
 Flags:
 .br
+\-\-access\-log
+.br
 \-\-admission\-aging SECS
 .br
 \-\-admission\-order ORDER
@@ -520,6 +522,8 @@ Flags:
 .br
 \-\-chat\-template\-kwargs JSON
 .br
+\-\-collectives WHICH
+.br
 \-\-config FILE
 .br
 \-\-context N
@@ -531,6 +535,10 @@ Flags:
 \-\-embed\-batch\-wait MS
 .br
 \-\-enable\-force\-include\-usage
+.br
+\-\-enable\-log\-outputs
+.br
+\-\-enable\-log\-requests
 .br
 \-\-exact\-replies
 .br
@@ -545,6 +553,8 @@ Flags:
 \-\-host ADDRESS
 .br
 \-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
 .br
 \-\-image\-fetch\-timeout SECS
 .br
@@ -574,6 +584,8 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-body\-bytes\-per\-address N
+.br
 \-\-max\-client\-answer\-bytes N
 .br
 \-\-max\-client\-batch\-size N
@@ -589,6 +601,8 @@ Flags:
 \-\-max\-in\-flight N
 .br
 \-\-max\-loaded N
+.br
+\-\-max\-log\-len N
 .br
 \-\-max\-logprobs N
 .br
@@ -606,7 +620,11 @@ Flags:
 .br
 \-\-media\-memory N
 .br
+\-\-metrics\-no\-auth
+.br
 \-\-min\-p X
+.br
+\-\-min\-read\-rate BYTES
 .br
 \-\-models\-memory\-margin N
 .br
@@ -617,6 +635,8 @@ Flags:
 \-\-no\-think
 .br
 \-\-offline
+.br
+\-\-ollama\-port N
 .br
 \-\-port N
 .br
@@ -681,6 +701,10 @@ Flags:
 \-\-waiting\-timeout SECS
 .br
 \-\-watchdog\-timeout SECS
+.br
+\-\-write\-deadline\-max SECS
+.br
+\-\-yes
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
@@ -820,13 +844,15 @@ Flags:
 .B glyd broker
 Which servers hold which model, for machines that load it from them.
 .br
-A small server that keeps the addresses of the servers that share their model's files (glyd serve \-\-share\-weights \-\-weights\-broker URL), and nothing of the files. A machine that starts the same model with \-\-load\-mode stream \-\-weights\-broker URL asks it who has the model, and reads the weights out of those servers' GPU memory, each piece held to the SHA\-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs. It needs no GPU, and keeps what it knows in its memory: after a restart the servers tell it again within a minute.
+A small server that keeps the addresses of the servers that share their model's files (glyd serve \-\-share\-weights \-\-weights\-broker URL), and nothing of the files. A machine that starts the same model with \-\-load\-mode stream \-\-weights\-broker URL asks it who has the model, and reads the weights out of those servers' GPU memory, each piece held to the SHA\-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs; each proves it, and none sends it. Where others reach the broker through a mapped port or a load balancer, \-\-weights\-address says so. It needs no GPU, and keeps what it knows in its memory: after a restart the servers tell it again within a minute.
 .br
 Flags:
 .br
 \-\-host ADDRESS
 .br
 \-\-port N
+.br
+\-\-weights\-address URL
 .TP
 .B glyd render [MODEL] \-\-engine URL[,URL...]
 Serve the API of glyd serve with the model running in other processes: the text here, the tokens there.
@@ -963,12 +989,14 @@ Flags:
 .br
 \-\-offline
 .TP
-.B glyd update [VERSION] [\-\-check | \-\-download | \-\-glyd\-code]
+.B glyd update [VERSION] [\-\-check [\-\-json] | \-\-download | \-\-glyd\-code]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
 For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged. \-\-glyd\-code moves nothing of the install: it downloads Glyd Code, the coding agent that glyd code opens, of this glyd's own version, checked as the other files are.
 .br
 Flags:
+.br
+\-\-json
 .br
 \-\-offline
 .br
@@ -1397,17 +1425,21 @@ Flags:
 \-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
 .TP
 .B glyd connect [TOOL]
-What to give a program so that it talks to the server on this computer.
+The programs that can use the models of this computer, and what each needs for it.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With \-\-write they go into the tool's own file: what changes is shown, your other settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With \-\-check the server is asked what the tool will ask it. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
+Alone it lists the tools it knows: which are on this computer, and which of them are connected to a Glyd server that runs. With a TOOL it prints the lines to paste, for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue, coding agents (OpenCode, Codex, Qwen Code, Kilo Code, Cline, Goose, Pi, Hermes Agent, aider) and curl; nothing is changed. With \-\-write they go into the tool's own file: what changes is shown, your other settings and the default model you chose stay, the file as it was is kept beside it, and no key is written. With \-\-check the server is asked what the tool will ask it. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
 \-\-host ADDRESS
 .br
+\-\-json
+.br
 \-\-port N
 .br
 \-\-check: ask whether TOOL will work (the tools of \-\-write): the server, the key, the tool's file, the context, and one tool call; a line for each, with what mends it
+.br
+\-\-disconnect: take Glyd out of TOOL's settings file again: the file is given back as it was before \-\-write, and where you have changed it since, only Glyd's lines go
 .br
 \-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .br
@@ -1907,7 +1939,7 @@ a sequence that has waited this long for its turn and not run is ended 503, `Req
 a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off
 .TP
 .B \-\-weights\-address URL
-this server's address as other computers reach it, told to the broker of \-\-weights\-broker: http://HOST:PORT (from \-\-host and \-\-port where they say it)
+this server's address as other computers reach it, or several with commas between them, http://HOST:PORT: with \-\-share\-weights, and glyd broker, it answers one that asks for it there or at the address its connection has, and no other; a server tells the first to the broker of \-\-weights\-broker (from \-\-host and \-\-port where they say it)
 .TP
 .B \-\-weights\-broker URL
 the glyd broker at URL (http://HOST:11435): with \-\-share\-weights it is told that this server has the model, and with \-\-load\-mode stream it is asked who has it, and the weights are read from those servers first

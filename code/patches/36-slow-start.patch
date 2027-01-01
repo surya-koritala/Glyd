@@ -1,0 +1,16 @@
+A command that reads once what the plugins bring, as `models`, which glyd code asks before it opens, gives them 50 seconds and not five: on a slow or busy computer they were not there yet, and glyd code did not open.
+
+diff --git a/packages/cli/src/services/plugin-startup.ts b/packages/cli/src/services/plugin-startup.ts
+index 9b0c56c..952d25f 100644
+--- a/packages/cli/src/services/plugin-startup.ts
++++ b/packages/cli/src/services/plugin-startup.ts
+@@ -15,7 +15,8 @@ export class PluginsNotLoadedError extends Schema.TaggedError<PluginsNotLoadedEr
+ // One-shot commands read once and exit, so they give that first activation a moment before reading, and fail rather
+ // than print a result from a Location with nothing active yet. This only detects the cold case: once anything is
+ // active (local plugins apply before package installs finish), the list is non-empty and the wait ends.
+-export const waitForPlugins = (client: OpenCodeClient, directory: string, timeout: Duration.Input = "5 seconds") =>
++// (Glyd: on a computer that is slow, or busy with something else, that takes longer than five seconds)
++export const waitForPlugins = (client: OpenCodeClient, directory: string, timeout: Duration.Input = "50 seconds") =>
+   Effect.tryPromise((signal) => client.plugin.list({ location: { directory } }, { signal })).pipe(
+     Effect.repeat({
+       until: (plugins) => plugins.data.length > 0,

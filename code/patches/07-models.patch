@@ -156,7 +156,7 @@ index 2d862c7c..ef5ebf2b 100644
 +  void look()
    const trailing = (model: ModelInfo, favorite: boolean) => {
 +    const status = model.providerID === "glyd" ? glyd()?.get(model.modelID) : undefined
-+    if (status === "loaded") return "in memory"
++    if (status === "loaded") return "loaded"
 +    if (status === "loading") return "loading"
      if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
      return isFreeModel(model) ? "Free" : undefined
@@ -173,7 +173,7 @@ index 2d862c7c..ef5ebf2b 100644
 +      .filter((one) => !models().some((model) => model.providerID === "glyd" && model.modelID === one.id))
 +      .map((one) => ({ title: GlydName.plain(one.id), id: one.id, footer: size(one.bytes), one: one as More | undefined }))
 +      .filter((one) => `${one.title} ${one.id}`.toLowerCase().includes(needle))
-+    const words = said.looking ? "Looking for more that this computer runs…" : said.why && `No more were found: ${said.why}`
++    const words = said.looking ? "Looking for more that run on this computer…" : said.why && `Couldn't find more: ${said.why}`
 +    if (words && !needle) listed.push({ title: words, id: "", footer: "", one: undefined })
 +    return listed.map((item) => ({
 +      key: `more ${item.id || item.title}`,

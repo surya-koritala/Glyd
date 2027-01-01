@@ -16,6 +16,10 @@ mkdir -p "$work/$name"
 # (one place says what goes in: the text that goes with the program)
 named() { grep -oE "$1" "$here/LGPL.txt" | head -1 | grep -oE '[0-9a-f]{40}$|[0-9a-f]{64}$'; }
 packed() { tar --exclude=.git --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$1" -cf - . | xz -T0 -6 > "$work/$name/$2"; }
+again() { # again COMMAND...: once more after a while where the network broke off, four times at most
+  for wait in 5 20 60; do "$@" && return; echo "glyd code: that failed, again in $wait s: $*" >&2; sleep "$wait"; done
+  "$@"
+}
 part() { # part NAME REPOSITORY COMMIT PATTERNS...: that commit's files, only those of the patterns
   local folder=$work/$1 repository=$2 commit=$3
   shift 3
@@ -23,9 +27,10 @@ part() { # part NAME REPOSITORY COMMIT PATTERNS...: that commit's files, only th
   git -C "$folder" config remote.origin.url "$repository"
   git -C "$folder" config remote.origin.promisor true
   git -C "$folder" config remote.origin.partialclonefilter blob:none
-  git -C "$folder" fetch -q --depth 1 --filter=blob:none origin "$commit"
+  again git -C "$folder" fetch -q --depth 1 --filter=blob:none origin "$commit"
   git -C "$folder" sparse-checkout set --no-cone "$@"
-  git -C "$folder" -c core.autocrlf=false checkout -q FETCH_HEAD
+  # (the files themselves come with the checkout)
+  again git -C "$folder" -c core.autocrlf=false checkout -q -f FETCH_HEAD
   [ "$(git -C "$folder" rev-parse HEAD)" = "$commit" ]
 }
 
@@ -40,7 +45,7 @@ part tinycc https://github.com/oven-sh/tinycc "$tinycc" '/*'
 packed "$work/tinycc" "tinycc-$tinycc.tar.xz"
 ffmpeg=$(grep -oE 'https://ffmpeg.org/releases/ffmpeg-[0-9.]+\.tar\.xz' "$here/LGPL.txt")
 sum=$(named 'sha256 [0-9a-f]{64}')
-curl -fsSL --retry 3 -o "$work/$name/$(basename "$ffmpeg")" "$ffmpeg"
+curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$work/$name/$(basename "$ffmpeg")" "$ffmpeg"
 echo "$sum  $work/$name/$(basename "$ffmpeg")" | sha256sum -c --quiet -
 
 cp "$here/LGPL.txt" "$work/$name/"

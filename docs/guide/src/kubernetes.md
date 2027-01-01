@@ -55,8 +55,8 @@ serve. An image for AMD's ROCm comes when the engine runs on AMD cards.
 
 ## Memory in a pod
 
-The server reads the pod's memory limit as the computer's memory, and by default keeps 6 GiB of it (or a tenth, at most 16 GiB) for the system, which in a
-pod lives outside the limit. The chart gives `--host-margin 1` where the pod has a memory limit, so the limit goes to the model and the server's own
+The server reads the pod's memory limit as the computer's memory, and by default keeps a quarter of it up to 6 GiB (or a tenth where that is more, at most 16
+GiB) for the system, which in a pod lives outside the limit. The chart gives `--host-margin 1` where the pod has a memory limit, so the limit goes to the model and the server's own
 memory; with no limit the server sees the node's memory and keeps its own default. A pod's limit must still hold what `glyd fit` says the model needs
 in the computer's memory: a model refused for memory says so in its log, with what it needs.
 
@@ -217,6 +217,28 @@ and `/v1/responses`), with the request's own key. `deploy/llm-d/router.values.ya
 queue, 2 for the cache's use) are a beginning to change by your own load. `deploy/llmd_check.sh MODEL VALUES.yaml` installs both on a cluster and
 checks the routing.
 
+## Weights from pods that run
+
+Pods with `--share-weights` in `server.extraArgs` give their model's files to other computers that load the same model, under a key of their own that is proved and never sent
+(docs/serve-api.md, `--share-weights`). Make the key once, and give the Secret to the pods that share and to those that read:
+
+```bash
+kubectl -n llm create secret generic glyd-weights --from-literal=key="$(openssl rand -hex 32)"
+```
+
+```yaml
+server:
+  extraArgs: ["--share-weights"]
+  extraEnv:
+    - name: GLYD_WEIGHTS_KEY
+      valueFrom:
+        secretKeyRef: {name: glyd-weights, key: key}
+```
+
+A server gives its files only to one that asks for it at an address of its own. The chart sets `GLYD_WEIGHTS_ADDRESS` to the Service's names (`http://granite-glyd.llm.svc:8000`, the
+shorter ones and the one that ends in `cluster.local`), so a reader inside the cluster needs nothing more. For another way in, an Ingress or a cluster of another domain, set
+`GLYD_WEIGHTS_ADDRESS` in `server.extraEnv` to all the addresses, with commas between them.
+
 ## Several nodes: LeaderWorkerSet
 
 `leaderWorkerSet.enabled` makes the pods a LeaderWorkerSet (its controller must be installed): one group a replica, restarted whole, its leader
@@ -241,4 +263,4 @@ whose workers hold parts of a model, is not made by the chart yet; it refuses a 
   their beginning in the cache, before and after the router was started again between the two (three of nine through the Service alone, and three of nine
   after such a restart with the replay left out); and another pod reached the API but not the events. The same pods behind a Gateway (Istio 1.32) by an
   InferencePool, with llm-d's gateway chart 1.1.0 and the same values: nine of nine.
-- Not run: replicas on GPUs or nodes of their own, a managed cloud cluster, the autoscaler and TLS on a cluster, and the dashboard looked at in a browser.
+- Not run: weights shared between pods by the Service's name, replicas on GPUs or nodes of their own, a managed cloud cluster, the autoscaler and TLS on a cluster, and the dashboard looked at in a browser.

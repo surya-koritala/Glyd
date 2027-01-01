@@ -95,7 +95,7 @@ fn hub() -> Hub {
 }
 
 fn answer(mut s: TcpStream, asked: &Mutex<Vec<(String, Option<String>)>>, files: &[(&'static str, Vec<u8>)]) {
-    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut r = BufReader::new(glyd_engine::os::another(&s).unwrap());
     while let Some((first, headers)) = head(&mut r) {
         let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
         asked.lock().unwrap().push((path.clone(), header(&headers, "authorization").map(str::to_string)));
@@ -179,7 +179,7 @@ fn proxy(upstream: u16) -> Proxy {
             connections.fetch_add(1, Ordering::SeqCst);
             let (connects, tls) = (connects.clone(), tls.clone());
             std::thread::spawn(move || {
-                let Some((first, headers)) = head(&mut BufReader::new(s.try_clone().unwrap())) else { return };
+                let Some((first, headers)) = head(&mut BufReader::new(glyd_engine::os::another(&s).unwrap())) else { return };
                 let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
                 let auth = header(&headers, "proxy-authorization").map(str::to_string);
                 connects.lock().unwrap().push((target.clone(), auth.clone()));
@@ -215,7 +215,7 @@ fn relay(client: impl Read + Write, upstream: u16) {
     let client = Arc::new(Mutex::new(client));
     let mut from_client = BufReader::new(Shared(client.clone()));
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", upstream)) else { return };
-    let mut from_up = BufReader::new(up.try_clone().unwrap());
+    let mut from_up = BufReader::new(glyd_engine::os::another(&up).unwrap());
     while let Some((first, headers)) = head(&mut from_client) {
         let mut request = format!("{first}\r\n");
         for (k, v) in &headers {

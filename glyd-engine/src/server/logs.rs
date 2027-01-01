@@ -18,6 +18,19 @@ pub struct Logs {
     pub outputs: bool,
     /// The most characters of a body said (`--max-log-len`).
     pub max_len: usize,
+    /// Only of the requests that a service passes on: this is a model's server that one started, and what the service asks for itself (whether it is up, what it has) is nobody's.
+    pub passed: bool,
+}
+
+impl Logs {
+    /// What is said of one request; `caller`: a service passed it on, with who asked.
+    pub fn for_one(self, caller: bool) -> Logs {
+        if self.passed && !caller {
+            Logs { max_len: self.max_len, ..Logs::default() }
+        } else {
+            self
+        }
+    }
 }
 
 /// The characters of a body said where `--max-log-len` is not given.
@@ -25,13 +38,14 @@ pub const MAX_LEN: usize = 2048;
 
 impl Default for Logs {
     fn default() -> Logs {
-        Logs { access: false, requests: false, outputs: false, max_len: MAX_LEN }
+        Logs { access: false, requests: false, outputs: false, max_len: MAX_LEN, passed: false }
     }
 }
 
 static ACCESS: AtomicBool = AtomicBool::new(false);
 static REQUESTS: AtomicBool = AtomicBool::new(false);
 static OUTPUTS: AtomicBool = AtomicBool::new(false);
+static PASSED: AtomicBool = AtomicBool::new(false);
 static LEN: AtomicUsize = AtomicUsize::new(MAX_LEN);
 
 /// What this process says of its requests (`glyd serve` sets it once, before it listens).
@@ -39,6 +53,7 @@ pub fn set(l: Logs) {
     ACCESS.store(l.access, Relaxed);
     REQUESTS.store(l.requests, Relaxed);
     OUTPUTS.store(l.outputs, Relaxed);
+    PASSED.store(l.passed, Relaxed);
     LEN.store(l.max_len, Relaxed);
 }
 
@@ -57,7 +72,13 @@ pub fn of(rt: &crate::runtime::context::Context) -> Logs {
         return *l;
     }
     let _ = key(rt);
-    Logs { access: ACCESS.load(Relaxed), requests: REQUESTS.load(Relaxed), outputs: OUTPUTS.load(Relaxed), max_len: LEN.load(Relaxed) }
+    Logs {
+        access: ACCESS.load(Relaxed),
+        requests: REQUESTS.load(Relaxed),
+        outputs: OUTPUTS.load(Relaxed),
+        max_len: LEN.load(Relaxed),
+        passed: PASSED.load(Relaxed),
+    }
 }
 
 /// A test's server's settings.
@@ -195,6 +216,15 @@ pub fn output_line(id: &str, status: Option<u16>, body: &[u8], most: usize) -> S
 mod tests {
     use super::*;
 
+    /// A model's server that a service started writes down what somebody asked, and not what the service asks for itself.
+    #[test]
+    fn what_a_service_asks_for_itself_is_not_written_down() {
+        let all = Logs { access: true, requests: true, outputs: true, max_len: 7, passed: false };
+        let theirs = Logs { passed: true, ..all };
+        assert_eq!([all.for_one(false), all.for_one(true), theirs.for_one(true)], [all, all, theirs]);
+        assert_eq!(theirs.for_one(false), Logs { max_len: 7, ..Logs::default() });
+    }
+
     #[test]
     fn a_body_is_said_cut_and_with_nothing_that_breaks_the_line() {
         assert_eq!(quoted(b"hello", 10), "\"hello\"");
@@ -278,7 +308,7 @@ mod tests {
     /// (a header) is still in no line.
     #[test]
     fn the_switches_say_the_bodies_cut_and_never_a_header() {
-        let (addr, rt) = served(Logs { access: true, requests: true, outputs: true, max_len: 40 });
+        let (addr, rt) = served(Logs { access: true, requests: true, outputs: true, max_len: 40, passed: false });
         let auth = format!("Bearer {KEY}");
         let (code, _, body) = send(addr, "/v1/completions", &[("Authorization", &auth), ("X-Request-Id", "job-2")], r#"{"prompt":" w7 w8 w9","max_tokens":3}"#);
         assert_eq!(code, 200);

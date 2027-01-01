@@ -162,11 +162,11 @@ impl Table {
     /// The Hub repo `remote`'s safetensors files by their headers, read by ranges on up to 16 connections and kept in the cache by repo and commit: those at
     /// its top, and the shards in folders its root index names (`hub::shards`: Cosmos3-Edge's text model and generator in `transformer/`, its vision
     /// encoder in `vision_encoder/`), every tensor of each.
-    pub fn from_hub(hub: &hub::Hub, remote: &hub::Remote) -> Result<Table, String> {
+    pub fn from_hub<S: hub::Answers>(hub: &hub::Hub<S>, remote: &hub::Remote<S>) -> Result<Table, String> {
         Table::from_hub_in(&crate::store::cache_root(), hub, remote)
     }
 
-    pub(crate) fn from_hub_in(root: &Path, hub: &hub::Hub, remote: &hub::Remote) -> Result<Table, String> {
+    pub(crate) fn from_hub_in<S: hub::Answers>(root: &Path, hub: &hub::Hub<S>, remote: &hub::Remote<S>) -> Result<Table, String> {
         let file = cache_file(root, &remote.repo, &remote.commit);
         if let Some(t) = Table::read(&file) {
             return Ok(t);
@@ -242,11 +242,8 @@ impl Table {
         if let Some(g) = crate::plan::given_release(Some(name)) {
             return g.table.clone();
         }
-        if Path::new(name).join("config.json").exists() {
-            return Table::from_dir(Path::new(name)).ok();
-        }
-        if let Ok(s) = glyd_gpu::save::Source::find(name) {
-            return Table::from_dir(&s.dir).ok();
+        if let Some(dir) = Table::folder(name) {
+            return Table::from_dir(&dir).ok();
         }
         if hub::offline() || name.matches('/').count() != 1 {
             return None;
@@ -254,6 +251,24 @@ impl Table {
         let h = hub::Hub::from_env();
         let remote = h.list(name, "main").ok()?;
         Table::from_hub(&h, &remote).ok()
+    }
+
+    /// The folder of the model `name` where it is here: a directory, or its snapshot in the Hub's cache.
+    fn folder(name: &str) -> Option<PathBuf> {
+        let given = Path::new(name);
+        if given.join("config.json").exists() {
+            Some(given.to_path_buf())
+        } else {
+            glyd_gpu::save::Source::find(name).ok().map(|s| s.dir)
+        }
+    }
+
+    /// `find` for `remote`, which `hub` listed.
+    pub fn of<S: hub::Answers>(hub: &hub::Hub<S>, remote: &hub::Remote<S>) -> Option<Table> {
+        match Table::folder(&remote.repo) {
+            Some(dir) => Table::from_dir(&dir).ok(),
+            None => Table::from_hub(hub, remote).ok(),
+        }
     }
 
     pub(crate) fn read(file: &Path) -> Option<Table> {

@@ -378,6 +378,21 @@ fn remove_any(p: &Path) {
     }
 }
 
+/// `from` renamed to `to`. Windows refuses that while another program looks into the file, or into one in the folder (a virus scanner does at a download that has
+/// just ended, and at a program that has run for the first time): there it is tried again for up to `most`.
+fn rename_soon(from: &Path, to: &Path, most: std::time::Duration) -> std::io::Result<()> {
+    let until = std::time::Instant::now() + most;
+    loop {
+        match std::fs::rename(from, to) {
+            // (5: access is denied; 32: another program uses the file)
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Where a test cuts off the swap (`Cut::No` in the program): `Stop(i)` before the i-th file as a power cut or a kill would (nothing is undone), `Fail(i)`
 /// at the i-th file as a file that cannot be moved would (what was done is undone).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -647,6 +662,10 @@ mod online {
     pub trait Fetch {
         fn latest(&self, repo: &str) -> Result<String, String>;
         fn save(&self, url: &str, to: &Path) -> Result<(), String>;
+        /// How long the file at `url` is. None: it is not there, or nobody says.
+        fn size(&self, _url: &str) -> Option<u64> {
+            None
+        }
     }
 
     /// The network, by the repository's one set of rules (net.rs: the environment's proxies, the system's and a company's certificate authorities): https only
@@ -716,6 +735,13 @@ mod online {
             }
         }
 
+        fn size(&self, url: &str) -> Option<u64> {
+            self.allowed(url).ok()?;
+            let via = self.files.route(url).ok()?;
+            let r = self.files.agent(via.as_ref()).get(url).header("Range", "bytes=0-0").call().ok()?;
+            r.headers().get("content-range")?.to_str().ok()?.rsplit('/').next()?.trim().parse().ok()
+        }
+
         /// The file at `url` saved as `to`, through `NAME.part`: a download that is cut off leaves its part, and the next save of that file asks the server for
         /// the rest of it (`Range`); a server that sends the whole file instead, or a part that is no beginning of it, starts it again.
         fn save(&self, url: &str, to: &Path) -> Result<(), String> {
@@ -750,7 +776,7 @@ mod online {
                 format!("{}: {e} (cut off at {}: run it again and it goes on from there)", net::shown(url), size(so_far))
             })?;
             drop(f);
-            std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+            rename_soon(&part, to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))
         }
     }
 
@@ -984,7 +1010,7 @@ mod online {
         }
         if windows {
             keep_windows(&dir)?;
-            swap_files(&dir, &new)?;
+            swap_files(&dir, &new, Cut::No)?;
         } else {
             swap_unix(&dir, &new, Cut::No)?;
         }
@@ -1051,7 +1077,7 @@ mod online {
             return Err(why);
         }
         remove_any(&to);
-        std::fs::rename(&top, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        rename_soon(&top, &to, Duration::from_secs(60)).map_err(|e| format!("{}: {e}", to.display()))?;
         drop(held);
         remove_any(&w);
         // (an older one that is open now is left on Windows, which removes no running program, and goes at the next update)
@@ -1359,13 +1385,23 @@ mod online {
         Some(String::from_utf8_lossy(&out.stdout).lines().next()?.to_string())
     }
 
-    /// install.ps1's swap, file by file in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed):
-    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries and
-    /// NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
-    pub fn swap_files(dir: &Path, stage: &Path) -> Result<(), String> {
+    /// install.ps1's swap in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed): the files of `stage` are written beside
+    /// those they replace first (`NAME.new`), which takes seconds, and then each is renamed into its place with the old one renamed `NAME.old`, which takes none: an update that is cut
+    /// off while it copies has changed nothing. glyd.exe is the last: until all else is there the old one answers, and updates again. Where a file cannot be moved those done are
+    /// undone. The GPU libraries and NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next
+    /// update).
+    pub fn swap_files(dir: &Path, stage: &Path, cut: Cut) -> Result<(), String> {
         let mut names: Vec<String> =
             std::fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
+        names.sort_by_key(|n| (n == "glyd.exe", n.clone()));
+        let beside = |n: &str, what: &str| dir.join(format!("{n}.{what}"));
+        for n in &names {
+            let new = beside(n, "new");
+            if let Err(e) = std::fs::copy(stage.join(n), &new).and_then(|_| std::fs::OpenOptions::new().write(true).open(&new)?.sync_all()) {
+                names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
+                return Err(format!("could not write {}: {e}: the install is as it was", new.display()));
+            }
+        }
         let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let undo = |done: &[(PathBuf, Option<PathBuf>)]| {
             for (dest, old) in done.iter().rev() {
@@ -1374,9 +1410,13 @@ mod online {
                     let _ = std::fs::rename(o, dest);
                 }
             }
+            names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
         };
-        for n in &names {
-            let (dest, old) = (dir.join(n), dir.join(format!("{n}.old")));
+        for (i, n) in names.iter().enumerate() {
+            if cut == Cut::Stop(i) {
+                return Err(format!("cut off before {n}"));
+            }
+            let (dest, old) = (dir.join(n), beside(n, "old"));
             let _ = std::fs::remove_file(&old);
             let moved = if dest.exists() {
                 if let Err(e) = std::fs::rename(&dest, &old) {
@@ -1387,12 +1427,12 @@ mod online {
             } else {
                 None
             };
-            if let Err(e) = std::fs::copy(stage.join(n), &dest) {
-                done.push((dest.clone(), moved));
+            let put = if cut == Cut::Fail(i) { Err(std::io::Error::other("a failure the test made")) } else { std::fs::rename(beside(n, "new"), &dest) };
+            done.push((dest.clone(), moved));
+            if let Err(e) = put {
                 undo(&done);
-                return Err(format!("could not write {}: {e}: the install is as it was", dest.display()));
+                return Err(format!("could not put {} in place: {e}: the install is as it was", dest.display()));
             }
-            done.push((dest, moved));
         }
         for f in ["NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
             if !names.iter().any(|n| n == f) {
@@ -1482,15 +1522,75 @@ mod online {
         Ok((to, mode, offline))
     }
 
+    /// `glyd update --check --json`: what `--check` says, for a program to read. What is not known is null: a newest release that could not be asked (`why`), a size.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn looked(
+        m: &Method,
+        installed: &Version,
+        to: Option<&Version>,
+        set: &Settings,
+        fetch: &dyn Fetch,
+        src: &Source,
+        (os, arch): (&str, &str),
+    ) -> String {
+        let text = |s: Option<&str>| s.map_or("null".to_string(), glyd::cmdtable::json_str);
+        let (dir, exe, engine) = match m {
+            Method::Script { dir, engine } => (Some(dir), "glyd", *engine),
+            Method::Windows { dir } => (Some(dir), "glyd.exe", true),
+            _ => (None, "glyd", true),
+        };
+        let newest = match (to, set.offline) {
+            (Some(v), _) => Ok(v.clone()),
+            (None, Some(why)) => Err(format!("{why} is set, so nothing is asked of the network")),
+            (None, None) if src.mirror.is_some() => Err("GLYD_RELEASE_URL names one release's files, not the latest".to_string()),
+            (None, None) => fetch.latest(&src.repo).and_then(|t| Version::parse(&t).ok_or_else(|| format!("the latest release's tag, {t}, is not a version"))),
+        };
+        let staged = dir.and_then(|d| staged(d, exe)).filter(|v| v != installed);
+        let later = newest.as_ref().ok().filter(|v| *v > installed);
+        // (what `--download` would get: the engine without its GPU kernels where the release has it so)
+        let bytes = later.filter(|v| dir.is_some() && staged.as_ref() != Some(v) && set.offline.is_none()).and_then(|v| {
+            let size = |a: &Asset| core_of(a).and_then(|c| fetch.size(&src.url(v, &c.name))).or_else(|| fetch.size(&src.url(v, &a.name)));
+            assets(v, os, arch, engine).ok()?.iter().map(size).sum::<Option<u64>>()
+        });
+        let (by, command) = instead(m, None).unzip();
+        format!(
+            "{{\"installed\":{},\"newest\":{},\"later\":{},\"staged\":{},\"bytes\":{},\"moves\":{},\"by\":{},\"command\":{},\"why\":{}}}",
+            text(Some(&installed.text)),
+            text(newest.as_ref().ok().map(|v| v.text.as_str())),
+            later.is_some(),
+            text(staged.as_ref().map(|v| v.text.as_str())),
+            bytes.map_or("null".to_string(), |b| b.to_string()),
+            dir.is_some(),
+            text(by),
+            text(command.as_deref()),
+            text(newest.as_ref().err().map(String::as_str)),
+        )
+    }
+
+    /// Why this is refused in a shell of Glyd Code's agent, where `key` is what the environment has for it: which release this is, is the person's to change. None: it
+    /// only looks (`--check`), or this is no such shell.
+    pub(crate) fn agents(mode: Mode, key: Option<std::ffi::OsString>) -> Option<String> {
+        (mode != Mode::Check).then(|| glyd::cmdtable::for_the_person("glyd update", key)).flatten()
+    }
+
     /// `glyd update ...` of this process: the exit status.
     pub fn main(args: &[String]) -> i32 {
-        let (to, mode, offline) = match parse_args(args) {
+        let (json, args): (Vec<String>, Vec<String>) = args.iter().cloned().partition(|a| a == "--json");
+        let (to, mode, offline) = match parse_args(&args) {
+            Ok((_, mode, _)) if !json.is_empty() && mode != Mode::Check => {
+                eprintln!("glyd update: --json says what --check found: give both");
+                return 1;
+            }
             Ok(x) => x,
             Err(e) => {
                 eprintln!("glyd update: {e}");
                 return 1;
             }
         };
+        if let Some(why) = agents(mode, std::env::var_os(glyd::cmdtable::AGENTS_SHELL)) {
+            eprintln!("{why}");
+            return 1;
+        }
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let set = Settings {
             skip_verify: var("GLYD_SKIP_VERIFY").as_deref() == Some("1"),
@@ -1534,6 +1634,10 @@ mod online {
             }
         };
         let m = detect(&exe);
+        if !json.is_empty() {
+            println!("{}", looked(&m, &installed, to.as_ref(), &set, &Web::new(false), &src, sys));
+            return 0;
+        }
         if let Some(code) = not_ours(&m, &installed, to.as_ref(), mode == Mode::Check) {
             return code;
         }
@@ -1606,6 +1710,38 @@ mod tests {
         ] {
             assert_eq!(as_typed(Path::new(canonical)), Path::new(typed));
         }
+    }
+
+    /// What another program looks into for a moment gets its new name all the same; what it looks into for longer, and what is not there, is said.
+    #[test]
+    fn a_new_name_waits_for_who_looks_into_it() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("glyd-rename-soon-{}", std::process::id()));
+        remove_any(&dir);
+        let (made, kept) = (dir.join("made"), dir.join("kept"));
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(made.join("program"), "x").unwrap();
+        #[cfg(windows)]
+        let looks = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // (as a virus scanner has it: others may read the file meanwhile)
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(made.join("program")).unwrap();
+            assert!(std::fs::rename(&made, &kept).is_err(), "Windows renames a folder with an open file in it now: rename_soon has nothing to do");
+            let e = rename_soon(&made, &kept, Duration::from_millis(300)).unwrap_err();
+            assert!(matches!(e.raw_os_error(), Some(5 | 32)) && made.is_dir() && !kept.exists(), "{e}");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(700));
+                drop(open)
+            })
+        };
+        rename_soon(&made, &kept, Duration::from_secs(30)).unwrap();
+        assert!(!made.exists() && kept.join("program").is_file());
+        #[cfg(windows)]
+        looks.join().unwrap();
+        let began = Instant::now();
+        assert!(rename_soon(&made, &dir.join("other"), Duration::from_secs(30)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(10), "what is not there is not waited for");
+        remove_any(&dir);
     }
 
     #[test]
@@ -2066,6 +2202,67 @@ mod tests {
             assert!(e.contains("nothing is asked of the network"), "{e}");
         }
 
+        /// A release page that names `.0` as the latest, and the lengths of its files.
+        struct Page(Result<&'static str, &'static str>, &'static [(&'static str, u64)]);
+
+        impl Fetch for Page {
+            fn latest(&self, _: &str) -> Result<String, String> {
+                self.0.map(str::to_string).map_err(str::to_string)
+            }
+            fn save(&self, url: &str, _: &Path) -> Result<(), String> {
+                panic!("--check downloads nothing: {url}")
+            }
+            fn size(&self, url: &str) -> Option<u64> {
+                self.1.iter().find(|(n, _)| url.ends_with(n)).map(|(_, b)| *b)
+            }
+        }
+
+        /// What `--check --json` says: the releases, what a download takes (the engine without its GPU kernels where there is one), and for a glyd that another
+        /// program installed, that program's command. A release page that does not answer is said, and is no later release.
+        #[test]
+        fn the_look_as_json_says_what_an_update_takes() {
+            let t = Tmp::new("look");
+            let dir = t.0.join("home/.local/share/glyd/cli");
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = Source { repo: "https://example.invalid".into(), mirror: None };
+            let (own, linux) = (Method::Script { dir: dir.clone(), engine: true }, ("linux", "x86_64"));
+            let look = |m: &Method, page: &Page, set: &Settings| looked(m, &v("0.48.0"), None, set, page, &src, linux);
+            const FILES: &[(&str, u64)] =
+                &[("glyd-v0.49.0-linux-x86_64.tar.gz", 5), ("glyd-core-v0.49.0-linux-x86_64.tar.gz", 100), ("glyd-engine-v0.49.0-linux-x86_64.tar.gz", 900)];
+            let set = Settings::default();
+            assert_eq!(
+                look(&own, &Page(Ok("0.49.0"), FILES), &set),
+                r#"{"installed":"0.48.0","newest":"0.49.0","later":true,"staged":null,"bytes":105,"moves":true,"by":null,"command":null,"why":null}"#
+            );
+            assert!(look(&own, &Page(Ok("0.49.0"), &FILES[..1]), &set).contains(r#""later":true,"staged":null,"bytes":null"#), "a size nobody says is none");
+            assert!(look(&own, &Page(Ok("0.48.0"), FILES), &set).contains(r#""later":false,"staged":null,"bytes":null"#));
+            let brew = look(&Method::Homebrew, &Page(Ok("0.49.0"), FILES), &set);
+            assert!(brew.contains(r#""later":true,"staged":null,"bytes":null,"moves":false,"by":"Homebrew","command":"brew upgrade glyd""#), "{brew}");
+            let none = look(&own, &Page(Err("no \"route\""), FILES), &set);
+            assert!(none.contains(r#""newest":null,"later":false"#) && none.ends_with(r#""why":"no \"route\""}"#), "{none}");
+            let off = look(&own, &Page(Ok("0.49.0"), FILES), &Settings { offline: Some("GLYD_OFFLINE"), ..Settings::default() });
+            assert!(off.contains(r#""newest":null,"later":false"#) && off.contains("GLYD_OFFLINE is set"), "{off}");
+            // (one that is downloaded already takes no more)
+            let new = staging_of(&dir).join("v0.49.0/new");
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(new.join("glyd"), "").unwrap();
+            std::fs::write(new.with_file_name("new.list"), "glyd\n").unwrap();
+            std::fs::write(staging_of(&dir).join("staged"), "0.49.0\n").unwrap();
+            assert!(look(&own, &Page(Ok("0.49.0"), FILES), &set).contains(r#""later":true,"staged":"0.49.0","bytes":null"#));
+        }
+
+        /// In a shell of Glyd Code's agent the look alone is done.
+        #[test]
+        fn an_agent_looks_and_does_not_update() {
+            let key = || Some(std::ffi::OsString::from("sk-way"));
+            for mode in [Mode::Install, Mode::Download, Mode::GlydCode] {
+                let why = agents(mode, key()).unwrap();
+                assert!(why.contains("for the person to do") && why.contains("Health") && !why.contains("sk-way"), "{why}");
+                assert_eq!((agents(mode, None), agents(mode, Some("".into()))), (None, None));
+            }
+            assert_eq!(agents(Mode::Check, key()), None);
+        }
+
         /// An install of install.sh's moved to the latest release and back to the one named, each file checked against the release's SHA256SUMS; a file the list
         /// does not match, a list that does not name it, and a release with no signature are refused and the install is as it was; --check changes nothing.
         #[cfg(unix)]
@@ -2432,7 +2629,7 @@ mod tests {
             for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine"] {
                 std::fs::write(stage.join(f), "new").unwrap();
             }
-            swap_files(&dir, &stage).unwrap();
+            swap_files(&dir, &stage, Cut::No).unwrap();
             let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             names.sort();
             assert_eq!(names, ["LICENSE-engine", "glyd-engine.exe", "glyd.exe", "keep.txt"]);
@@ -2440,8 +2637,40 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "mine");
             // (and a new build that has them puts them down)
             std::fs::write(stage.join("NOTICE-engine"), "new").unwrap();
-            swap_files(&dir, &stage).unwrap();
+            swap_files(&dir, &stage, Cut::No).unwrap();
             assert_eq!(std::fs::read_to_string(dir.join("NOTICE-engine")).unwrap(), "new");
+        }
+
+        /// Cut off before any of its files, the swap of Windows leaves a glyd.exe that is whole: the old one until all else is in place, so that it is the one that updates again. And one
+        /// that cannot put a file in place leaves what was there.
+        #[test]
+        fn a_windows_swap_that_is_cut_off_leaves_a_whole_glyd() {
+            let has = |dir: &Path| {
+                let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap()))
+                    .collect();
+                all.sort();
+                all
+            };
+            let new = ["LICENSE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
+            for cut in (0..4).flat_map(|i| [Cut::Stop(i), Cut::Fail(i)]) {
+                let t = Tmp::new("cut");
+                let (dir, stage) = (t.0.join("Glyd"), t.0.join("new"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::create_dir_all(&stage).unwrap();
+                ["LICENSE-engine", "glyd-engine.exe", "glyd.exe"].iter().for_each(|f| std::fs::write(dir.join(f), "old").unwrap());
+                new.iter().for_each(|f| std::fs::write(stage.join(f), "new").unwrap());
+                let before = has(&dir);
+                swap_files(&dir, &stage, cut).unwrap_err();
+                assert_eq!(std::fs::read_to_string(dir.join("glyd.exe")).unwrap(), "old", "{cut:?}");
+                if matches!(cut, Cut::Fail(_)) {
+                    assert_eq!(has(&dir), before, "{cut:?}");
+                }
+                swap_files(&dir, &stage, Cut::No).unwrap();
+                assert_eq!(has(&dir), new.map(|f| (f.to_string(), "new".to_string())), "{cut:?}");
+            }
         }
 
         #[test]
