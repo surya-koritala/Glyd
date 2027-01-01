@@ -1,0 +1,141 @@
+# glyd update on Windows with the virus scanner that a person's computer has on, again and again, on a branch of its own: how often a file is refused, which one, what is left afterwards, and how
+# long the scanner holds on. The installs are releases 0.48.0 and 0.49.0 with their own files; the updater is theirs, and 0.50.0's (the glyd of an earlier probe's run), which swaps in another way.
+name: probe-windows-update
+on:
+  push:
+    branches: [probe/windows-update]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: probe-windows-update
+  cancel-in-progress: true
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GLYD_SKIP_VERIFY: "1"
+      GLYD_NO_SERVICE: "1"
+      GLYD_NO_START: "1"
+      GLYD_NO_PATH: "1"
+      GLYD_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glyd-windows
+          path: new
+          run-id: 53136893326
+          github-token: ${{ github.token }}
+      - name: The scanner
+        shell: pwsh
+        run: |
+          (Get-MpPreference).ExclusionPath | ForEach-Object { Remove-MpPreference -ExclusionPath $_ }
+          Set-MpPreference -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBehaviorMonitoring $false
+          Start-Sleep 10
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | Format-List
+          "excluded: $((Get-MpPreference).ExclusionPath -join ' ')"
+      - name: The two releases, 0.48.0 installed by its installer, and one update each way
+        shell: bash
+        run: |
+          set -euo pipefail
+          T=$(cygpath -u "$RUNNER_TEMP"); mkdir -p "$T/home"; cp -r new "$T/new"; cd "$T"
+          for v in 0.48.0 0.49.0; do
+            mkdir -p "rel$v" "is$v"
+            gh release download "v$v" -R "$GITHUB_REPOSITORY" -D "rel$v" -p "glyd-core-v$v-windows-x86_64.zip*" -p "SHA256SUMS*"
+            7z x -y "-ois$v" "rel$v/glyd-core-v$v-windows-x86_64.zip" > /dev/null
+            # (what a whole install of that release is: its sums, by the names that they have there)
+            d="is$v/glyd-core-v$v-windows-x86_64"
+            { for f in glyd.exe glyd-engine.exe; do echo "$(sha256sum "$d/glyd.exe" | cut -d' ' -f1) $f"; done; echo "$(sha256sum "$d/glyd-tray.exe" | cut -d' ' -f1) glyd-tray.exe"; } > "whole$v"
+            cat "whole$v"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/install.ps1?ref=v0.48.0" -H "Accept: application/vnd.github.raw" > install.ps1
+          cat > env.sh <<'E'
+          T=$(cygpath -u "$RUNNER_TEMP"); cd "$T"; export HOME=$(cygpath -w "$T/home") USERPROFILE=$(cygpath -w "$T/home") LOCALAPPDATA=$(cygpath -w "$T/home/AppData/Local")
+          D="$T/home/AppData/Local/Glyd"; NEW="$T/new/glyd.exe"
+          has() { "$D/glyd.exe" --version 2> /dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+          # what the install is: the release that all three programs are of, or what is not as it should be
+          state() {
+            for v in 0.48.0 0.49.0; do
+              if (cd "$D" && sha256sum -c --status <(sed 's/ / */' "$T/whole$v")) 2> /dev/null; then echo "$v"; return; fi
+            done
+            echo "NOT WHOLE: glyd says '$(has)'; $(cd "$D" && ls -la | awk '{print $5, $9}' | tr '\n' ';')"
+          }
+          # update WHO TO: WHO is own (the install's own glyd) or new (0.50.0's updater on that install)
+          update() {
+            export GLYD_RELEASE_URL=$(cygpath -w "$T/rel$2")
+            if [ "$1" = own ]; then "$D/glyd.exe" update "$2" 2>&1; else GLYD_UPDATE_DIR=$(cygpath -w "$D") "$NEW" update "$2" 2>&1; fi
+          }
+          E
+          sed -i 's/^          //' env.sh
+          . ./env.sh
+          GLYD_VERSION=0.48.0 GLYD_RELEASE_URL=$(cygpath -w "$T/rel0.48.0") powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 | tail -5
+          ls -la "$D"; echo "installed: $(state)"; "$NEW" --version
+          [ "$(state)" = 0.48.0 ] || { echo "THE PROBE ASKS NOTHING: the install is not whole to begin with"; exit 1; }
+          for one in "new 0.49.0" "own 0.48.0" "own 0.49.0" "new 0.48.0"; do
+            set -- $one; said=$(update "$1" "$2") && code=0 || code=$?
+            printf '%s\n' "$said"; echo "== $1 to $2: code $code, the install is $(state)"
+            # (a refused file here is an answer, and no reason to end; any other failure is)
+            if [ "$(state)" != "$2" ] && ! grep -qE "os error (5|32)" <<< "$said"; then echo "THE PROBE ASKS NOTHING: an update does not run"; exit 1; fi
+          done
+      - name: Updates, again and again
+        shell: bash
+        run: |
+          set +e -uo pipefail
+          . "$(cygpath -u "$RUNNER_TEMP")/env.sh"
+          rounds() {
+            local who=$1 how=$2 n=$3 good=0 bad=0 broken=0
+            for i in $(seq "$n"); do
+              was=$(state); [ "$was" = 0.48.0 ] && to=0.49.0 || to=0.48.0
+              [ "$how" = download ] && rm -rf "$D.previous"
+              t=$(date +%s%N); said=$(update "$who" "$to"); code=$?; ms=$((($(date +%s%N) - t) / 1000000)); is=$(state)
+              if [ $code = 0 ] && [ "$is" = "$to" ]; then good=$((good + 1))
+              else
+                bad=$((bad + 1)); echo "WRONG $who, $how, $i: $was to $to, code $code after $ms ms; the install is: $is"; printf '%s\n' "$said" | tail -3
+                case "$is" in "NOT WHOLE"*)
+                  broken=$((broken + 1)); ls -la "$D"
+                  echo "the next update: $(update new "$to" | tail -2); the install is then: $(state)"
+                  if [[ "$(state)" == "NOT WHOLE"* ]]; then
+                    rm -rf "$D" "$D.previous" "$D.update"; GLYD_VERSION=0.48.0 GLYD_RELEASE_URL=$(cygpath -w "$T/rel0.48.0") powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 > /dev/null; echo "installed anew: $(state)"
+                  fi ;;
+                esac
+              fi
+            done
+            echo "IN ALL $who, $how: $good right, $bad wrong, $broken of them left an install that is not whole"
+          }
+          rounds new kept 100
+          rounds new download 30
+          rounds own kept 40
+          rounds own download 20
+          ls -la "$D" "$D/.."
+      - name: How long the scanner holds on
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          # a program of a release, each time with other bytes at its end, so that the scanner does not know it: written, and renamed at once, as an update does; then started once in a folder, and the folder
+          # renamed, as Glyd Code's is
+          $T = $env:RUNNER_TEMP; $bytes = [IO.File]::ReadAllBytes("$T\is0.49.0\glyd-core-v0.49.0-windows-x86_64\glyd.exe"); New-Item -ItemType Directory -Force "$T\holds" | Out-Null
+          function Until([scriptblock]$Move) {
+            $w = [Diagnostics.Stopwatch]::StartNew(); $tries = 0; $first = ''
+            while ($true) { try { & $Move; return [pscustomobject]@{ ms = $w.ElapsedMilliseconds; tries = $tries; first = $first } } catch { if (-not $tries) { $first = $_.Exception.GetBaseException().Message }; $tries++; if ($w.ElapsedMilliseconds -gt 120000) { return [pscustomobject]@{ ms = -1; tries = $tries; first = $first } }; Start-Sleep -Milliseconds 5 } }
+          }
+          function Say($What, $All) {
+            $held = @($All | Where-Object tries -gt 0); $ms = @($held | ForEach-Object ms | Sort-Object)
+            "IN ALL ${What}: $(@($All).Count) times, refused at first $($held.Count)$(if ($held.Count) { "; then free after (ms) " + ($ms -join ', ') + '; ' + $held[0].first })"
+          }
+          $a = foreach ($i in 1..120) {
+            $f = "$T\holds\$i.new"; $s = [IO.File]::Create($f); $s.Write($bytes, 0, $bytes.Length); $s.Write([Guid]::NewGuid().ToByteArray(), 0, 16); $s.Flush($true); $s.Close()
+            Until { [IO.File]::Move("$T\holds\$i.new", "$T\holds\$i.exe") }; Remove-Item "$T\holds\$i.exe" -ErrorAction SilentlyContinue
+          }
+          Say 'a file just written, renamed' $a
+          $b = foreach ($i in 1..120) {
+            $d = "$T\holds\d$i"; New-Item -ItemType Directory $d | Out-Null; $s = [IO.File]::Create("$d\glyd.exe"); $s.Write($bytes, 0, $bytes.Length); $s.Write([Guid]::NewGuid().ToByteArray(), 0, 16); $s.Flush($true); $s.Close()
+            & "$d\glyd.exe" --version | Out-Null
+            Until { [IO.Directory]::Move("$T\holds\d$i", "$T\holds\e$i") }; Remove-Item -Recurse "$T\holds\e$i" -ErrorAction SilentlyContinue
+          }
+          Say 'a folder whose program has just run for the first time, renamed' $b
