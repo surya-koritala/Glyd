@@ -565,7 +565,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its
         // spans and its log lines say it too)
         let rid = answer_id(req.request_id.as_deref(), id);
-        let logs = super::logs::of(&ctx.rt);
+        let logs = super::logs::of(&ctx.rt).for_one(client.is_some());
         let (method, path, received) = (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received);
         // (the request's body, where the operator turned that on: it holds the users' text; no header is said)
         if logs.requests {

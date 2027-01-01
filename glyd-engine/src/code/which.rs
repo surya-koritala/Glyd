@@ -1187,7 +1187,7 @@ fn as_started(w: &Wanted, f: Fits, plan: Plans) -> Result<Fits, Stop> {
     if w.whose == Whose::Chat || w.context.is_some() || f.grade() != WELL {
         return Ok(f);
     }
-    let start = given_by(&mut |n| plan(&f.name, n.or(Some(f.context))))?;
+    let start = given_by(&super::CONTEXTS, &mut |n| plan(&f.name, n.or(Some(f.context))))?;
     Ok(Fits { context: start.context.unwrap_or(f.context), pace: start.experts.or(f.pace), ..f })
 }
 

@@ -995,7 +995,7 @@ mod online {
         }
         if windows {
             keep_windows(&dir)?;
-            swap_files(&dir, &new)?;
+            swap_files(&dir, &new, Cut::No)?;
         } else {
             swap_unix(&dir, &new, Cut::No)?;
         }
@@ -1370,13 +1370,23 @@ mod online {
         Some(String::from_utf8_lossy(&out.stdout).lines().next()?.to_string())
     }
 
-    /// install.ps1's swap, file by file in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed):
-    /// each file of `stage` is put in place with the one it replaces renamed `NAME.old` first; where one fails, those done are undone. The GPU libraries and
-    /// NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next update).
-    pub fn swap_files(dir: &Path, stage: &Path) -> Result<(), String> {
+    /// install.ps1's swap in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed): the files of `stage` are written beside
+    /// those they replace first (`NAME.new`), which takes seconds, and then each is renamed into its place with the old one renamed `NAME.old`, which takes none: an update that is cut
+    /// off while it copies has changed nothing. glyd.exe is the last: until all else is there the old one answers, and updates again. Where a file cannot be moved those done are
+    /// undone. The GPU libraries and NOTICE-engine, where the new build has none, are removed, and the `.old` files are removed where they can be (a running glyd.exe's, at the next
+    /// update).
+    pub fn swap_files(dir: &Path, stage: &Path, cut: Cut) -> Result<(), String> {
         let mut names: Vec<String> =
             std::fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
+        names.sort_by_key(|n| (n == "glyd.exe", n.clone()));
+        let beside = |n: &str, what: &str| dir.join(format!("{n}.{what}"));
+        for n in &names {
+            let new = beside(n, "new");
+            if let Err(e) = std::fs::copy(stage.join(n), &new).and_then(|_| std::fs::OpenOptions::new().write(true).open(&new)?.sync_all()) {
+                names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
+                return Err(format!("could not write {}: {e}: the install is as it was", new.display()));
+            }
+        }
         let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
         let undo = |done: &[(PathBuf, Option<PathBuf>)]| {
             for (dest, old) in done.iter().rev() {
@@ -1385,9 +1395,13 @@ mod online {
                     let _ = std::fs::rename(o, dest);
                 }
             }
+            names.iter().for_each(|n| drop(std::fs::remove_file(beside(n, "new"))));
         };
-        for n in &names {
-            let (dest, old) = (dir.join(n), dir.join(format!("{n}.old")));
+        for (i, n) in names.iter().enumerate() {
+            if cut == Cut::Stop(i) {
+                return Err(format!("cut off before {n}"));
+            }
+            let (dest, old) = (dir.join(n), beside(n, "old"));
             let _ = std::fs::remove_file(&old);
             let moved = if dest.exists() {
                 if let Err(e) = std::fs::rename(&dest, &old) {
@@ -1398,12 +1412,12 @@ mod online {
             } else {
                 None
             };
-            if let Err(e) = std::fs::copy(stage.join(n), &dest) {
-                done.push((dest.clone(), moved));
+            let put = if cut == Cut::Fail(i) { Err(std::io::Error::other("a failure the test made")) } else { std::fs::rename(beside(n, "new"), &dest) };
+            done.push((dest.clone(), moved));
+            if let Err(e) = put {
                 undo(&done);
-                return Err(format!("could not write {}: {e}: the install is as it was", dest.display()));
+                return Err(format!("could not put {} in place: {e}: the install is as it was", dest.display()));
             }
-            done.push((dest, moved));
         }
         for f in ["NOTICE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
             if !names.iter().any(|n| n == f) {
@@ -2568,7 +2582,7 @@ mod tests {
             for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine"] {
                 std::fs::write(stage.join(f), "new").unwrap();
             }
-            swap_files(&dir, &stage).unwrap();
+            swap_files(&dir, &stage, Cut::No).unwrap();
             let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
             names.sort();
             assert_eq!(names, ["LICENSE-engine", "glyd-engine.exe", "glyd.exe", "keep.txt"]);
@@ -2576,8 +2590,40 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "mine");
             // (and a new build that has them puts them down)
             std::fs::write(stage.join("NOTICE-engine"), "new").unwrap();
-            swap_files(&dir, &stage).unwrap();
+            swap_files(&dir, &stage, Cut::No).unwrap();
             assert_eq!(std::fs::read_to_string(dir.join("NOTICE-engine")).unwrap(), "new");
+        }
+
+        /// Cut off before any of its files, the swap of Windows leaves a glyd.exe that is whole: the old one until all else is in place, so that it is the one that updates again. And one
+        /// that cannot put a file in place leaves what was there.
+        #[test]
+        fn a_windows_swap_that_is_cut_off_leaves_a_whole_glyd() {
+            let has = |dir: &Path| {
+                let mut all: Vec<(String, String)> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap()))
+                    .collect();
+                all.sort();
+                all
+            };
+            let new = ["LICENSE-engine", "glyd-engine.exe", "glyd-tray.exe", "glyd.exe"];
+            for cut in (0..4).flat_map(|i| [Cut::Stop(i), Cut::Fail(i)]) {
+                let t = Tmp::new("cut");
+                let (dir, stage) = (t.0.join("Glyd"), t.0.join("new"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::create_dir_all(&stage).unwrap();
+                ["LICENSE-engine", "glyd-engine.exe", "glyd.exe"].iter().for_each(|f| std::fs::write(dir.join(f), "old").unwrap());
+                new.iter().for_each(|f| std::fs::write(stage.join(f), "new").unwrap());
+                let before = has(&dir);
+                swap_files(&dir, &stage, cut).unwrap_err();
+                assert_eq!(std::fs::read_to_string(dir.join("glyd.exe")).unwrap(), "old", "{cut:?}");
+                if matches!(cut, Cut::Fail(_)) {
+                    assert_eq!(has(&dir), before, "{cut:?}");
+                }
+                swap_files(&dir, &stage, Cut::No).unwrap();
+                assert_eq!(has(&dir), new.map(|f| (f.to_string(), "new".to_string())), "{cut:?}");
+            }
         }
 
         #[test]

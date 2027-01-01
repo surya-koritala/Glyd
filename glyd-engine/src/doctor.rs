@@ -1661,7 +1661,7 @@ mod tests {
         f.arch = "riscv64".into();
         case("another architecture", f, "machine", Status::Fail);
         let mut f = healthy();
-        f.ram = Some((8 << 30, 5 << 30));
+        f.ram = Some((8 << 30, 3 << 30));
         case("little memory", f, "ram", Status::Note);
         let mut f = healthy();
         f.cache.free = Some(2 << 30);

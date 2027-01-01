@@ -69,13 +69,13 @@ fn a_dense_model_larger_than_the_gpu_keeps_its_last_layers_in_the_computers_memo
     // a computer whose memory does not hold the layers beside the server's own and the margin: refused, with the figures
     let small = dir.parent().unwrap().join("small.json");
     let gpu = r#"{"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16, "free_gib": 15.2}"#;
-    std::fs::write(&small, format!(r#"{{"name": "small", "gpus": [{gpu}], "ram_free_gib": 7, "ram_total_gib": 8}}"#)).unwrap();
+    std::fs::write(&small, format!(r#"{{"name": "small", "gpus": [{gpu}], "ram_free_gib": 4, "ram_total_gib": 8}}"#)).unwrap();
     let r = fit(&format!("{model}:wren"), small.to_str().unwrap()).refusal.expect("refused");
     assert_eq!(
         r.what,
         "Qwen3.8-27B at the wren level takes about 16.6 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.2 GiB \
-             free; with its last 9 layers' matrices in the computer's memory it needs 8.9 GiB of the computer's memory (1.8 GiB of them, 1.1 GiB the \
-             server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 7.0 GiB free"
+             free; with its last 9 layers' matrices in the computer's memory it needs 4.9 GiB of the computer's memory (1.8 GiB of them, 1.1 GiB the \
+             server's own besides them and 2.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 4.0 GiB free"
     );
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }

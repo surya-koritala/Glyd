@@ -1,0 +1,1 @@
+- A project with long instructions (`AGENTS.md`, `CLAUDE.md`) gets a longer chat by itself, where this computer has the memory for it: `glyd code` says so in a line ("This project's instructions are long, so this chat uses 131,072 tokens"), and so does the chat length on the settings screen. A chat length that you chose stays as you chose it.

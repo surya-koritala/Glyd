@@ -55,8 +55,8 @@ serve. An image for AMD's ROCm comes when the engine runs on AMD cards.
 
 ## Memory in a pod
 
-The server reads the pod's memory limit as the computer's memory, and by default keeps 6 GiB of it (or a tenth, at most 16 GiB) for the system, which in a
-pod lives outside the limit. The chart gives `--host-margin 1` where the pod has a memory limit, so the limit goes to the model and the server's own
+The server reads the pod's memory limit as the computer's memory, and by default keeps a quarter of it up to 6 GiB (or a tenth where that is more, at most 16
+GiB) for the system, which in a pod lives outside the limit. The chart gives `--host-margin 1` where the pod has a memory limit, so the limit goes to the model and the server's own
 memory; with no limit the server sees the node's memory and keeps its own default. A pod's limit must still hold what `glyd fit` says the model needs
 in the computer's memory: a model refused for memory says so in its log, with what it needs.
 

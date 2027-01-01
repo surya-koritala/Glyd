@@ -1,0 +1,1 @@
+- Glyd Code opens with whatever stands in your settings: one that the model can't run with, such as a chat template whose file is gone, is left out, and `glyd code` says which one and why. On the settings screen it stands as you saved it, with the reason. Before, Glyd Code didn't start any more.

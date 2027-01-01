@@ -2488,7 +2488,7 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   before, or of a start that several share (a system prompt), are never lost so: a step that needs their place waits for the copy
   (`a_block_that_leaves_says_whether_its_conversation_came_back`). A sleep and a conversation saved to a file (below) copy what they are asked to.
 - `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
-  set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
+  set, and never more than the computer has free after the experts' memory less what is kept for the system (`--host-margin`); 0 turns it off. The store never holds more than that.
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.

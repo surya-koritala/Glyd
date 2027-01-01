@@ -1969,9 +1969,12 @@ pub fn dynamic_room_for(free: u64, users: usize, ctx: usize) -> u64 {
 /// The context the lossy paths take where none is asked, if it fits, and the least a plan takes.
 pub const LOSSY_CTX: usize = 32768;
 pub const LOSSY_MIN_CTX: usize = 4096;
-/// The least of the computer's memory kept for the system besides what a plan holds in it (`margin_of`: more on a larger machine, or what
+/// The computer's memory kept for the system besides what a plan holds in it, on a machine of 24 to 60 GiB (`margin_of`: more on a larger one, less on a smaller one, or what
 /// `--host-margin` says).
 pub const HOST_MARGIN: u64 = 6 << 30;
+/// The most of a small machine's memory that is kept for the system, one part in so many: on one of 8 GiB the 6 left nothing for a model of 200 MB, where a Mac's own limit for what its
+/// GPU holds (`recommendedMaxWorkingSetSize`, which llama.cpp and Ollama plan by) leaves the system a third of it or less, and llama.cpp keeps 1 GiB of any.
+pub const HOST_MARGIN_PART: u64 = 4;
 /// The share of the computer's memory in all kept for the system where that is more than `HOST_MARGIN`: a tenth.
 pub const HOST_MARGIN_SHARE: f64 = 0.10;
 /// The most kept for the system by the machine's size: a tenth of a large machine's memory is more than a system and its other programs are known
@@ -2005,11 +2008,14 @@ pub fn total_of_free(ram_free: u64) -> u64 {
     (ram_free / 7).saturating_mul(8)
 }
 
-/// The margin kept for the system on a machine of `total` bytes of memory (None: it does not say): what `asked` says (`--host-margin`), else the
-/// larger of `HOST_MARGIN` and `HOST_MARGIN_SHARE` of the memory in all, at most `HOST_MARGIN_MOST`. A machine that runs other things is given a larger one by its owner: the
-/// planner reads the memory free at one moment and keeps nothing for what another program takes later.
+/// The margin kept for the system on a machine of `total` bytes of memory (None: it does not say): what `asked` says (`--host-margin`), else `HOST_MARGIN`, on a small machine a
+/// part of its memory (`HOST_MARGIN_PART`), and `HOST_MARGIN_SHARE` of it where that is more, at most `HOST_MARGIN_MOST`. A machine that runs other things is given a larger one by
+/// its owner: the planner reads the memory free at one moment and keeps nothing for what another program takes later.
 pub fn margin_of(total: Option<u64>, asked: Option<u64>) -> u64 {
-    asked.unwrap_or_else(|| HOST_MARGIN.max((total.unwrap_or(0) as f64 * HOST_MARGIN_SHARE) as u64).min(HOST_MARGIN_MOST))
+    asked.unwrap_or_else(|| {
+        let least = total.map_or(HOST_MARGIN, |t| HOST_MARGIN.min(t / HOST_MARGIN_PART));
+        least.max((total.unwrap_or(0) as f64 * HOST_MARGIN_SHARE) as u64).min(HOST_MARGIN_MOST)
+    })
 }
 
 /// The process's margin (`margin_init`: this computer's), 0 where none is set yet.
@@ -2050,11 +2056,12 @@ pub fn host_keep(experts: u64) -> u64 {
 /// `host_keep`'s need in words, for a refusal: the sum, its three parts, and the flag that sets the margin.
 pub fn host_need_words(experts: u64) -> String {
     format!(
-        "{} of the computer's memory ({} of experts, {} the server's own besides them and {} kept for the system, which --host-margin GIB sets)",
+        "{} of the computer's memory ({} of experts, {} the server's own besides them and {} kept for the system, which {} sets)",
         crate::ui::gib(experts + host_keep(experts)),
         crate::ui::gib(experts),
         crate::ui::gib(host_own(experts)),
-        crate::ui::gib(host_margin())
+        crate::ui::gib(host_margin()),
+        margin_way()
     )
 }
 
@@ -2154,13 +2161,14 @@ impl CpuFit {
             d => format!(" (and {} more while its packs are decoded, as it loads)", crate::ui::gib(d)),
         };
         format!(
-            "{} of weights{decoding} and {} of keys and values for {} tokens{} in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            "{} of weights{decoding} and {} of keys and values for {} tokens{} in the computer's memory, {} the server's own besides, {} kept for the system ({} sets it)",
             crate::ui::gib(self.weights),
             crate::ui::gib(self.kv),
             self.context,
             if self.users > 1 { format!(" for each of {} users", self.users) } else { String::new() },
             crate::ui::gib(self.own),
-            crate::ui::gib(self.margin)
+            crate::ui::gib(self.margin),
+            margin_way()
         )
     }
 }
@@ -2198,19 +2206,34 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, held
 /// The shortest context `cpu_fit_at` tries by itself where none is asked for.
 const LEAST_HOST_CTX: usize = 2048;
 
+/// How the person changes `flag` to `value`: with the flag, or where nobody gives this process one (`service::by_settings`) in the settings file.
+fn way_of(flag: &str, value: &str, settings: bool) -> String {
+    if settings {
+        format!("glyd config set {} {value}", flag.replace('-', "_"))
+    } else {
+        format!("--{flag} {value}")
+    }
+}
+
+/// How the person says what is kept for the system.
+fn margin_way() -> String {
+    way_of("host-margin", "GIB", crate::service::by_settings())
+}
+
 /// What helps where a plan in the computer's memory does not fit, for the context asked (`asked`; none: every one down to `LEAST_HOST_CTX` was tried) and the
-/// users: only what is less than was asked.
-fn host_advice(asked: Option<usize>, users: usize) -> String {
-    let fewer = (users > 1).then(|| format!(", fewer users (--users {})", users / 2));
-    let less = asked.filter(|&c| c > LEAST_HOST_CTX).map(|_| format!(", less context (--context {LEAST_HOST_CTX})"));
-    format!("a smaller model, more memory{}{}", fewer.unwrap_or_default(), less.unwrap_or_default())
+/// users: only what is less than was asked. `served`: a service starts the model's server, and nobody gives that one a flag.
+fn host_advice(asked: Option<usize>, users: usize, served: bool) -> String {
+    let way = |flag: &str, value: &str| way_of(flag, value, served);
+    let fewer = (users > 1).then(|| format!(", fewer users ({})", way("users", &(users / 2).to_string())));
+    let less = asked.filter(|&c| c > LEAST_HOST_CTX).map(|_| format!(", less context ({})", way("context", &LEAST_HOST_CTX.to_string())));
+    format!("a smaller model, more memory{}{}; {} keeps less for the system", fewer.unwrap_or_default(), less.unwrap_or_default(), way("host-margin", "GIB"))
 }
 
 /// The refusal of `name` whose CPU plan does not fit (`cpu_fit_at`'s `why`, for the context asked and the users): `run`'s, `serve`'s and `fit`'s words.
 pub fn cpu_refusal(name: &str, why: &str, asked: Option<usize>, users: usize) -> crate::ui::Refusal {
     crate::ui::Refusal::unsupported(
         format!("{name} does not fit this computer's memory: {why}"),
-        format!("What helps: {}; --host-margin GIB keeps less for the system", host_advice(asked, users)),
+        format!("What helps: {}", host_advice(asked, users, crate::service::by_settings())),
     )
 }
 
@@ -2276,7 +2299,7 @@ fn host_plan(sh: &Shape, m: &Machine, ask: Ask, metal: Option<&crate::runtime::m
     };
     let mut notes = vec![note];
     if chosen.is_none() {
-        notes.push(format!("nothing fits this computer's memory; what helps: {}", host_advice(ask.context, ask.users)));
+        notes.push(format!("nothing fits this computer's memory; what helps: {}", host_advice(ask.context, ask.users, crate::service::by_settings())));
     }
     Plan { backend, chosen, options, notes }
 }
@@ -8949,11 +8972,12 @@ pub mod sizing {
         if let Some(h) = host.filter(|&h| all + super::host_keep(all) > h) {
             return Err(format!(
                 "with its last {k} layers' matrices in the computer's memory it needs {} of the computer's memory ({} of them, {} the server's own besides \
-                 them and {} kept for the system, which --host-margin GIB sets), and this computer has {} free",
+                 them and {} kept for the system, which {} sets), and this computer has {} free",
                 gib(all + super::host_keep(all)),
                 gib(all),
                 gib(super::host_own(all)),
                 gib(super::host_margin()),
+                super::margin_way(),
                 gib(h)
             ));
         }
@@ -12477,6 +12501,7 @@ mod tests {
     /// matrices are with the stage that holds them (`sizing::Ends`).
     /// Written anew 2026-12-31 for three served plans on the RTX 4080 SUPER that had one sequence as a run holds it, which a server's pools did not hold (`SeqRoom::copies`): Qwen3.5-9B's at penguin has the
     /// copies of its states that fit, at the same context; GLM-5.3-Flash's at penguin and hummingbird hold three of the four users.
+    /// Written anew 2027-01-01 for the machine of 16 GiB (the L4's), whose system keeps 4 GiB and not 6 (`HOST_MARGIN_PART`).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

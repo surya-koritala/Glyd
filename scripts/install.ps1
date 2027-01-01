@@ -72,7 +72,7 @@ function Uninstall-Glyd {
     }
     foreach ($f in $ours) {
         # (and the file a running program was moved aside to: `.old`)
-        foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old")) {
+        foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old"), (Join-Path $Home_ "$f.new")) {
             if (-not (Test-Path -LiteralPath $p)) { continue }
             try { Remove-Item -Force -LiteralPath $p; $gone += $p }
             catch { $stuck += $p }
@@ -146,12 +146,14 @@ else {
         New-Item -ItemType Directory -Force $Home_ | Out-Null
         # (a release before the engine took its kernels in holds the GPU library DLLs too; a later one, none)
         # (glyd-tray.exe: the icon that glyd tray shows, from 0.42.0)
-        $files = @('glyd.exe') + @('glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
+        $files = @('glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) }) + @('glyd.exe')
+        # (all of them beside the old ones first, which takes seconds: an install over another that is cut off meanwhile has changed nothing)
+        foreach ($f in $files) { Copy-Item -Force -LiteralPath (Join-Path $src $f) (Join-Path $Home_ "$f.new") }
         foreach ($f in $files) {
             # (a running glyd.exe cannot be overwritten: move it aside first)
             $dest = Join-Path $Home_ $f
             if (Test-Path -LiteralPath $dest) { Move-Item -Force -LiteralPath $dest "$dest.old" }
-            Copy-Item -Force -LiteralPath (Join-Path $src $f) $dest
+            Move-Item -Force -LiteralPath "$dest.new" $dest
             Remove-Item -Force -ErrorAction SilentlyContinue "$dest.old"
         }
         foreach ($f in 'glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
@@ -161,6 +163,10 @@ else {
         else { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ 'NOTICE-engine') }
         # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
         Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
+        # (and what an update that was cut off left beside them: a file that runs stays until the next time)
+        foreach ($f in $files + @('glyd-engine.exe', 'LICENSE-engine', 'NOTICE-engine')) {
+            foreach ($p in 'old', 'new') { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ "$f.$p") }
+        }
         Step "glyd $GlydVersion is installed in $Home_"
         # This GPU's kernels, checked by the program against the sha256 it was built with (a computer with no NVIDIA GPU: none, and it says so)
         if ($Name -like 'glyd-core-*') {

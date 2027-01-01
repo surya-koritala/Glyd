@@ -107,30 +107,9 @@ pub fn fmt_time(s: f64) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// How many columns the terminal of the standard error has: 80 where it does not say.
 fn columns() -> usize {
-    #[repr(C)]
-    #[derive(Default)]
-    struct WinSize {
-        rows: u16,
-        cols: u16,
-        x: u16,
-        y: u16,
-    }
-    extern "C" {
-        fn ioctl(fd: i32, req: u64, ...) -> i32;
-    }
-    let mut w = WinSize::default();
-    // SAFETY: TIOCGWINSZ (0x5413) on stderr's descriptor with a winsize struct to fill.
-    if unsafe { ioctl(2, 0x5413, &mut w as *mut WinSize) } == 0 && w.cols > 0 {
-        return w.cols as usize;
-    }
-    std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(80)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn columns() -> usize {
-    std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(80)
+    crate::os::columns().or_else(|| std::env::var("COLUMNS").ok()?.parse().ok()).filter(|n| *n > 0).unwrap_or(80)
 }
 
 /// `text` for the terminal of the standard error, each of its lines broken between words where it is longer than the terminal is wide: a terminal breaks it anywhere, in the middle of

@@ -95,6 +95,14 @@ impl Launcher for ByWho {
         self.agent.says(spec, room)
     }
 
+    fn needs(&self, tokens: usize) {
+        self.agent.needs(tokens)
+    }
+
+    fn least(&self) -> usize {
+        self.agent.least()
+    }
+
     fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
         self.plain.files(spec)
     }
@@ -152,6 +160,24 @@ impl Server {
             // (looked at once: what it has is what an agent would be given)
             (Some(_), Some(_)) => self.pool.is_the_agents(&spec.arg),
             _ => {}
+        }
+    }
+
+    /// A window's project has instructions that need a chat of `tokens`: `spec`'s model is loaded with one from now on, where the person chose no length. One that is loaded already with
+    /// a shorter chat, and answers nobody, is let go of where there is room for a longer one: the request that follows loads it again.
+    pub(super) fn longer_for_a_project(&self, spec: &Spec, tokens: usize) {
+        if context_of(spec).is_some() {
+            return;
+        }
+        self.pool.launcher.needs(tokens);
+        if !self.pool.is_loaded(&spec.arg) {
+            return;
+        }
+        let has = self.info_of(&spec.arg).and_then(|i| i["limits"]["context_tokens"].as_u64()).map(|n| n as usize);
+        if let Some((has, gets)) = has.filter(|has| *has < tokens).zip(self.context_for_an_agent(spec)).filter(|(has, gets)| gets > has) {
+            if self.pool.unload(Some(&spec.arg)) > 0 {
+                eprintln!("glyd service: {} is loaded again with a context of {gets} tokens in place of {has}, for a project's long instructions", spec.name);
+            }
         }
     }
 
