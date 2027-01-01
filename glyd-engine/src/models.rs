@@ -219,6 +219,10 @@ impl Manifest {
     /// The manifest this program has: the file `$GLYD_MODELS` names; else the later of the program's own and the one `glyd names update` fetched (`<cache>/models.json`), so a new release's
     /// manifest is not hidden by an old fetched one. A file that is not a manifest is said and left.
     pub fn load() -> Manifest {
+        // (the fit calculator runs in a browser's page, where the standard library has no clock and stops a program that asks for one: the manifest's own marks there)
+        if cfg!(target_arch = "wasm32") {
+            return Manifest::read();
+        }
         Manifest::read().aged(&today())
     }
 

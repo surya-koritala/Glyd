@@ -801,7 +801,7 @@ jobs:
           key: corpus-${{ hashFiles('scripts/download_corpus.sh') }}
       - run: bash scripts/download_corpus.sh
       # (glyd-gpu's Rust crate here too: seconds of its own, not worth a runner of the four)
-      - run: cargo test --profile ci --all-targets -p glyd -p glyd-store -p glyd-gpu -p glyd-tray
+      - run: cargo test --profile ci --no-fail-fast --all-targets -p glyd -p glyd-store -p glyd-gpu -p glyd-tray
       - run: cargo test --profile ci -p glyd --test regression_floors -- --nocapture
       - name: C ABI
         run: |
@@ -913,7 +913,7 @@ jobs:
         run: |
           # (unquoted: each word a word of its own)
           # shellcheck disable=SC2086
-          cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS" $AFTER_MERGE_PROGRAMS_SKIP
+          cargo test --profile ci --no-fail-fast -p glyd-engine --bins --test '*' -- --test-threads="$THREADS" $AFTER_MERGE_PROGRAMS_SKIP
           cargo test --profile ci -p glyd-engine --doc
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
