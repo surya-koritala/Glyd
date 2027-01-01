@@ -12,7 +12,7 @@ have=$("$bun" --version 2> /dev/null || true)
 mkdir -p "$work"
 
 archive=$work/source-$COMMIT.tar.gz
-[ -f "$archive" ] || { curl -fsSL --retry 3 -o "$archive.part" "https://codeload.github.com/anomalyco/opencode/tar.gz/$COMMIT" && mv "$archive.part" "$archive"; }
+[ -f "$archive" ] || { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$archive.part" "https://codeload.github.com/anomalyco/opencode/tar.gz/$COMMIT" && mv "$archive.part" "$archive"; }
 got=$(gzip -dc "$archive" | sum)
 [ "$got" = "$SOURCE" ] || { rm -f "$archive"; stop "the source of OpenCode $TAG has the sha256 $got, not $SOURCE"; }
 

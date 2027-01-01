@@ -59,7 +59,7 @@ cp "$root/LICENSE" "$out/LICENSE" # (Glyd's: the patches and files of this folde
 cp "$root/NOTICE" "$out/NOTICE"   # (Glyd's credits, which name OpenCode)
 cp "$src/LICENSE" "$out/LICENSE-OpenCode"
 licence=$work/bun-licence-$BUN.md
-[ -f "$licence" ] || { curl -fsSL --retry 3 -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
+[ -f "$licence" ] || { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$licence.part" "https://raw.githubusercontent.com/oven-sh/bun/bun-v$BUN/LICENSE.md" && mv "$licence.part" "$licence"; }
 [ "$(sum < "$licence")" = "$BUN_LICENCE_SUM" ] || { rm -f "$licence"; stop "the licence of Bun $BUN is another than the one read"; }
 BUN_LICENCE=$licence "$bun" "$here/licences.ts" "$src" "$dist/inputs.json" "$out/LICENSES.txt" "$work/colours/licences.json" "$work/page/licences.json"
 if [ "$target" = windows-x64 ]; then
