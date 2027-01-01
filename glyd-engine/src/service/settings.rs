@@ -1991,7 +1991,9 @@ mod tests {
         let (addr, _sv) = live_with(&Fakes::new(), None, None, true, models);
         let shown = ask(addr, json!({"do": "show", "model": "a/x"})).1;
         let r = row(&shown, "answers", "chat_template");
-        assert!(r["text"].as_str().unwrap().contains("It isn't in use right now: ") && r["value"] == "/nor/this.jinja", "{r}");
+        assert!(r["text"].as_str().unwrap().contains("It isn't in use right now: "), "{r}");
+        // (on Windows with the disk before it)
+        assert!(r["value"].as_str().unwrap().ends_with("/nor/this.jinja"), "{r}");
         assert_eq!(ask(addr, json!({"do": "save", "model": "a/x", "part": "answers", "key": "top_p", "value": "0.8"})).0, 200);
         let (code, why) = ask(addr, json!({"do": "save", "model": "a/x", "part": "answers", "key": "chat_template", "value": "/a/third.jinja"}));
         assert!(code != 200 && kept.text().contains("/nor/this.jinja"), "{why}");

@@ -492,7 +492,7 @@ mod tests {
         let of = |n: &str| looks.iter().find(|l| l.tool.name == n).unwrap().json();
         let q = of("qwen-code");
         assert_eq!((&q["here"], &q["stands"], &q["model"], &q["change"]), (&json!(true), &json!("connected"), &json!("org/m"), &json!([])));
-        assert!(q["at"].as_str().unwrap().ends_with("qwen") && q["file"].as_str().unwrap().starts_with('~'), "{q}");
+        assert!(q["at"].as_str().unwrap().trim_end_matches(".exe").ends_with("qwen") && q["file"].as_str().unwrap().starts_with('~'), "{q}");
         let c = of("continue");
         assert_eq!(c["stands"], "update");
         assert_eq!(c["change"].as_array().unwrap().iter().filter(|l| l.as_str().unwrap().contains("apiBase")).count(), 4, "{c}");

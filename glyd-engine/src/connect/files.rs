@@ -401,7 +401,8 @@ pub fn write(p: &Plan, tool: &str, state: &Path) -> std::io::Result<Option<PathB
         }
     };
     replace(&path, &p.text)?;
-    note(tool, state, Some(&Done { file: path, wrote: sum(p.text.as_bytes()), before: before.clone() }))?;
+    // (named as it is found again: a file that was not there has its whole name, a link's end and Windows' own form of a path, only now)
+    note(tool, state, Some(&Done { file: real(&path), wrote: sum(p.text.as_bytes()), before: before.clone() }))?;
     Ok(match before {
         Before::Copy(p, _) => Some(p),
         _ => None,
@@ -647,6 +648,23 @@ mod tests {
             assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing else is left there");
             assert!(back("qwen-code", &home, &state).is_err());
         }
+    }
+
+    /// A file that was not there goes again in a home behind a link too, where its name before it is there is not its name after.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_known_again_behind_a_link() {
+        let d = Dir::new();
+        let (home, state) = (d.0.join("home"), d.0.join("state"));
+        std::fs::create_dir_all(d.0.join("disk")).unwrap();
+        std::os::unix::fs::symlink(d.0.join("disk"), &home).unwrap();
+        for f in [found(), Found { model: "a/b".into(), ..found() }] {
+            write(&plan("qwen-code", &f, false, &home).unwrap(), "qwen-code", &state).unwrap();
+        }
+        let b = back("qwen-code", &home, &state).unwrap();
+        assert!(b.whole && b.new.is_none(), "{b:?}");
+        take_back(&b, "qwen-code", &state).unwrap();
+        assert_eq!(std::fs::read_dir(path_of("qwen-code", &home).unwrap().parent().unwrap()).unwrap().count(), 0, "nothing of it is left there");
     }
 
     /// A file that was not there goes again. One that the person has written in since keeps what they wrote, and a copy of it is made.
