@@ -1,10 +1,89 @@
-On the page a question goes with no guess of a model: a new chat waits for the settings and the providers too, and not for the models and the agents alone. What is taken where the settings name no model is one of Glyd's own; another provider's is used where the person picked it in this chat, or their own settings name it. (OpenCode's page takes the last one picked in this browser, else the first of the first provider, which a project can bring.) Where one of the lists does not come, the line says which.
+On the page a question goes with no guess of a model, and a question that is held never goes away without a word. A new chat waits for the settings and the providers too, and not for the models and the agents alone. What is taken where the settings name no model is one of Glyd's own; another provider's is used where the person picked it in this chat, or their own settings name it. (OpenCode's page takes the last one picked in this browser, else the first of the first provider, which a project can bring.)
+Where the question waits: for the folder of the chat too, and for the part of the page that sends, which is loaded after the page. (OpenCode's page puts a question aside for that part, and drops it without a word where the folder gets its name, or another spelling of it, in the meantime.) The line that says so stays as long as the question waits, and its words for a screen reader go with it. Where something does not come, or the person goes on to something else, the line says that the question was not sent, and why.
 
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/queue/split.rs b/packages/desktop/apps/desktop/src/session/inbox/queue/split.rs
+index 0c55258..8404a27 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/queue/split.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/queue/split.rs
+@@ -198,6 +198,40 @@ pub(crate) fn ready_module(s: &App) -> Option<InboxModule> {
+     (st.phase == LoadPhase::Initialized).then(|| st.slot.value().copied()).flatten()
+ }
+ 
++/// (Glyd) Whether the part of the page that sends is there.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Sender {
++    Ready,
++    Coming,
++    /// Its version is another one than the page's: only loading the page again helps, and the send says so.
++    #[cfg_attr(not(all(target_arch = "wasm32", rune_wasm_split)), allow(dead_code))]
++    Stale,
++}
++
++/// (Glyd) Whether the part of the page that sends is there, and asks for it where it is not: again too where it did not come.
++pub(crate) fn sender(s: &mut App, tx: &mut Tx) -> Sender {
++    #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
++    {
++        let _ = (s, tx);
++        Sender::Ready
++    }
++    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
++    {
++        if ready_module(s).is_some() {
++            return Sender::Ready;
++        }
++        if lazy::is_stale(s) {
++            return Sender::Stale;
++        }
++        let now = *s.clock;
++        let rests = s.kernel.slots.try_untracked(&INBOX_SPLIT).is_some_and(|st| matches!(st.lazy.retry, lazy::RetryState::Cooldown { until } if now < until));
++        if !rests {
++            lazy::request_load(s, true, false, Some(tx));
++        }
++        Sender::Coming
++    }
++}
++
+ /// Attaches the window waker to the split loader (initializing eagerly on native/unsplit web).
+ pub(super) fn set_waker(s: &mut App, waker: Waker) {
+     #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
+@@ -758,13 +792,14 @@ pub(crate) mod lazy {
+                     }
+                 });
+             }
+-            PendingAction::ReplayStart(r) => if let Some(guard) = r.guard
+-                && r.origin.matches_foreground(s)
+-                && composer_fingerprint(s) == guard.draft_fp
+-                && start_target_fingerprint(s) == guard.target_fp
+-                && matches!(Tracked::untracked(&s.route), Route::Draft(_))
+-            {
+-                s.submit(false, tx);
++            PendingAction::ReplayStart(r) => if let Some(guard) = r.guard {
++                let here = matches!(Tracked::untracked(&s.route), Route::Draft(_));
++                if here && r.origin.matches_foreground(s) && composer_fingerprint(s) == guard.draft_fp && start_target_fingerprint(s) == guard.target_fp {
++                    s.submit(false, tx);
++                } else {
++                    // (Glyd: never dropped without a word)
++                    crate::submit::let_go(s, here);
++                }
+                 ran = true;
+             },
+             PendingAction::SendFailed(f) => {
 diff --git a/packages/desktop/apps/desktop/src/session/inbox/send.rs b/packages/desktop/apps/desktop/src/session/inbox/send.rs
-index 0fa14a4..6b87c08 100644
+index 0fa14a4..d472d5a 100644
 --- a/packages/desktop/apps/desktop/src/session/inbox/send.rs
 +++ b/packages/desktop/apps/desktop/src/session/inbox/send.rs
-@@ -304,11 +304,11 @@ impl App {
+@@ -194,6 +194,10 @@ impl App {
+         rune::marks::mark("send.submit");
+         self.record_sent(|s| s.send_prompt(mode, origin, tx));
+         rune::marks::mark("send.handled");
++        // (Glyd: a question that went is not held any more, whichever way it went)
++        if typed && self.composer.text.is_empty() {
++            crate::submit::sent(self, tx);
++        }
+         // A narrow window lets go of the composer once it sends (`submit.ts:436`).
+         if self.narrow() && typed && self.composer.text.is_empty() {
+             self.composer.focused = false;
+@@ -304,11 +308,11 @@ impl App {
          // session starts.
          if command.is_none() && matches!(*self.source, Source::Live { .. }) && self.fixture_run.stage.is_none() {
              if matches!(*self.route, Route::Draft(_)) && !self.draft_dir().is_empty() {
@@ -19,11 +98,136 @@ index 0fa14a4..6b87c08 100644
                  match self.picker_reads().draft_choices(self.draft_dir()) {
                      DraftChoices::Ready => {}
                      DraftChoices::Loading if clear_draft => return self.hold_for_catalog(mode, tx),
+@@ -321,8 +325,13 @@ impl App {
+             }
+             let resolved = self.picked_choice().1.unwrap_or_else(|| self.selection().model);
+             let loaded = self.composer_ext.pickers.models_loaded();
+-            // (Glyd: in the page's first moments the draft has no folder yet, or a folder and no model: the question waits for them)
+-            if resolved.id.is_empty() && clear_draft && matches!(*self.route, Route::Draft(_)) {
++            // (Glyd: in the page's first moments the draft has no folder yet, or a folder and no model: the question waits for them, whatever the lists of another folder say)
++            if (resolved.id.is_empty() || self.draft_dir().is_empty()) && clear_draft && matches!(*self.route, Route::Draft(_)) {
++                return self.hold_for_catalog(mode, tx);
++            }
++            // (Glyd: the part of the page that sends comes after the page, and a question waits for it as for the rest: one that was put aside for it was dropped
++            // without a word where the folder got its name in the meantime)
++            if clear_draft && matches!(*self.route, Route::Draft(_)) && crate::queue::split::sender(self, tx) == crate::queue::split::Sender::Coming {
+                 return self.hold_for_catalog(mode, tx);
+             }
+             if resolved.id.is_empty() || (loaded && !self.composer_ext.pickers.is_model_available(&resolved)) {
 diff --git a/packages/desktop/apps/desktop/src/session/inbox/submit.rs b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
-index 7c6308c..bbc0d7a 100644
+index 7c6308c..78fd5c1 100644
 --- a/packages/desktop/apps/desktop/src/session/inbox/submit.rs
 +++ b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
-@@ -208,7 +208,15 @@ fn has_model(s: &App) -> bool {
+@@ -32,7 +32,8 @@ impl ComposerStamp {
+         let mut ah = DefaultHasher::new();
+         attach.files.len().hash(&mut ah);
+         for file in &attach.files {
+-            (&file.name, &file.mime, &file.media, file.bytes.len(), file.bytes.as_ptr()).hash(&mut ah);
++            // (Glyd: not its bytes: they leave this place by themselves once they are uploaded)
++            (&file.name, &file.mime).hash(&mut ah);
+         }
+         attach.paths.len().hash(&mut ah);
+         for path in &attach.paths {
+@@ -42,8 +43,8 @@ impl ComposerStamp {
+ 
+         let mut qh = DefaultHasher::new();
+         if let Some(quotes) = s.kernel.slots.try_untracked(&crate::quote::QUOTE) {
++            // (Glyd: none is the same as no place for them yet: that is made by itself while a question waits)
+             let snapshot = quotes.quotes();
+-            snapshot.len().hash(&mut qh);
+             for (item, comment) in quotes.items.iter().zip(&snapshot) {
+                 item.key.hash(&mut qh);
+                 comment.json().hash(&mut qh);
+@@ -86,6 +87,10 @@ pub struct Submit {
+     seq: Seq,
+     /// Bits of the logical-clock deadline currently armed under [`INBOX_SUBMIT_WAKE_KEY`].
+     wake_due: Cell<Option<u64>>,
++    /// (Glyd) The line that says that the question waits, or why it was not sent: it stays until that is over.
++    line: Option<u64>,
++    /// (Glyd) Until when a question waits that is held once more, for the next thing that it needs.
++    until: Option<f64>,
+ }
+ 
+ fn cancel_wake(s: &App, tx: &mut Tx) {
+@@ -107,12 +112,52 @@ fn sync_wake(s: &App, tx: &mut Tx) {
+         cancel_wake(s, tx);
+         return;
+     }
+-    let (bits, clock) = (deadline.to_bits(), tx.clock());
+-    if submit.wake_due.get() == Some(bits) && clock.is_finite() && clock < deadline {
++    let clock = tx.clock();
++    // (Glyd: what a question waits for is looked at four times a second too, so that nothing that came between two looks is missed)
++    if submit.wake_due.get().is_some_and(|bits| clock.is_finite() && clock < f64::from_bits(bits)) {
+         return;
+     }
+-    submit.wake_due.set(Some(bits));
+-    tx.wake_at_key(INBOX_SUBMIT_WAKE_KEY, deadline);
++    let next = if clock.is_finite() { deadline.min(clock + 0.25) } else { deadline };
++    submit.wake_due.set(Some(next.to_bits()));
++    tx.wake_at_key(INBOX_SUBMIT_WAKE_KEY, next);
++}
++
++/// (Glyd) The line about the held question goes, and with it what a screen reader has of it: an announcement of nothing would leave the words there.
++fn line_ends(s: &mut App) {
++    if let Some(id) = s.queue.submit.line.take() {
++        crate::status_toast::dismiss_id(s, id);
++        crate::status_toast::ToastHost::announce(s, "\u{200B}".to_owned(), rune::LiveRegion::Polite);
++    }
++}
++
++/// (Glyd) Says that the question was not sent, and why, until it is sent or the line is closed.
++pub(crate) fn not_sent(s: &mut App, why: String) {
++    line_ends(s);
++    let line = crate::status_toast::Entry::new(opencode_i18n::t!("rune.send.failed"), Some(why), true);
++    let id = crate::status_toast::show(s, line, None);
++    crate::status_toast::ToastHost::announce_urgent(s);
++    s.queue.submit.line = Some(id);
++}
++
++/// (Glyd) The question went: nothing of it is held any more.
++pub(crate) fn sent(s: &mut App, tx: &mut Tx) {
++    if rune::Tracked::untracked(&s.queue.submit).state != State::Idle {
++        s.queue.submit.step(Event::Cancel);
++    }
++    cancel_wake(s, tx);
++    line_ends(s);
++}
++
++/// (Glyd) A held question is let go because the person went on to something else, in its own chat (`here`) or in another: never without a word, as long as it
++/// still stands somewhere.
++pub(crate) fn let_go(s: &mut App, here: bool) {
++    s.queue.submit.step(Event::Cancel);
++    let empty = rune::Tracked::untracked(&s.composer).text.trim().is_empty();
++    match here {
++        true if empty => line_ends(s),
++        true => not_sent(s, "It changed while it waited. It's still in the box: send it again when it's ready.".to_owned()),
++        false => not_sent(s, "You left its chat while it waited. It's still in the box there.".to_owned()),
++    }
+ }
+ 
+ pub enum Event<'a> {
+@@ -169,12 +214,17 @@ impl App {
+         // Network retries can run indefinitely. Never send an old draft on a later reconnect.
+         // (Glyd: a computer that has just read a model into memory takes longer than a server that is up. The line says that the question waits)
+         const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+-        if rune::Tracked::untracked(&self.queue.submit).state == State::Idle {
+-            crate::status_toast::say(self, "The model is still loading", "Your question is sent as soon as it's ready.");
++        let until = rune::Tracked::untracked(&self.queue.submit).until;
++        if rune::Tracked::untracked(&self.queue.submit).state == State::Idle && until.is_none() {
++            line_ends(self);
++            let mut line = crate::status_toast::Entry::new("The model is still loading", Some("Your question is sent as soon as it's ready.".to_owned()), true);
++            line.loading = true;
++            let id = crate::status_toast::show(self, line, None);
++            self.queue.submit.line = Some(id);
+         }
+         let event = Event::WaitingForCatalog {
+             mode,
+-            deadline: *self.clock + LIMIT.as_secs_f64(),
++            deadline: until.unwrap_or(*self.clock + LIMIT.as_secs_f64()),
+             draft: self.composer.text.clone(),
+             route: (*self.route).clone(),
+             directory: self.draft_dir().to_owned(),
+@@ -208,7 +258,35 @@ fn has_model(s: &App) -> bool {
  }
  
  pub(crate) fn choices_failed(s: &mut App) {
@@ -31,15 +235,128 @@ index 7c6308c..bbc0d7a 100644
 +    use crate::connect::PickerList;
 +    // (Glyd: what it is that did not come)
 +    let what = match s.picker_reads().draft_missing(s.draft_dir()) {
++        _ if !s.server_connected() => return not_sent(s, "Glyd Code on this computer didn't answer. Your question is still in the box: send it again to retry.".to_owned()),
++        _ if s.draft_dir().is_empty() => "the folder of this chat",
 +        Some(PickerList::Config) => "Glyd Code's settings",
 +        Some(PickerList::Providers) => "the list of providers",
 +        Some(PickerList::Agents) => "the list of agents",
-+        _ => "the list of models",
++        Some(_) => "the list of models",
++        None if !has_model(s) => "the list of models",
++        None => "the part of the page that sends it",
 +    };
-+    crate::status_toast::say(s, opencode_i18n::t!("rune.send.failed"), format!("Couldn't load {what}. Your question is still in the box: send it again to retry."));
++    not_sent(s, format!("Couldn't load {what}. Your question is still in the box: send it again to retry."));
++}
++
++/// (Glyd) What a question that is held still waits for, by what the page shows now and not by what it showed when the question was held: the folder gets its
++/// name, or another spelling of it, in the same moments. `Ready` sends it through `submit_mode_from`, which makes every check again.
++fn still_to_come(s: &mut App, directory: &str, tx: &mut Tx) -> DraftChoices {
++    use crate::queue::split::{Sender, sender};
++    if s.draft_dir().is_empty() || !s.server_connected() {
++        return DraftChoices::Loading;
++    }
++    if directory != s.draft_dir() {
++        return DraftChoices::Ready;
++    }
++    match s.picker_reads().draft_choices(directory) {
++        DraftChoices::Ready if !has_model(s) || sender(s, tx) == Sender::Coming => DraftChoices::Loading,
++        choices => choices,
++    }
  }
  
  /// Each frame: a held send goes through once the session has opened, or ends when its draft,
+@@ -221,9 +299,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+     if crate::location_missing::replaces_composer(s) {
+         s.queue.submit.step(Event::Cancel);
+         cancel_wake(s, tx);
++        line_ends(s);
+         return false;
+     }
+     let current_stamp = ComposerStamp::of(s);
++    let (mut until, mut held) = (None, None);
+     match &rune::Tracked::untracked(&s.queue.submit).state {
+         State::Idle => return false,
+         State::Held { draft, route, stamp, .. } => {
+@@ -235,44 +315,54 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+             {
+                 return false;
+             }
++            let here = route == rune::Tracked::untracked(&s.route);
++            if !here || draft != &rune::Tracked::untracked(&s.composer).text || *stamp != current_stamp {
++                let_go(s, here);
++                return true;
++            }
+         }
+         State::Catalog { server, directory, route, draft, deadline, stamp, .. } => {
+-            if !crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s))
+-                || (!directory.is_empty() && directory != s.draft_dir())
+-                || route != rune::Tracked::untracked(&s.route)
+-                || draft != &rune::Tracked::untracked(&s.composer).text
+-                || *stamp != current_stamp
+-            {
+-                s.queue.submit.step(Event::Cancel);
++            let (at, same) = (rune::Tracked::untracked(&s.route), draft == &rune::Tracked::untracked(&s.composer).text);
++            // (Glyd: the draft of the page's first moments can get another number while its question waits)
++            let here = crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s))
++                && (route == at || (same && matches!((route, at), (Route::Draft(_), Route::Draft(_)))));
++            if !here || !same || *stamp != current_stamp {
+                 cancel_wake(s, tx);
+-                return false;
+-            }
+-            // (Glyd: one that was held before the draft had its folder goes through `submit_mode_from` again once it has: that asks for the folder's models)
+-            let choices = match (directory.is_empty(), s.draft_dir().is_empty()) {
+-                (true, true) => DraftChoices::Loading,
+-                (true, false) => DraftChoices::Ready,
+-                _ => match s.picker_reads().draft_choices(directory) {
+-                    DraftChoices::Ready if !has_model(s) => DraftChoices::Loading,
+-                    choices => choices,
+-                },
+-            };
+-            if *s.clock >= *deadline || !s.server_connected() || choices == DraftChoices::Unavailable {
+-                s.queue.submit.step(Event::Cancel);
+-                cancel_wake(s, tx);
+-                choices_failed(s);
++                let_go(s, here);
+                 return true;
+             }
+-            if choices == DraftChoices::Loading || rune::Tracked::untracked(&s.opening).is_some() {
+-                sync_wake(s, tx);
+-                return false;
+-            }
++            until = Some(*deadline);
++            held = Some((directory.clone(), at.clone()));
++        }
++    }
++    if let (Some((directory, route)), Some(deadline)) = (held, until) {
++        let choices = still_to_come(s, &directory, tx);
++        if *s.clock >= deadline || choices == DraftChoices::Unavailable {
++            s.queue.submit.step(Event::Cancel);
++            cancel_wake(s, tx);
++            choices_failed(s);
++            return true;
++        }
++        if choices == DraftChoices::Loading || rune::Tracked::untracked(&s.opening).is_some() {
++            sync_wake(s, tx);
++            return false;
++        }
++        if let State::Catalog { route: held, .. } = &mut s.queue.submit.state {
++            *held = route;
+         }
+     }
+     let event = Event::Settled { draft: &s.composer.text, route: &s.route, stamp: current_stamp, opening: s.opening.is_some() };
+     let mut sent = false;
+     for effect in s.queue.submit.step(event) {
+         let Effect::Submit { mode } = effect;
++        let line = s.queue.submit.line;
++        s.queue.submit.until = until;
+         s.submit_mode_from(mode, crate::send::PromptOrigin::Deferred, tx);
++        s.queue.submit.until = None;
++        // (Glyd: neither sent nor held again: what stands in the way has its own words, and nothing waits any more)
++        if rune::Tracked::untracked(&s.queue.submit).state == State::Idle && line.is_some() && s.queue.submit.line == line {
++            line_ends(s);
++        }
+         sent = true;
+     }
+     sync_wake(s, tx);
 diff --git a/packages/desktop/crates/opencode-pickers/src/lib.rs b/packages/desktop/crates/opencode-pickers/src/lib.rs
 index e1a48c8..6288b39 100644
 --- a/packages/desktop/crates/opencode-pickers/src/lib.rs
