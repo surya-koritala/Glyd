@@ -32,6 +32,9 @@ let background = false
 // (a model that another window downloads, and how often Glyd was asked to look anew at how it stands)
 let coming = true
 let looks = 0
+// (a download whose rest comes at once)
+let way = "stopped"
+let last = false
 
 /** What Glyd says to each question of the page. */
 const answers: Record<string, (asked: any) => unknown> = {
@@ -46,9 +49,9 @@ const answers: Record<string, (asked: any) => unknown> = {
   models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }, { id: "late", size: "1 GB", status: "unloaded", pinned: false, part: coming }] }),
   remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove" }),
   own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace" }),
-  more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped", kept: 9e8 } }),
+  more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: way, kept: 9e8 } }),
   look: () => ({ id: "org/x", title: "X", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/x" }),
-  pull: () => ({}),
+  pull: () => ((way = last ? "done" : way), {}),
   health: (asked) => ((looks += asked.begin ? 1 : 0), {
     running: false, title: "2 things need your attention", why: null, fine: ["Processor"], mending: null, login: { on: false, words: "Not at login." }, update: { words: "Glyd 9 is out.", mend: "download", label: "Download" },
     wrong: [
@@ -103,6 +106,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   let typed = 0
   const asked = new Set<string>()
   const copied = new Set<string>()
+  const questions: string[] = []
   // (the commands of the server's list: what the agent waits for, a quick one, a person's own, one of another conversation, and two that go on in the background)
   const ran = (id: string, seconds: number, metadata: object) => ({ id, status: "running", command: `cd /w && node ${id}.js`, metadata: { sessionID: "s", callID: id, ...metadata }, time: { started: Date.now() - seconds * 1000 } })
   let shells = [ran("quick", 0, {}), ran("own", 900, { callID: undefined }), ran("other", 900, { sessionID: "o" }), ran("server", 900, { background: true }), ran("moved", 900, {}), ran("long", 130, {})]
@@ -146,7 +150,7 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
     Dialog: {
       AnyOpen: () => false,
       AlertAsync: async () => {},
-      ConfirmAsync: async () => mode !== "no",
+      ConfirmAsync: async (one: { title: string }) => (questions.push(one.title), mode !== "no"),
       // (whoever is refused gives up after a while)
       PromptAsync: async (one: { body: string }) => {
         if (mode === "no" || (mode === "refused" && typed++ % 3 === 2)) return null
@@ -205,6 +209,18 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   coming = false
   for (let at = 0; at < 400 && looks === before; at++) await Bun.sleep(5)
   expect(looks).toBe(before + 1)
+  // a stopped download that is whole before anybody has seen it run again: the person is asked whether to use the model all the same
+  const press = async (key: string) => {
+    for (let at = 0; at < 400 && !presses(drawn("glyd-get")).some(([one]) => one === key); at++) await Bun.sleep(5)
+    await presses(drawn("glyd-get")).find(([one]) => one === key)![1]()
+  }
+  last = true
+  await press("n-get")
+  const here = texts["more.here"]!.replace("{{model}}", "N")
+  for (let at = 0; at < 400 && !questions.includes(here); at++) await Bun.sleep(5)
+  expect(questions).toContain(here)
+  last = false
+  way = "stopped"
   let pressed = 0
   for (mode of ["yes", "no", "refused"])
     for (let round = 0; round < 4; round++)

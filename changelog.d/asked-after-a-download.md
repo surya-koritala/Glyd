@@ -1,0 +1,1 @@
+- When a model's download ends on Glyd Code's page, you're always asked whether to use the model, even where the last part took less than a second.
