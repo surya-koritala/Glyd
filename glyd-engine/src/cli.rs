@@ -692,6 +692,27 @@ fn key_of(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<St
     flag.map(str::to_string).or_else(|| ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| env(k))).filter(|k| !k.is_empty())
 }
 
+/// `--min-read-rate` and `--write-deadline-max` (#1443): the whole write of an answer of a stated length, by the slowest reader it is written for, and its ceiling. They are the
+/// process's, set here.
+pub(crate) fn write_rule(a: &Args) -> Done<()> {
+    let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
+        match a.flag(name) {
+            None => Ok(None),
+            Some(t) => t
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
+        }
+    };
+    let rate = zero_or("min-read-rate", "bytes a second")?;
+    let most = zero_or("write-deadline-max", "seconds")?;
+    if rate.is_some() || most.is_some() {
+        crate::server::set_write_rule(rate, most);
+    }
+    Ok(())
+}
+
 /// What the server says of each request (`server::logs`): `--access-log`, vLLM's `--enable-log-requests` and `--enable-log-outputs` (the requests' and the answers'
 /// bodies, which hold the users' text; off unless given), each body cut at `--max-log-len N` characters (2,048 where not given). A length that is not a number
 /// is a refusal, before the model loads.
@@ -703,7 +724,13 @@ fn logs_of(a: &Args) -> Done<server::logs::Logs> {
             .parse::<usize>()
             .map_err(|_| Refusal::new(format!("--max-log-len {t}: not a number of characters"), "Give the most characters of a body the log says, as 2048"))?,
     };
-    Ok(server::logs::Logs { access: a.has("access-log"), requests: a.has("enable-log-requests"), outputs: a.has("enable-log-outputs"), max_len })
+    Ok(server::logs::Logs {
+        access: a.has("access-log"),
+        requests: a.has("enable-log-requests"),
+        outputs: a.has("enable-log-outputs"),
+        max_len,
+        passed: crate::service::by_a_service(),
+    })
 }
 
 /// What `--host`, the key and `--insecure-no-auth` allow, and what the user let in (`--allowed-origins`, `--allowed-hosts`): the refusal where the server must not start. Called before the model is loaded, and again where the
@@ -1716,22 +1743,7 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     if let Some(n) = count(&["max-client-answer-bytes"], "bytes of an embedding, rerank, score or classify answer")? {
         b.max_answer_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    // (#1443: the whole write of an answer of a stated length: the slowest reader it is written for, and its ceiling; the process's, set here)
-    let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
-        match a.flag(name) {
-            None => Ok(None),
-            Some(t) => t
-                .trim()
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
-        }
-    };
-    let rate = zero_or("min-read-rate", "bytes a second")?;
-    let most = zero_or("write-deadline-max", "seconds")?;
-    if rate.is_some() || most.is_some() {
-        crate::server::set_write_rule(rate, most);
-    }
+    write_rule(a)?;
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }

@@ -496,6 +496,8 @@ With no word it runs in the foreground; install makes it a user unit started at 
 .br
 Flags:
 .br
+\-\-access\-log
+.br
 \-\-admission\-aging SECS
 .br
 \-\-admission\-order ORDER
@@ -520,6 +522,8 @@ Flags:
 .br
 \-\-chat\-template\-kwargs JSON
 .br
+\-\-collectives WHICH
+.br
 \-\-config FILE
 .br
 \-\-context N
@@ -531,6 +535,10 @@ Flags:
 \-\-embed\-batch\-wait MS
 .br
 \-\-enable\-force\-include\-usage
+.br
+\-\-enable\-log\-outputs
+.br
+\-\-enable\-log\-requests
 .br
 \-\-exact\-replies
 .br
@@ -545,6 +553,8 @@ Flags:
 \-\-host ADDRESS
 .br
 \-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
 .br
 \-\-image\-fetch\-timeout SECS
 .br
@@ -574,6 +584,8 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-body\-bytes\-per\-address N
+.br
 \-\-max\-client\-answer\-bytes N
 .br
 \-\-max\-client\-batch\-size N
@@ -589,6 +601,8 @@ Flags:
 \-\-max\-in\-flight N
 .br
 \-\-max\-loaded N
+.br
+\-\-max\-log\-len N
 .br
 \-\-max\-logprobs N
 .br
@@ -606,7 +620,11 @@ Flags:
 .br
 \-\-media\-memory N
 .br
+\-\-metrics\-no\-auth
+.br
 \-\-min\-p X
+.br
+\-\-min\-read\-rate BYTES
 .br
 \-\-models\-memory\-margin N
 .br
@@ -617,6 +635,8 @@ Flags:
 \-\-no\-think
 .br
 \-\-offline
+.br
+\-\-ollama\-port N
 .br
 \-\-port N
 .br
@@ -681,6 +701,10 @@ Flags:
 \-\-waiting\-timeout SECS
 .br
 \-\-watchdog\-timeout SECS
+.br
+\-\-write\-deadline\-max SECS
+.br
+\-\-yes
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br

@@ -368,7 +368,7 @@ impl Row {
 
     /// Whether a change of it is one of the model in use, which several copies of it cannot take one by one.
     fn of_the_model(&self) -> bool {
-        self.own || self.flag().is_some_and(|f| f.scope == Scope::Model)
+        self.own || self.flag().is_some_and(of_a_models_server)
     }
 
     fn flag(&self) -> Option<&'static Flag> {
@@ -560,6 +560,12 @@ fn of_the_background(flag: &Flag) -> bool {
     matches!(flag.name, "host" | "port") || flag.name.starts_with("tls-")
 }
 
+/// Whether the setting `key` does something in a service: the one that `glyd code` starts (`agent`) has an address of its own, which no other computer reaches, and begins with the
+/// one model that it is started for. What does nothing there is not on its screen; the background service's has it.
+fn works_in(row: &Row, agent: bool) -> bool {
+    !agent || !(matches!(row.key, "allow_remote_manage" | "load_on_startup") || row.flag().is_some_and(of_the_background))
+}
+
 /// What it opens to take the setting `key` out again while other computers can reach Glyd. None: it guards nothing there.
 fn guards(key: &str) -> Option<&'static str> {
     Some(match key {
@@ -688,7 +694,7 @@ impl Change {
             _ if self.row.flag().is_some_and(of_the_background) => {
                 "It takes effect the next time Glyd's background service starts (glyd service stop, then glyd service start). Glyd Code itself stays on this computer only."
             }
-            _ if self.row.flag().is_none_or(|f| f.scope != Scope::Model) => "It takes effect the next time Glyd starts.",
+            _ if !self.row.flag().is_some_and(of_a_models_server) => "It takes effect the next time Glyd starts.",
             _ => "It takes effect for each model the next time it loads.",
         }
     }
@@ -856,7 +862,7 @@ impl Server {
             }))
         };
         let part = |p: Part, title: String, text: &str| {
-            let rows: Vec<Value> = ROWS.iter().filter(|r| r.part == p && (!r.own || spec.is_some())).filter_map(row).collect();
+            let rows: Vec<Value> = ROWS.iter().filter(|r| r.part == p && (!r.own || spec.is_some()) && works_in(r, models.agent)).filter_map(row).collect();
             json!({"id": p.id(), "title": title, "text": text, "first": p == Part::Model, "rows": rows})
         };
         let file = models.place.as_ref().map(|p| crate::os::tilde(p));
@@ -959,6 +965,11 @@ impl Server {
             }
             return Ok(more);
         };
+        // (a model's server refuses to start with it there: `glyd code` would not open any more)
+        if let ("exact_replies", Some("true"), Some(on @ ("cpu" | "metal"))) = (row.key, value, v["placement"]["kind"].as_str()) {
+            let on = if on == "cpu" { "the processor" } else { "a Mac's graphics card" };
+            return Err(format!("{} can't be turned on: this model runs on {on} here, which doesn't support it.", row.title).into());
+        }
         let agent = self.for_agent(new);
         let got = planned(&v, agent);
         let want = context_of(new);
@@ -1017,6 +1028,9 @@ impl Server {
             .find(|r| v["key"].as_str() == Some(r.key) && (!r.own || !name.is_empty()) && part.is_none_or(|p| r.part() == p) && r.kind().is_some())
             .ok_or_else(|| No { code: 404, why: "This setting can't be changed here. Use glyd config set instead.".into(), nearest: None })?;
         let models = self.models();
+        if !works_in(row, models.agent) {
+            return Err(No { code: 409, why: format!("{} is a setting of Glyd's background service. It does nothing in Glyd Code itself.", row.title), nearest: None });
+        }
         let old = self.spec_named(&models, name)?;
         let whose = models.whose(name, &self.manifest);
         let (_, from) = stands(&models, &whose, row, old.as_ref().and_then(|s| self.pool.pin_set(&s.arg)));
@@ -1909,5 +1923,61 @@ mod tests {
         );
         assert_eq!(ask(addr, json!({"do": "save", "model": "", "part": "memory", "key": "max_loaded", "value": "3"})).0, 200);
         assert!(kept.text().contains("[global]\nmax_loaded = 3\n"));
+        // what does nothing in this service is not on its screen, and is not changed there: the background service's has it
+        let keys =
+            |v: &Value| v["parts"].as_array().unwrap().iter().flat_map(|p| p["rows"].as_array().unwrap()).map(|r| r["key"].to_string()).collect::<HashSet<_>>();
+        let theirs = Kept::new("");
+        let (background, _sv) = live_with(&Fakes::new(), None, None, true, theirs.models());
+        let all = keys(&ask(background, json!({"do": "show", "model": "a/x"})).1);
+        let here = keys(&ask(addr, json!({"do": "show", "model": "a/x"})).1);
+        let mut more: Vec<&str> = all.difference(&here).map(|k| k.trim_matches('"')).collect();
+        more.sort_unstable();
+        assert_eq!(more, ["allow_remote_manage", "load_on_startup", "port", "tls_cert", "tls_client_auth", "tls_client_ca", "tls_key"]);
+        let (code, why) = ask(addr, json!({"do": "save", "model": "", "part": "network", "key": "port", "value": "12000"}));
+        assert!(code == 409 && why.to_string().contains("background service"), "{why}");
+    }
+
+    /// Every setting of `glyd serve` that stands in `[global]` is a model's server's, which the service then starts with it, or one that the service takes itself; and both ways that
+    /// a person sets it, the file and the variable, come to the same.
+    #[test]
+    fn a_setting_for_every_model_reaches_each_ones_server() {
+        for f in cmdtable::file_flags(false).filter(|f| f.on.contains(&"serve") && f.scope == Scope::Global) {
+            let service = f.on.contains(&"service");
+            assert_eq!(service, f.name != "grpc-port", "--{}: glyd service does not know it", f.name);
+            // (these are of the address that the service listens on, of its life, and of what it answers itself)
+            let own = f.name.starts_with("tls-")
+                || [
+                    "allowed-hosts",
+                    "allowed-origins",
+                    "drain-delay",
+                    "drain-timeout",
+                    "host",
+                    "insecure-no-auth",
+                    "ipv6-share-prefix",
+                    "max-connections-per-address",
+                ]
+                .contains(&f.name)
+                || ["metrics-no-auth", "min-read-rate", "offline", "ollama-port", "port", "write-deadline-max"].contains(&f.name);
+            assert_eq!(of_a_models_server(f), service && !own, "--{}: is it a model's server's, or the service's own?", f.name);
+        }
+        let text = "[global]\nhost_margin = 3\naccess_log = true\nmax_log_len = 77\n\n[model.\"a/x\"]\nusers = 3\n";
+        let kept = Kept::new(text);
+        let words = |models: &Models| Processes::words(&Spec { arg: "a/x".into(), own: models.own("a/x", &ident), ..Spec::default() }).join(" ");
+        let from_file = words(&kept.models());
+        for word in ["--host-margin 3", "--access-log", "--max-log-len 77", "--users 3"] {
+            assert!(from_file.contains(word), "{word}: {from_file}");
+        }
+        // (a flag or a variable of the service goes over the file)
+        let fixed = Models { fixed: vec![("host-margin".into(), Some("5".into()))], ..kept.models() };
+        assert!(words(&fixed).contains("--host-margin 5") && !words(&fixed).contains("--host-margin 3"));
+        // changed on the screen, it is what the model is loaded with again, and the person is told so
+        let f = Fakes::new();
+        let (addr, sv) = live_with(&f, None, None, true, kept.models());
+        sv.pool.release(sv.pool.acquire(&sv.spec_now(&sv.models(), "a/x").unwrap()).unwrap());
+        let (code, said) = ask(addr, json!({"do": "save", "model": "a/x", "part": "memory", "key": "host_margin", "value": "2"}));
+        assert!(code == 200 && kept.text().contains("host_margin = 2"), "{said}");
+        sv.pool.release(sv.pool.acquire(&sv.spec_now(&sv.models(), "a/x").unwrap()).unwrap());
+        let has = sv.pool.lock().entries.iter().find(|e| e.spec.arg == "a/x").map(|e| e.spec.own.flags.clone()).unwrap();
+        assert!(has.contains(&("host-margin".to_string(), Some("2".to_string()))), "{has:?}");
     }
 }

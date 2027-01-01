@@ -1329,10 +1329,46 @@ pub fn context_of(spec: &Spec) -> Option<usize> {
     spec.own.flags.iter().rev().find(|(f, _)| f == "context").and_then(|(_, v)| v.as_deref()?.trim().parse().ok())
 }
 
-/// The flags of `glyd service` that are each model's `glyd serve`'s: the table's flags that `serve` takes and a model's section of the config file may set (the
-/// context, the users, the chat template's file and defaults, the sampling defaults), but the keep-alive, which is the service's own.
+/// The settings of `[global]` alone that are not the service's own but every model's server's, each started with the same: what a plan may take of the computer's memory, and what
+/// the server that answers a request writes down of it and lets one address send it (it has the caller's address from the service: `caller_value`).
+const EVERY_SERVERS: &[&str] = &[
+    "access-log",
+    "collectives",
+    "enable-log-outputs",
+    "enable-log-requests",
+    "host-margin",
+    "host-memory",
+    "max-body-bytes-per-address",
+    "max-log-len",
+    "yes",
+];
+
+/// Whether `f` is a setting that a model's server is started with: what a model's section of the config file may set (the context, the users, the chat template's file and defaults,
+/// the sampling defaults), but the keep-alive, which is the service's own, and `EVERY_SERVERS`.
+pub(crate) fn of_a_models_server(f: &crate::cmdtable::Flag) -> bool {
+    f.on.contains(&"serve") && (f.scope == crate::cmdtable::Scope::Model || EVERY_SERVERS.contains(&f.name))
+}
+
+/// The flags of `glyd service` that are each model's `glyd serve`'s (`of_a_models_server`).
 pub fn worker_table() -> impl Iterator<Item = &'static crate::cmdtable::Flag> {
-    crate::cmdtable::file_flags(true).filter(|f| f.on.contains(&"serve"))
+    crate::cmdtable::file_flags(false).filter(|f| of_a_models_server(f))
+}
+
+/// The variable of a process whose words go to a person who gave it no flag: a model's server that a service or `glyd code` starts, and a plan that one of them has made. What helps is
+/// then said as a change of the settings file, which they read, and not as a flag.
+pub(crate) const BY_SETTINGS: &str = "GLYD_BY_SETTINGS";
+
+/// `BY_SETTINGS` of this process.
+pub(crate) fn by_settings() -> bool {
+    std::env::var_os(BY_SETTINGS).is_some_and(|v| !v.is_empty())
+}
+
+/// `BY_SETTINGS` where a service starts the server: every request that somebody makes comes to it from the service, which says who asked.
+const SERVICE: &str = "service";
+
+/// Whether this process is a model's server that a service started.
+pub(crate) fn by_a_service() -> bool {
+    std::env::var_os(BY_SETTINGS).is_some_and(|v| v == SERVICE)
 }
 
 /// The flags of `a` that each model's `glyd serve` is started with (`worker_table`, under any of a flag's names): the flag's name, and its value where it takes one.
@@ -1600,6 +1636,7 @@ impl Processes {
         }
         cmd.env("GLYD_SERVICE", "0")
             .env("GLYD_WORKER_LOG", &log)
+            .env(BY_SETTINGS, SERVICE)
             .env("HF_HUB_OFFLINE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(|e| e.to_string())?)
@@ -3041,6 +3078,28 @@ thread_local! {
     static ANSWER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The CORS lines of the answer to the request this thread answers (`server::cors_headers`): none but for a page the user let in, or the service's own.
     static ANSWER_CORS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The status of the service's own answer to it, once that has begun. None: the answer is a model's server's.
+    static ANSWERED: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+    /// The port of this computer that its connection came to: the service's, or the one it listens on besides (`--ollama-port`).
+    static CAME_TO: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// The access line of one request that the service answers itself (`--access-log`), written when the answer has ended: a model's server writes the line of one that was passed to it,
+/// with its tokens.
+struct AccessLine {
+    peer: Option<std::net::IpAddr>,
+    method: String,
+    path: String,
+    id: String,
+    began: Instant,
+}
+
+impl Drop for AccessLine {
+    fn drop(&mut self) {
+        if let Some(code) = ANSWERED.with(std::cell::Cell::take) {
+            eprintln!("{}", crate::server::access_line(self.peer, &self.method, &self.path, Some(code), self.began.elapsed(), &self.id, None));
+        }
+    }
 }
 
 /// The id the request this thread answers is known by (`X-Request-Id`): the client's where it is one to echo (`server::request_id_of`), else the service's own,
@@ -3063,6 +3122,7 @@ fn id_line() -> String {
 
 /// The header lines every answer of the service's own carries: its id, and the CORS lines of the page that asked.
 fn own_lines() -> String {
+    ANSWERED.with(|a| a.set(a.get().or(Some(200))));
     format!("{}{}", id_line(), ANSWER_CORS.with(|c| c.borrow().clone()))
 }
 
@@ -3081,6 +3141,7 @@ fn respond_kept(s: &mut Stream, code: u16, ctype: &str, body: &str, kept: bool) 
         own_lines(),
         if kept { "keep-alive" } else { "close" }
     );
+    ANSWERED.with(|a| a.set(Some(code)));
     let _ = write_both(s, &head, body.as_bytes());
     let _ = s.flush();
 }
@@ -3246,8 +3307,18 @@ fn unsigned_ok(unsigned_local: bool, method: &str, path: &str, peer: Option<std:
     unsigned_local && !signed && ollama_manage_route(method, path) && peer.is_some_and(|ip| ip.to_canonical().is_loopback())
 }
 
+/// What the operator lets be seen of the requests.
+struct Said {
+    /// A line for each that the service answers itself (`--access-log`).
+    access: bool,
+    /// `/metrics` without the key (`--metrics-no-auth`).
+    metrics: bool,
+}
+
 /// What the proxy knows about itself.
 struct Server {
+    /// Set once at the start. None: neither.
+    said: std::sync::OnceLock<Said>,
     pool: Pool,
     manifest: Manifest,
     /// The models downloaded (the Hub's cache; a test's are given).
@@ -3580,7 +3651,12 @@ impl Server {
 
     /// Whether a control request carries the MAC of this account's secret, for this port, this request and a time within a minute.
     fn control_ok(&self, req: &Request, path: &str) -> bool {
-        mac_ok(&self.secret, self.port, &req.method, path, &req.body, req.header("x-glyd-auth"))
+        mac_ok(&self.secret, self.here(), &req.method, path, &req.body, req.header("x-glyd-auth"))
+    }
+
+    /// The port that the request this thread answers came to.
+    fn here(&self) -> u16 {
+        CAME_TO.with(std::cell::Cell::get).unwrap_or(self.port)
     }
 
     /// The bytes of the one download that `req` is, where the person said yes to it on Glyd Code's screen (`Screen::chosen`): of `/v1/glyd/pull` alone, and only as the account's
@@ -4137,9 +4213,18 @@ impl Server {
             Err((code, why)) => return error(&mut s, code, &why),
         };
         // (the request's id: its answer carries it, and the model's server is given it)
-        answer_id(req.header("x-request-id"));
+        let id = answer_id(req.header("x-request-id"));
+        ANSWERED.with(|a| a.set(None));
+        CAME_TO.with(|c| c.set(s.local_addr().ok().map(|a| a.port())));
+        let _line = self.said.get().is_some_and(|s| s.access).then(|| AccessLine {
+            peer,
+            method: req.method.clone(),
+            path: req.path.split('?').next().unwrap_or_default().to_string(),
+            id,
+            began: Instant::now(),
+        });
         let (origin, tls) = (req.header("origin").unwrap_or("").to_string(), s.is_tls());
-        ANSWER_CORS.with(|c| *c.borrow_mut() = crate::server::cors_headers(self.local_only, self.port, &origin, tls));
+        ANSWER_CORS.with(|c| *c.borrow_mut() = crate::server::cors_headers(self.local_only, self.here(), &origin, tls));
         let (path, query) = req.path.split_once('?').map_or((req.path.as_str(), ""), |(p, q)| (p, q));
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
@@ -4148,7 +4233,7 @@ impl Server {
         }
         // (a browser's question before a page's request: answered as `glyd serve` answers it)
         if let Some(asked) = req.header("access-control-request-method").filter(|_| req.method == "OPTIONS" && !origin.is_empty()) {
-            return crate::server::preflight(&mut s, self.local_only, self.port, &origin, tls, asked, req.header("access-control-request-headers"));
+            return crate::server::preflight(&mut s, self.local_only, self.here(), &origin, tls, asked, req.header("access-control-request-headers"));
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
@@ -4162,7 +4247,9 @@ impl Server {
             || path == crate::server::GENERATE
             || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
-        if is_api && !key_ok(&self.key, req.header("authorization")) {
+        // (a program that watches the service reads its figures without the key where the operator said so: they hold no text of a request)
+        let open = path == "/metrics" && self.said.get().is_some_and(|s| s.metrics);
+        if is_api && !open && !key_ok(&self.key, req.header("authorization")) {
             // (in the words by which `glyd connect` knows a Glyd that has a key)
             return error_for(&mut s, &path, 401, &format!("an API key is needed: {} Authorization: Bearer KEY", crate::connect::KEY_REFUSAL));
         }
@@ -4202,7 +4289,7 @@ impl Server {
                 // (a challenge is answered with the proof of the secret: `glyd ps`, `stop` and `run` ask before they send a key or a prompt)
                 // (one code path with glyd serve's: for this computer's own address, the port named its own, over the address the connection reached)
                 let local = s.local_addr().ok().map(|a| a.ip());
-                let proof = proof_for(Role::Service, &self.secret, self.port, query, peer, local, false);
+                let proof = proof_for(Role::Service, &self.secret, self.here(), query, peer, local, false);
                 // (its connections: `full` where this one took the last place; past it a connection is answered 503 `too many connections`)
                 let (open, most) = (self.conns.open(), self.conns.limits().open);
                 let conns = serde_json::json!({"open": open, "most": most, "full": open >= most});
@@ -5677,6 +5764,7 @@ fn serve_with(
         times,
         conns,
         windows: std::sync::OnceLock::new(),
+        said: std::sync::OnceLock::new(),
     });
     // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
     // like any other, unloaded when idle unless pinned)
@@ -5690,6 +5778,19 @@ fn serve_with(
             }
         }
     });
+    take_connections(listener, &sv, tls);
+    let reaper = sv.clone();
+    std::thread::spawn(move || {
+        while !reaper.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+            reaper.pool.reap();
+        }
+    });
+    Ok((bound, stop, sv))
+}
+
+/// The connections that come to `listener` answered by `sv`, each on a thread of its own, over `tls` where the service has it.
+fn take_connections(listener: TcpListener, sv: &Arc<Server>, tls: Option<Arc<crate::server::tls::Tls>>) {
     let accept = sv.clone();
     // (TLS where the service serves it: each connection takes the certificate in use as it comes, and the handshake is made within the time of the
     // request's head as it is first read)
@@ -5734,14 +5835,25 @@ fn serve_with(
             }
         }
     });
-    let reaper = sv.clone();
-    std::thread::spawn(move || {
-        while !reaper.stop.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(500));
-            reaper.pool.reap();
+}
+
+/// `--ollama-port PORT`: the service also listens there, for the programs that look for Ollama at its port, where that is another than its own (`own`) and is free. The address, the
+/// key and the checks are the same.
+fn also_on_ollamas_port(a: &Args, host: &str, own: u16, sv: &Arc<Server>, tls: Option<Arc<crate::server::tls::Tls>>) {
+    let Some(p) = a.flag("ollama-port") else { return };
+    let Some(port) = p.trim().parse::<u16>().ok().filter(|&p| p > 0) else {
+        return eprintln!("glyd service: --ollama-port {p}: not a port (Ollama's is 11434)");
+    };
+    if port == own {
+        return;
+    }
+    match TcpListener::bind(format!("{host}:{port}")) {
+        Ok(l) => {
+            take_connections(l, sv, tls);
+            eprintln!("glyd service: also listening on port {port}, for programs that look for Ollama there");
         }
-    });
-    Ok((bound, stop, sv))
+        Err(e) => eprintln!("glyd service: port {port}: {e}: programs that look for Ollama there do not find Glyd"),
+    }
 }
 
 // ---- the commands ----------------------------------------------------------------------------------------------------------------------------------------------
@@ -5949,6 +6061,11 @@ pub fn run(a: &Args) -> i32 {
     let admin =
         Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage"), unsigned_local: a.has("allow-unsigned-local") };
     let (allow_pull, remote, unsigned_local) = (admin.allow_pull, admin.remote, admin.unsigned_local);
+    // (how long a slow reader of an answer is waited for: the answers go to their readers from here)
+    if let Err(r) = crate::cli::write_rule(a) {
+        eprintln!("glyd service: {}. {}", r.what, r.fix);
+        return 1;
+    }
     let (bound, stop, sv) = match serve_with(
         &format!("{host}:{port}"),
         pool,
@@ -5974,6 +6091,8 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    let _ = sv.said.set(Said { access: a.has("access-log"), metrics: a.has("metrics-no-auth") });
+    also_on_ollamas_port(a, &host, bound.port(), &sv, crate::server::tls::current());
     if let Some(h) = a.flag("host").filter(|h| !local_only && !h.is_empty()) {
         eprintln!(
             "glyd service: listening on {h}: anyone who can reach this computer's network address can send the models prompts{} {}",
@@ -8981,6 +9100,31 @@ pub(crate) mod tests {
         times: crate::server::Times,
     ) -> (SocketAddr, Arc<Server>) {
         live_in(f, keep, key, local_only, models, tls, times, crate::server::conns::unshared())
+    }
+
+    /// `metrics_no_auth` opens the figures alone, and `ollama_port` has the service answer at a second port as at its own: it proves itself there, and a request that manages the
+    /// models is signed for the port that it goes to.
+    #[test]
+    fn the_figures_are_opened_and_a_second_port_is_the_services_too() {
+        let (addr, sv) = live_with(&Fakes::new(), None, Some("sesame"), true, Models::default());
+        let asked = |addr: SocketAddr, path: &str, key: Option<&str>| get(addr, path, key, Duration::from_secs(5)).unwrap();
+        assert_eq!([asked(addr, "/metrics", None).0, asked(addr, "/metrics", Some("sesame")).0], [401, 200]);
+        let _ = sv.said.set(Said { access: true, metrics: true });
+        assert_eq!([asked(addr, "/metrics", None).0, asked(addr, "/v1/models", None).0, asked(addr, "/api/tags", None).0], [200, 401, 401]);
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let given = |port: u16| Args { pos: vec!["service".into()], flags: vec![("ollama-port".into(), Some(port.to_string()))] };
+        // (its own port is one listener, not two)
+        also_on_ollamas_port(&given(addr.port()), "127.0.0.1", addr.port(), &sv, None);
+        also_on_ollamas_port(&given(free), "127.0.0.1", addr.port(), &sv, None);
+        let there = SocketAddr::from(([127, 0, 0, 1], free));
+        assert_eq!([asked(there, "/api/tags", Some("sesame")).0, asked(there, "/api/tags", None).0], [200, 401]);
+        proved_conn(("127.0.0.1", free), SECRET, Role::Service).unwrap_or_else(|_| panic!("it does not prove itself at its second port"));
+        let body = "{\"all\":true}";
+        for (at, signed, code) in [(there, there, 200), (there, addr, 403), (addr, there, 403), (addr, addr, 200)] {
+            let auth = control_auth(SECRET, signed.port(), "POST", "/v1/glyd/unload", body, now_secs());
+            let got = send_as(at, "POST", "/v1/glyd/unload", Some(body), Some("sesame"), Some(&auth), Duration::from_secs(5)).unwrap();
+            assert_eq!(got.0, code, "{at} signed for {signed}: {}", got.1);
+        }
     }
 
     /// `live_tls` with its connections held to `conns`.
