@@ -338,9 +338,10 @@ const parts: Record<string, () => Promise<void>> = {
       // (no two take as long. Each time one was cut off the next is a little later, and where one had ended by itself a little sooner: most of them come to lie at the end, where the
       // files are put in place)
       let [early, late, cuts] = [0, Date.now() - began, 0]
-      for (let k = 0; k < 14 && cuts < 10; k++) {
+      for (let k = 0; (k < 14 && cuts < 10) || (k < 24 && cuts < 5); k++) {
         await again()
-        const ms = Math.round((early + late) / 2)
+        // (where few were caught, on a machine where the same update takes now two seconds and now three: some more, well before its end)
+        const ms = Math.round(k < 14 ? (early + late) / 2 : early * (0.5 + 0.05 * ((k - 14) % 8)))
         const over = await one.cutOff(ms, "update", next)
         if (over) late = ms
         else [early, cuts] = [ms, cuts + 1]
