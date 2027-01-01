@@ -4713,7 +4713,7 @@ pub(crate) fn given_name(model: &str) -> Option<String> {
     let path = levels::split_tag(model).0;
     let s = STANDS_FOR.lock().ok()?;
     let found = s.iter().find(|(f, _)| f == model).or_else(|| s.iter().find(|(f, _)| levels::split_tag(f).0 == path));
-    found.map(|(_, g)| levels::split_tag(g).0.to_string())
+    found.map(|(_, g)| crate::others::without_level(g).to_string())
 }
 
 /// What a line a user reads (the start lines of `run`, `serve` and `prepare`, their refusals) calls MODEL: the name it was given by where a folder of the
@@ -4741,7 +4741,7 @@ pub(crate) fn folder_for(name: &str) -> Option<String> {
 
 /// What `fit` calls MODEL: the name it was given where a folder of the cache stands for it (its level's tag aside), else MODEL.
 fn shown_name(model: &str) -> String {
-    GIVEN_NAME.with(|g| g.borrow().as_deref().map(|n| levels::split_tag(n).0.to_string())).unwrap_or_else(|| model.to_string())
+    GIVEN_NAME.with(|g| g.borrow().as_deref().map(|n| crate::others::without_level(n).to_string())).unwrap_or_else(|| model.to_string())
 }
 
 /// The release given on this thread (`GivenFor`): where `model` names it (its level's tag aside), else with None whichever it is.

@@ -1,0 +1,1 @@
+- `glyd serve --uds ~/.glyd/glyd.sock`, as the API's page has it, makes that folder where it is not there yet, for your account alone; it refused to start before.

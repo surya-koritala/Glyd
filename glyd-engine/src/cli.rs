@@ -3548,9 +3548,9 @@ fn load_at(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<Loa
     for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
-    ui.borrow_mut().moving(&loading_status(&name, packed.is_some()));
-    // (a load a program watches counts its allocations against the plan's: src/load_watch.rs)
+    // (a load a program watches counts its allocations against the plan's: src/load_watch.rs; so does the line)
     crate::load_watch::expect_gpu(on_gpu + plan.kv);
+    ui.borrow_mut().moving_of(&loading_status(&name, packed.is_some()), Some(Box::new(crate::load_watch::on_the_gpu)));
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
     lap(start::EXECUTOR);
@@ -4798,8 +4798,11 @@ fn load_dynamic(a: &Args, model: &str, family: &str, layout: Layout, served: &st
     for l in crate::load_mode::begin(a, &plan, &devices, &|l| ui.borrow_mut().moving(l))? {
         ui.borrow_mut().line(&l);
     }
-    ui.borrow_mut().moving(&format!("Reading {name} and loading it onto the GPU{}", if devices.len() == 1 { "" } else { "s" }));
     crate::load_watch::expect_gpu(total + plan.kv);
+    ui.borrow_mut().moving_of(
+        &format!("Reading {name} and loading it onto the GPU{}", if devices.len() == 1 { "" } else { "s" }),
+        Some(Box::new(crate::load_watch::on_the_gpu)),
+    );
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
     crate::start::lap(crate::start::EXECUTOR);

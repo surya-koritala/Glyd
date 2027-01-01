@@ -675,8 +675,8 @@ pub fn names_cmd(a: &Args) -> i32 {
 
 // ---- what is in the cache ------------------------------------------------------------------------------------------------------------------------------------
 
-/// A model's copy in the Hub's cache.
-#[derive(Debug, PartialEq)]
+/// A model's copy in the Hub's cache, or one that another program keeps (`kept_by`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Local {
     pub repo: String,
     /// The bytes its files take.
@@ -689,6 +689,16 @@ pub struct Local {
     pub license: Option<crate::license::License>,
     /// Of a part of a model, which a download that was stopped left (`hub::cut_off`): it takes its room and can be removed, and is on no list of the models that are here.
     pub part: Option<Part>,
+    /// Of a model that another program keeps (`others::locals`), whose `repo` is the name a request takes for it.
+    pub kept_by: Option<KeptBy>,
+}
+
+/// Whose a model is that Glyd did not download: it is read where it is, and nothing here removes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptBy {
+    pub program: &'static str,
+    /// What `glyd serve` takes for it: `ollama:NAME`, or the path of its file or folder.
+    pub word: String,
 }
 
 /// What is here of a model whose download was stopped.
@@ -824,7 +834,7 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
             let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
-            let mut l = Local { repo, bytes, level, name, license: card_license(&e.path()), part: None };
+            let mut l = Local { repo, bytes, level, name, license: card_license(&e.path()), part: None, kept_by: None };
             l.part = crate::hub::cut_off(cache, &l.repo)
                 .map(|_| Part { kept: crate::hub::kept(cache, &l.repo), rest: crate::hub::rest_of(cache, &l.repo, &crate::service::local_id(&l)) });
             Some(l)
@@ -2631,6 +2641,7 @@ mod tests {
             name: None,
             license: None,
             part: Some(Part { kept, rest: rest.map(Into::into) }),
+            kept_by: None,
         };
         assert_eq!(part_rows(&[]), Vec::<String>::new());
         assert_eq!(
@@ -2655,6 +2666,7 @@ mod tests {
             name: name.map(Into::into),
             license: None,
             part: None,
+            kept_by: None,
         };
         let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"), None);
         let wide = [

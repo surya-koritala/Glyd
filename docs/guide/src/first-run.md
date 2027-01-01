@@ -28,8 +28,8 @@ On the CPU of an Apple M1 Max that model (its Q4_K_M file, decoded and held as b
 
 ## With no name
 
-`glyd run` by itself opens a chat with the model of the last time. The first time it takes the model that is on this computer already, and asks which where several run here.
-Where there is none, it offers the largest recent one of Glyd's catalog that runs well here and comes within an hour over a line of 100 Mbit/s, with its licence and size, and
+`glyd run` by itself opens a chat with the model of the last time. The first time it takes the model that Glyd downloaded before, and asks which where several run here. What Ollama, LM Studio and
+llama.cpp have on this computer is offered too, each with how it runs here: those models are read where they are, and `d` goes on to a download instead. Where there is none, it offers the largest recent one of Glyd's catalog that runs well here and comes within an hour over a line of 100 Mbit/s, with its licence and size, and
 about how long the download takes over such a line. It asks as soon as that one is known, and looks at the others meanwhile: `m` lists them, each with its size and how it runs here.
 Nothing is downloaded before you say so. What the Hugging Face Hub said of the models is kept for a day in Glyd's state folder (`looks/`, for your account alone), so that the next
 start asks it nothing; the download itself asks what the Hub has now.
@@ -347,7 +347,7 @@ prompt that requests have in common), a target or two (`--itl-ms` between tokens
 with a price of your own for one GPU an hour if you want the cheapest (`--offer a6000=0.8,h100=2.5`; Glyd has no price list):
 
 ```bash
-glyd fit MODEL --fleet --rate 5 --prompt-tokens 1000 --output-tokens 200 --itl-ms 40 --offer rtx4090,a6000,h100
+glyd fit MODEL:wren --fleet --rate 5 --prompt-tokens 1000 --output-tokens 200 --itl-ms 40 --offer rtx4080s,rtx4090
 ```
 
 Every figure says where it comes from:

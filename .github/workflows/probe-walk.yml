@@ -1,0 +1,94 @@
+# The way of somebody who has just put Glyd on their computer (code/walk.ts), on three systems, on a branch of its own.
+name: probe-walk
+on:
+  push:
+    branches: [probe/walk]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: probe-walk
+  cancel-in-progress: true
+jobs:
+  walk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x86_64, os: windows-latest, target: windows-x64 }
+          - { name: macos-arm64, os: macos-latest, target: darwin-arm64 }
+          - { name: linux-x86_64, os: ubuntu-latest, target: linux-x64 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      # (a build that is quick to make and quick enough to answer: nothing is timed)
+      CARGO_PROFILE_CI_OPT_LEVEL: "2"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "256"
+      VERSION: 0.49.1rc193
+    steps:
+      - name: Files as they are (Windows' git writes other line ends)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Glyd of these sources, where it was built before
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: kept
+          key: ten-glyd-${{ matrix.name }}-${{ hashFiles('glyd-engine/src/**', 'glyd-gpu/src/**', 'glyd-net/src/**', 'src/**', 'Cargo.lock') }}
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          toolchain: "1.97.1"
+      - name: Glyd of the version that the Glyd Code below has, and a small model
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo xtask bump-version "$VERSION"
+          echo "yes $(date -u +%F) this-run-alone" > code/released.txt
+          cargo build --profile ci -p glyd --bin glyd --features engine
+          cargo run --profile ci -q -p glyd-engine -- logitsmodel qwen35 kept/small --servable
+          cp target/ci/glyd* kept/ && rm -f kept/*.d kept/*.pdb && ls -la kept
+          git checkout -q .
+      - name: Kept for the next push, whatever becomes of this one
+        if: steps.kept.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: kept
+          key: ${{ steps.kept.outputs.cache-primary-key }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glyd-code-${{ matrix.name }}
+          path: made
+          run-id: 53080242229
+          github-token: ${{ github.token }}
+      - name: The release before, to update from
+        env:
+          OLD: "0.49.0"
+        run: |
+          set -euo pipefail
+          mkdir old; cd old
+          at=https://github.com/${{ github.repository }}
+          # (what the installer fetches on a computer with no graphics card, and its Glyd Code)
+          case "$RUNNER_OS" in Windows) files="glyd-core-v$OLD-windows-x86_64.zip glyd-code-v$OLD-windows-x86_64.zip" by=install.ps1 ;; macOS) files="glyd-v$OLD-macos-arm64.tar.gz glyd-code-v$OLD-macos-arm64.tar.gz" by=install.sh ;; *) files="glyd-v$OLD-linux-x86_64.tar.gz glyd-core-v$OLD-linux-x86_64.tar.gz glyd-code-v$OLD-linux-x86_64.tar.gz" by=install.sh ;; esac
+          for f in SHA256SUMS SHA256SUMS-engine $files $(printf '%s.sha256 ' $files); do curl -fsSL --retry 3 -o "$f" "$at/releases/download/v$OLD/$f"; done
+          curl -fsSL --retry 3 -o "$by" "https://raw.githubusercontent.com/${{ github.repository }}/v$OLD/scripts/$by"
+          ls -la
+      - name: Asked, stopped, cut, opened, set, reloaded, closed
+        run: |
+          set -euo pipefail
+          bash code/bun.sh "${{ matrix.target }}" "$RUNNER_TEMP/bun"
+          case "$RUNNER_OS" in Windows) glyd=kept/glyd.exe made=(made/glyd-code-v"$VERSION"-*.zip) ;; *) glyd=kept/glyd made=(made/glyd-code-v"$VERSION"-*.tar.gz) ;; esac
+          "$RUNNER_TEMP/bun/bun" code/walk.ts "$glyd" "${made[0]}" kept/small "$RUNNER_TEMP/seen" --old old --only moving,minutes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: seen-${{ matrix.name }}
+          path: ${{ runner.temp }}/seen
+          if-no-files-found: ignore

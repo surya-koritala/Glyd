@@ -262,7 +262,7 @@ fn settings_files(usual: PathBuf, named: Option<std::ffi::OsString>) -> Vec<Path
 // ---- Glyd Code, or the OpenCode that is here -------------------------------------------------------------------------------------------------------------
 
 /// The agent that is opened.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Agent {
     program: PathBuf,
     version: String,
@@ -568,6 +568,31 @@ fn takes_settings(agent: &Agent, folder: &Path, env: &[(&'static str, String)], 
     )))
 }
 
+/// A look at the agent, on a thread of its own (`takes_settings`, which starts the whole agent once: some seconds).
+type Look = std::thread::JoinHandle<Result<(), Stop>>;
+
+thread_local! {
+    /// The one that goes on beside the choice and the load of a model, which this thread does.
+    static LOOK: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
+}
+
+fn look_ended(look: Look) -> Result<(), Stop> {
+    look.join().unwrap_or_else(|_| Err(Stop::Why("the coding agent could not be looked at".into())))
+}
+
+/// That look is over, and the agent takes what it is given. Asked before a download begins, and before an agent works. Err: it does not, and why.
+fn agent_looked_at() -> Result<(), Stop> {
+    let Some(look) = LOOK.take() else { return Ok(()) };
+    let _moving = Moving::start("looking at the coding agent's settings");
+    look_ended(look)
+}
+
+/// Why the agent does not take it, where the look is over by now: asked while Glyd Code's screen is open already, which takes no question before it has Glyd's model.
+fn look_has_failed() -> Option<Stop> {
+    let over = LOOK.with_borrow(|l| l.as_ref().is_some_and(|l| l.is_finished()));
+    look_ended(over.then(|| LOOK.take()).flatten()?).err()
+}
+
 // ---- signals and programs ----------------------------------------------------------------------------------------------------------------------------------
 
 /// Why the command stops before OpenCode has run: words to say (exit code 1), a server that ended with its own (its exit code), a model that found no room in the
@@ -856,7 +881,7 @@ fn service_here(asker: &Asker, port: u16, whose: &str, model: Option<&Model>, no
         Some(Model::At(_)) => return Ok(None),
         Some(Model::Name(m)) => {
             let manifest = crate::models::Manifest::load();
-            let here = crate::models::scan(&crate::hub::hub_cache(), &manifest);
+            let here = crate::others::with_them(crate::models::scan(&crate::hub::hub_cache(), &manifest));
             match service::spec_of(m, &manifest, &here) {
                 Ok(spec) => listed_as(&spec, &manifest, &here).unwrap_or_else(|| m.to_string()),
                 Err(_) => return Ok(None),
@@ -943,13 +968,29 @@ fn in_its_own_words(why: &str) -> String {
 
 /// The model `name` loaded by the service on `port`, and what it says of itself then. `way`: how it is given a yes to the steps of a load (`the_way`).
 fn loaded_by(asker: &Asker, port: u16, name: &str, way: &str) -> Result<Up, Stop> {
-    let moving = Moving::start(&format!("reading {name} into memory"));
+    let moving = Moving::start_of(&format!("reading {name} into memory"), Some(load_there(asker, port, name)));
     let up = quietly_loaded(asker, port, name).map_err(|e| match e {
         Stop::Room(why, code) => Stop::Room(format!("{why}{}", the_way(&why, way)), code),
         e => e,
     });
     drop(moving);
     up
+}
+
+/// How far the service on `port` is with the load of `name`, asked beside the wait for it, for as long as the line of that wait stands.
+fn load_there(asker: &Asker, port: u16, name: &str) -> crate::ui::SoFar {
+    let is = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (here, asker, name) = (std::sync::Arc::downgrade(&is), asker.clone(), name.to_string());
+    std::thread::spawn(move || {
+        while let Some(is) = here.upgrade() {
+            let list = asker.ask(Role::Service, port, "/v1/models", None, ANSWER).unwrap_or(Value::Null);
+            let load = list["data"].as_array().into_iter().flatten().find(|m| m["id"] == name.as_str()).map(|m| &m["load"]);
+            *is.lock().unwrap_or_else(|e| e.into_inner()) = load.and_then(|l| Some((l["bytes"].as_u64()?, l["of"].as_u64()?)));
+            drop(is);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    Box::new(move || *is.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// `loaded_by` with nothing written on the terminal: a screen may be open there.
@@ -1440,9 +1481,11 @@ fn own_server(model: &Model, given: Option<usize>, asker: &Asker, note: &mut dyn
     }
     let log = log_for(&model)?;
     let c = to_serve(&exe, &model, start, own_word().as_deref(), &log);
-    let moving = Moving::start(&format!("reading {model} into memory"));
+    let at = log.clone();
+    let moving = Moving::start_of(&format!("reading {model} into memory"), Some(Box::new(move || crate::load_watch::of_the_server(&at))));
     let own = Own::start(c, Role::Serve, log.clone(), &asker.secret, &mut |l| moving.above(|| eprintln!("{l}")));
     drop(moving);
+    crate::load_watch::is_over(&log);
     let own = own.map_err(|stop| match stop {
         Stop::Room(why, code) => Stop::Room(why + &the_way(&std::fs::read_to_string(&log).unwrap_or_default(), &by_a_yes(&model)), code),
         stop => stop,
@@ -1636,9 +1679,9 @@ fn log_for(model: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("code-{}-{}-{}.log", short.trim_matches('-'), service::now_secs(), std::process::id())))
 }
 
-/// The name a service has for `model`, where the Hub's cache `cache` has all of it.
+/// The name a service has for `model`, where the Hub's cache `cache` has all of it, or another program keeps it here.
 fn listed_in(cache: &Path, model: &str, manifest: &crate::models::Manifest) -> Option<String> {
-    let here = crate::models::scan(cache, manifest);
+    let here = crate::others::with_them(crate::models::scan(cache, manifest));
     service::spec_of(model, manifest, &here).ok().map(|s| listed_as(&s, manifest, &here).unwrap_or_else(|| model.to_string()))
 }
 
@@ -1709,6 +1752,7 @@ fn fetched(model: &str) -> Result<Option<String>, Stop> {
     if here.is_none() {
         loads_here(&model)?;
     }
+    agent_looked_at()?;
     let got = Command::new(&exe).args(["pull", &model]).stdout(std::io::stderr()).status().map_err(|e| e.to_string())?;
     if sig::asked() {
         return Err(Stop::CtrlC);
@@ -2090,7 +2134,7 @@ fn processes() -> Vec<(u32, u32)> {
 /// `c` with this process's own terminal, waited for to its end: its exit code. This process asked to end asks it to. `held`: the listener of the address that it knows, for the `Guard` alone, where it has one.
 /// `log`: `c` has the whole screen, and what this process or a program of its own says meanwhile goes to that file: a line of a download, of a look at the models or of a warning would
 /// stand across the screen.
-fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, String> {
+fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListener>, log: Option<&Path>) -> Result<i32, Stop> {
     let mut guard = held.map(Guard::stand).transpose()?;
     let mut child = match &mut guard {
         Some(g) => g.open(name, &mut c)?,
@@ -2098,7 +2142,7 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
     };
     // (after the start: the program itself has the terminal)
     let aside = log.and_then(|at| crate::os::Aside::to(at).ok());
-    let mut told = false;
+    let (mut told, mut refused) = (false, None);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -2108,13 +2152,22 @@ fn on_this_terminal(name: &str, mut c: Command, held: Option<&std::net::TcpListe
                 drop(aside);
                 // (a program that was killed has not given the terminal back: the screen it had, the mouse, the cursor)
                 #[cfg(unix)]
-                if std::os::unix::process::ExitStatusExt::signal(&status).is_some() {
+                let killed = std::os::unix::process::ExitStatusExt::signal(&status).is_some();
+                #[cfg(not(unix))]
+                let killed = refused.is_some();
+                if killed {
                     eprint!("\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[?25h");
                 }
-                return Ok(code_of(status));
+                return refused.map_or(Ok(code_of(status)), Err);
             }
             Ok(None) => {}
-            Err(e) => return Err(format!("{name}: {e}")),
+            Err(e) => return Err(format!("{name}: {e}").into()),
+        }
+        if refused.is_none() {
+            refused = look_has_failed();
+            if refused.is_some() {
+                let _ = child.kill();
+            }
         }
         if sig::ended() && !told {
             told = true;
@@ -2400,7 +2453,11 @@ fn start_line(agent: &str, up: &Up) -> String {
 
 /// Whether the chat template of the model whose files are in `dir` has a place for tools, as the server reads it.
 fn calls_tools_in(dir: &Path) -> bool {
-    matches!(crate::chat::Chat::load(dir), Ok(Some(c)) if c.mentions("tools") && c.tools_refused().is_none())
+    matches!(crate::chat::Chat::load(dir), Ok(Some(c)) if calls_tools(&c))
+}
+
+fn calls_tools(c: &crate::chat::Chat) -> bool {
+    c.mentions("tools") && c.tools_refused().is_none()
 }
 
 /// `glyd code [MODEL] [--dir FOLDER] [--web] [--context N]`.
@@ -2620,7 +2677,8 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
     };
     // (asked of the agent with a name in the model's place: the model is not read yet)
     let probe = Up { port: 1, name: "model".into(), level: None, window: CONTEXTS[0], images: false, tools: true, thinks: None, held: 0, left_out: Vec::new() };
-    takes_settings(&agent, &folder, &env_for(a, &probe, &[], probe.port, "none")?, &probe.name)?;
+    let (agent_, folder_, env) = (agent.clone(), folder.clone(), env_for(a, &probe, &[], probe.port, "none")?);
+    LOOK.set(Some(std::thread::spawn(move || takes_settings(&agent_, &folder_, &env, &probe.name))));
 
     // (a chat length that the person chose is theirs: nothing is added to it)
     let least = if agent.ours && context.is_none() { instructions::needs(&folder) } else { None };
@@ -2670,8 +2728,12 @@ fn code_in(a: &Args) -> Result<i32, Stop> {
         }
         got => got?,
     };
+    // (a model that was loaded for it is let go of where it does not open. Glyd Code's own screen opens beside the rest of the look: it takes no question before it has Glyd's model)
+    if !(agent.ours && screen) {
+        agent_looked_at()?;
+    }
     let others = match (role, agent.ours) {
-        (Role::Service, true) => Whose::Agent.here(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
+        (Role::Service, true) => Whose::Agent.all_here(&crate::hub::hub_cache()).into_iter().filter(|n| *n != up.name).collect(),
         _ => Vec::new(),
     };
     note(start_line(agent.name(), &up));
@@ -3870,7 +3932,33 @@ mod tests {
             // one that is killed: the code a shell gives it
             let killed = f.program("killed", "kill -9 $$");
             assert_eq!(on_this_terminal("OpenCode", Command::new(killed), Some(&held), None), Ok(137));
-            assert!(on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held), None).unwrap_err().contains("OpenCode did not start"));
+            let none = on_this_terminal("OpenCode", Command::new(f.0.join("nothing")), Some(&held), None);
+            assert!(matches!(&none, Err(Stop::Why(w)) if w.contains("OpenCode did not start")), "{none:?}");
+        }
+
+        /// Glyd Code's screen opens while the look at its settings still goes on, and ends again where that finds that it would not work on Glyd's model: the reason is what is said.
+        #[test]
+        fn a_look_that_fails_ends_the_screen_that_is_open_already() {
+            let f = Folder::new("look");
+            let agent = f.program("glyd-code", "echo there > open; exec sleep 60");
+            let look = |to: PathBuf, said: Result<(), Stop>| {
+                LOOK.set(Some(std::thread::spawn(move || {
+                    while !to.exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    said
+                })));
+            };
+            let began = Instant::now();
+            look(f.0.join("open"), Err(Stop::Why("its settings turn it off".into())));
+            let mut c = Command::new(&agent);
+            c.current_dir(&f.0);
+            assert_eq!(on_this_terminal("Glyd Code", c, None, None), Err(Stop::Why("its settings turn it off".into())));
+            assert!(began.elapsed() < Duration::from_secs(30));
+            // (one that finds nothing wrong leaves it open, and is over)
+            look(f.0.join("open"), Ok(()));
+            assert_eq!(on_this_terminal("Glyd Code", Command::new(f.program("ends", "sleep 1; exit 3")), None, None), Ok(3));
+            assert_eq!(agent_looked_at(), Ok(()));
         }
 
         /// While the agent has the screen, what this process and the programs that it starts say goes to the log: the agent's own words alone are on the terminal, and after its end

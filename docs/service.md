@@ -303,8 +303,9 @@ The service serves a variant over its base: a request for it goes to the base's 
 (before the request's) and each sampling default the request does not set written into it, through the OpenAI, Anthropic and Ollama APIs alike. So two variants of one
 base load the base once. A variant that sets a context, users, a template or an adapter needs a server of its own: its base is started with them (an adapter as
 `--lora NAME=ADAPTER`, the variant's name, which the request names), and its memory is that load's.
-`/v1/models` lists each downloaded model and variant with its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting) or
-`unloaded` (a request that names it loads it), and each downloaded model with its `license` as its downloaded model card states it (as a pull gives it,
+`/v1/models` lists each downloaded model and variant, and each model that Ollama, LM Studio or llama.cpp keeps on this computer and Glyd reads (`ollama:NAME:TAG`, a file by its name; `/api/delete`
+refuses those: they are not Glyd's). Each has its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting; `load` has the `bytes` that are on the GPU, `of` those it
+takes there) or `unloaded` (a request that names it loads it), and each downloaded model with its `license` as its downloaded model card states it (as a pull gives it,
 above; null where no card of it is here, which `glyd pull` fetches), as `/api/tags` does too. It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
 base's, or its own where it sets a context), `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
 its Modelfile, its parameters and its system prompt. `POST /api/create` (Ollama's fields: `from`, `system`, `template`, `parameters`, `messages`, `license`, or an older

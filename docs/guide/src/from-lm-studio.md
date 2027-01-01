@@ -14,6 +14,8 @@ glyd run FILE.gguf                                      # or by its file's or fo
 ```
 
 - The files are read where they are. Glyd never changes, moves or deletes them, and nothing is downloaded.
+- `glyd run` and `glyd code` with no name offer them at their first start, before any download. The background service and Glyd Code have them in their lists of models: a GGUF file by its name
+  (`FILE.gguf`), an MLX model as `PUBLISHER/MODEL`. A request names one so too.
 - A quantized model has no second copy on the disk. A GGUF file named with no level runs on an NVIDIA GPU as it is and takes about its own size of the GPU's memory; an MLX model there is decoded
   as it is loaded and takes more than the file
   ([Quantized GGUF files](first-run.md#quantized-gguf-files)).

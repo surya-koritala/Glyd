@@ -205,8 +205,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 ## TLS on the listener
 
 ```bash
-glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem                                 # HTTPS
-glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem    # and a client certificate required
+GLYD_API_KEY=KEY glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem                                 # HTTPS
+GLYD_API_KEY=KEY glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem    # and a client certificate required
 ```
 
 - `--tls-cert FILE` (the server's certificate first, then its chain, PEM) and `--tls-key FILE` (its private key, PEM: PKCS#8, PKCS#1 or SEC1) serve HTTPS on the

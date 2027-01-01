@@ -24,7 +24,9 @@ glyd run ollama:MODEL            # MODEL as Ollama lists it, with its tag: ollam
   (`/usr/share/ollama/.ollama/models`), where your account may read it.
 - GGUF files that you keep in a folder of your own are found too, once it is named: `glyd config set model_folders /data/models`. `glyd ls` lists them, and
   `glyd run FILE.gguf` runs one by its name.
-- The background service takes a model by its name in Glyd's catalog or on the Hub, not `ollama:MODEL`; `glyd serve ollama:MODEL` serves one of Ollama's.
+- `glyd run` and `glyd code` with no name offer them at their first start, before anything is downloaded.
+- The background service and Glyd Code have them in their lists of models as `ollama:NAME:TAG`, and a request names one so: `"model": "ollama:NAME:TAG"`. None of them removes one:
+  that is Ollama's to do.
 
 ## Commands
 

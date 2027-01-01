@@ -264,12 +264,14 @@ install_cli() {
   [ -n "$want" ] && [ "$got" = "$want" ] || die "the download is not the file the release lists (its sha256 is $got, the release says ${want:-nothing}). Run this again; if it happens again, tell the Glyd project."
   verify_signature "$url" "$tmp/$name.tar.gz" "$name.tar.gz" release.yml
   mkdir "$tmp/x"
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd" "$name/glyd-store" "$name/LICENSE" \
+  # (the whole of it at once, since each look into it reads all of it; but for the libraries a program of one's own is linked with, which are not installed)
+  { tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" --exclude '*.a' "$name" && [ -f "$tmp/x/$name/glyd" ] && [ -f "$tmp/x/$name/glyd-store" ] && [ -f "$tmp/x/$name/LICENSE" ]; } \
     || die "the release's tarball is not laid out as this installer expects ($name/glyd, ...): run this again, or take the program from $REPO/releases."
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/NOTICE" 2>/dev/null || true  # (the credits of others' work in the programs: an earlier release's tarball has none)
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd-tray" 2>/dev/null || true  # (the menu bar's icon, glyd tray: in the Mac's tarball, from 0.42.0)
   mkdir -p "$cli.new" "$bin"  # (tried where it will live: a temporary folder can be noexec)
-  cp "$tmp/x/$name"/* "$cli.new"/
+  # (NOTICE, the credits of others' work in the programs, and glyd-tray, the icon of the menu bar or the system tray: an earlier release's tarball has none)
+  for f in glyd glyd-store LICENSE NOTICE glyd-tray; do
+    [ ! -f "$tmp/x/$name/$f" ] || cp "$tmp/x/$name/$f" "$cli.new"/ || die "could not write to $cli.new."
+  done
   "$cli.new/glyd" --version >/dev/null 2>&1 \
     || { rm -rf "$cli.new"; die "the compression program from the release does not start on this machine (the Linux x86_64 one needs a CPU with AVX2 and BMI2). Build it: cargo install --git $REPO glyd"; }
   rm -rf "$cli"
@@ -433,18 +435,20 @@ install_engine() {
   mkdir -p "$tmp/e"
   # A release from 0.33 holds glyd itself with the engine linked (and glyd-engine as a link to it): the one program, which replaces the compression program
   # of the same release beside it. An earlier release's tarball holds the engine as a program of its own, which stays beside glyd.
-  if tar -tzf "$tmp/$ename.tar.gz" "$ename/glyd" >/dev/null 2>&1; then one=glyd; else one=glyd-engine; fi
-  tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/$one" "$ename/LICENSE" \
+  # (the whole of it at once: each look into it reads all of it)
+  tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename" || die "the engine's tarball could not be unpacked: is there room in $tmp? Run this again, or take it from $REPO/releases."
+  if [ -f "$tmp/e/$ename/glyd" ]; then one=glyd; else one=glyd-engine; fi
+  { [ -f "$tmp/e/$ename/$one" ] && [ -f "$tmp/e/$ename/LICENSE" ]; } \
     || die "the engine's tarball is not laid out as this installer expects ($ename/$one, ...): run this again, or take it from $REPO/releases."
   cp "$tmp/e/$ename/LICENSE" "$cli/LICENSE-engine" || die "could not write to $cli."
   # (the credits of others' work in the engine and its kernels: an earlier release's tarball has none)
-  if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/NOTICE" 2>/dev/null; then
+  if [ -f "$tmp/e/$ename/NOTICE" ]; then
     cp "$tmp/e/$ename/NOTICE" "$cli/NOTICE-engine" || die "could not write to $cli."
   fi
-  if tar -tzf "$tmp/$ename.tar.gz" "$ename/libglyd_gpu_cuda13.so" >/dev/null 2>&1; then
+  if [ -f "$tmp/e/$ename/libglyd_gpu_cuda13.so" ]; then
     # (a release before the engine took its kernels in: its GPU library beside it, the CUDA 12 one too from 0.33.2, for a driver down to R535)
-    tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/libglyd_gpu_cuda13.so" && cp "$tmp/e/$ename/libglyd_gpu_cuda13.so" "$cli"/ || die "could not write to $cli."
-    if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/libglyd_gpu_cuda12.so" >/dev/null 2>&1; then
+    cp "$tmp/e/$ename/libglyd_gpu_cuda13.so" "$cli"/ || die "could not write to $cli."
+    if [ -f "$tmp/e/$ename/libglyd_gpu_cuda12.so" ]; then
       cp "$tmp/e/$ename/libglyd_gpu_cuda12.so" "$cli"/ || die "could not write to $cli."
       ENGINE_DRIVER_MIN=535  # (CUDA 12.2: Blackwell GPUs need 570)
     fi
@@ -461,7 +465,7 @@ install_engine() {
   fi
   # (the system tray's icon, glyd tray: from 0.42.0)
   rm -f "$cli/glyd-tray"
-  if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/glyd-tray" 2>/dev/null; then
+  if [ -f "$tmp/e/$ename/glyd-tray" ]; then
     cp "$tmp/e/$ename/glyd-tray" "$cli"/ && chmod +x "$cli/glyd-tray" || die "could not write to $cli."
   fi
   chmod +x "$cli/glyd-engine"

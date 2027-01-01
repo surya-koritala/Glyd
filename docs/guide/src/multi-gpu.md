@@ -47,7 +47,7 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   run's logits to the bit on two and four GPUs, and Qwen3.6-35B-A3B at penguin served four users at once, each reply the reply alone.
 - New and experimental, off by default: every layer across the GPUs of several Linux machines, each running the same command with its own `--group-rank`:
 
-  ```
+  ```bash
   glyd serve MODEL --group-leader 10.0.0.1:29600 --group-size 2 --group-rank 0 \
     --group-secret group.secret --group-interface eth1
   ```
@@ -66,7 +66,7 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   layer's experts, still packed, in place of a slice of every expert. Every GPU runs the pairs of token and expert that are its own, and the GPUs then
   give each other those rows and add them as one GPU does.
 
-  ```
+  ```bash
   glyd serve MODEL --group-leader 10.0.0.1:29600 --group-size 2 --group-rank 0 --group-secret group.secret --group-interface eth1 \
     --wide-experts --expert-copies 4 --expert-counts counts.json
   ```

@@ -3,7 +3,7 @@
 `glyd fit MODEL` reckons how a model will run. `glyd tune MODEL` tries it: it starts the model with one setup after another, times replies on
 each, and says which is fastest on this computer.
 
-```
+```bash
 glyd tune MODEL
 ```
 

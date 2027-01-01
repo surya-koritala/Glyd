@@ -289,10 +289,15 @@ impl Ui {
 
     /// A line that moves until the next one of its kind, or `clear_live`, for work that takes a while and says nothing of how far it is (`Moving`).
     pub fn moving(&mut self, text: &str) {
+        self.moving_of(text, None);
+    }
+
+    /// `moving` for work of which `so_far` says how much is done: that, and how long it still takes, stand behind the text.
+    pub fn moving_of(&mut self, text: &str, so_far: Option<SoFar>) {
         crate::status::STATUS.beat();
         self.clear();
         if self.tty && !self.quiet {
-            self.moving = Some(Moving::on_the_terminal(text));
+            self.moving = Some(Moving::on_the_terminal(text, so_far));
         }
     }
 
@@ -335,6 +340,9 @@ pub fn waiting() -> bool {
     WAITING.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
+/// How much is done of something, and of how much: bytes. None: that cannot be said (yet). It is asked at each turn of the line, and answers at once.
+pub type SoFar = Box<dyn FnMut() -> Option<(u64, u64)> + Send>;
+
 struct Line {
     text: String,
     over: bool,
@@ -362,8 +370,13 @@ impl Moving {
 
     /// On the terminal of the standard error, where it is one; else nothing is printed.
     pub fn start(text: &str) -> Moving {
+        Moving::start_of(text, None)
+    }
+
+    /// `start` for work of which `so_far` says how much is done.
+    pub fn start_of(text: &str, so_far: Option<SoFar>) -> Moving {
         match Ui::new().tty {
-            true => Moving::on_the_terminal(text).counted(),
+            true => Moving::on_the_terminal(text, so_far).counted(),
             false => Moving::unseen(),
         }
     }
@@ -384,9 +397,10 @@ impl Moving {
         self
     }
 
-    fn on_the_terminal(text: &str) -> Moving {
+    fn on_the_terminal(text: &str, so_far: Option<SoFar>) -> Moving {
         Moving::to(
             text,
+            so_far,
             Box::new(|s| {
                 let mut e = std::io::stderr();
                 let _ = e.write_all(s.as_bytes());
@@ -395,10 +409,11 @@ impl Moving {
         )
     }
 
-    fn to(text: &str, out: Box<dyn FnMut(&str) + Send>) -> Moving {
+    fn to(text: &str, mut so_far: Option<SoFar>, out: Box<dyn FnMut(&str) + Send>) -> Moving {
         let shared = Arc::new((Mutex::new(Line { text: said(text), over: false, shown: false, out }), Condvar::new()));
         let theirs = shared.clone();
         let since = Instant::now();
+        let mut to_go = ToGo::default();
         let turns = move || {
             let (line, told) = &*theirs;
             let mut l = line.lock().unwrap_or_else(|p| p.into_inner());
@@ -407,8 +422,10 @@ impl Moving {
                 if l.over {
                     return;
                 }
+                let now = since.elapsed().as_secs_f64();
+                let behind = so_far.as_mut().and_then(|f| f()).map_or(String::new(), |(done, all)| done_and_left(&mut to_go, now, done, all));
                 if turn >= Moving::FIRST {
-                    let t = format!("{} {}, {}", ['|', '/', '-', '\\'][turn % 4], l.text, fmt_time(since.elapsed().as_secs_f64()));
+                    let t = format!("{} {}{behind}, {}", ['|', '/', '-', '\\'][turn % 4], l.text, fmt_time(now));
                     let t: String = t.chars().take(columns().saturating_sub(1)).collect();
                     (l.out)(&format!("\r\x1b[K{t}"));
                     l.shown = true;
@@ -447,6 +464,12 @@ impl Drop for Moving {
         }
         self.line().erase();
     }
+}
+
+/// How far something is, `done` of `all` bytes `now` seconds after its start, and how long it still takes where that is known: ` (9.1/17 GB, 8s left)`.
+fn done_and_left(to_go: &mut ToGo, now: f64, done: u64, all: u64) -> String {
+    let left = to_go.at(now, done, all.saturating_sub(done)).map(|s| format!(", {} left", fmt_time(s))).unwrap_or_default();
+    format!(" ({}{left})", of_short(done, all))
 }
 
 /// The seconds at the start of a line that say nothing of its pace: a connection gets faster by the second.
@@ -617,7 +640,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(String::new()));
         let to = |text: &str| {
             let s = seen.clone();
-            Moving::to(text, Box::new(move |t| s.lock().unwrap().push_str(t)))
+            Moving::to(text, None, Box::new(move |t| s.lock().unwrap().push_str(t)))
         };
         let until = |what: &dyn Fn(&str) -> bool| {
             let end = Instant::now() + Duration::from_secs(20);
@@ -646,6 +669,29 @@ mod tests {
         until(&|s| s.contains(" reading a:8b, "));
         ui.clear_live();
         assert!(ui.moving.is_none() && seen.lock().unwrap().ends_with("\r\x1b[K"));
+    }
+
+    /// A wait whose work can be counted says how far it is at once, and how long it still takes once its pace is known.
+    #[test]
+    fn a_load_says_how_far_it_is_and_how_long_still() {
+        let mut to_go = ToGo::default();
+        let said: Vec<String> = (0..20).map(|s| done_and_left(&mut to_go, s as f64, s * 850_000_000, 17_000_000_000)).collect();
+        assert_eq!((said[0].as_str(), said[4].as_str()), (" (0.0/17.0 GB)", " (3.4/17.0 GB)"));
+        assert_eq!(said[12], " (10.2/17.0 GB, 8s left)");
+        let (at, seen) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(String::new())));
+        let (asked, s) = (at.clone(), seen.clone());
+        let m = Moving::to("Reading a:8b", Some(Box::new(move || *asked.lock().unwrap())), Box::new(move |t| s.lock().unwrap().push_str(t)));
+        let until = |what: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !seen.lock().unwrap().contains(what) {
+                assert!(Instant::now() < end, "{what}: {:?}", seen.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(" Reading a:8b, ");
+        *at.lock().unwrap() = Some((4_500_000_000, 9_000_000_000));
+        until(" Reading a:8b (4.5/9.0 GB), ");
+        drop(m);
     }
 
     /// Where no model was named the lines about the plan are not said, but with a refusal; what a person waits for is.

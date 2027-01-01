@@ -3,6 +3,8 @@
 //! is written on one of the pages is tested from then on, and one that this file does not know how to run fails it.
 
 #[cfg(all(target_os = "linux", feature = "dev"))]
+mod guide;
+#[cfg(all(target_os = "linux", feature = "dev"))]
 mod run;
 
 use glyd_engine::args::Args;
@@ -27,6 +29,7 @@ const ELSEWHERE: &[(&str, Elsewhere, &str)] = &[
     ("--max-loras N", Elsewhere::Gpu, "the adapters' places on a GPU"),
     ("--draft DIR", Elsewhere::Gpu, "a draft model guesses on a GPU: the CPU backend has none"),
     ("--kv-host-memory GIB", Elsewhere::Gpu, "the computer's memory behind a GPU's"),
+    ("glyd code", Elsewhere::Read, "a terminal, and Glyd Code: code/walk.ts has them"),
 ];
 
 /// Paths of other programs that the pages name as they name a route, `/...`.

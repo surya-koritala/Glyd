@@ -21,7 +21,7 @@
 //! address, so the requests that manage the server (which are taken from this computer's own address, with the account's secret) are not served on it.
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -157,8 +157,18 @@ pub(crate) fn bind(path: &Path) -> Result<(UnixListener, PathBuf), String> {
     let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = path.file_name().ok_or_else(|| format!("{}: a socket's path names a file, not a folder", path.display()))?.to_owned();
     let dir = path.parent().ok_or_else(|| format!("{}: no folder to make it in", path.display()))?;
+    // (the socket's folder may not be there yet, as ~/.glyd is not at first: it is made for this account alone, in a folder that is there, and looked at as any other)
+    let made = match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(format!("{}: the folder is not there and cannot be made ({e})", dir.display())),
+    };
     // (the folder resolved and looked at before anything is asked of what is in it, and the socket made at the resolved path: a link in the path is followed here, once)
-    let (dir, ident) = checked_folder(dir)?;
+    let (dir, ident) = checked_folder(dir).inspect_err(|_| {
+        if made {
+            let _ = std::fs::remove_dir(dir);
+        }
+    })?;
     // (the private folders a start killed in its bind left there, ours and empty: taken away)
     clear_left(&dir);
     let path = dir.join(name);
@@ -791,6 +801,22 @@ pub(crate) mod tests {
         let d = private_dir("usual");
         assert!(bind(&d.join("s.sock")).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The folder of the usual path (~/.glyd) is not there at first: it is made, the account's own; one in a folder that is not there is not, and one that would be refused does not stay.
+    #[test]
+    fn a_folder_that_is_not_there_is_made_for_the_account_alone() {
+        let home = private_dir("home");
+        let (l, at) = bind(&home.join(".glyd/glyd.sock")).expect("its folder is made");
+        assert_eq!((mode(at.parent().unwrap()) & 0o777, mode(&at)), (0o700, 0o600));
+        drop(l);
+        let e = bind(&home.join("no/such/glyd.sock")).map(|_| ()).unwrap_err();
+        assert!(e.contains("is not there and cannot be made") && !home.join("no").exists(), "{e}");
+        let open = home.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(bind(&open.join("mine/glyd.sock")).is_err() && !open.join("mine").exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A folder, or an ancestor, owned by another account is refused whatever its mode (where the test may make one: as root).

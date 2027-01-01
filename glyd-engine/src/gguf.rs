@@ -1991,7 +1991,7 @@ pub mod made;
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::made::{sized_model, Build};
+    use super::made::{sized_model, Build, TEMPLATE};
     use super::*;
 
     fn bf16s(v: &[f32]) -> Vec<u8> {
@@ -2034,7 +2034,7 @@ pub(crate) mod tests {
 
     /// `tiny_parts` of `hidden` channels, each tensor stored as `stored(its name, its values)` says: its type and its bytes.
     fn tiny_model(parts: usize, hidden: u64, stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
-        sized_model(parts, hidden, [2, 1, 2, 8, 0, 128], stored)
+        sized_model(parts, hidden, [2, 1, 2, 8, 0, 128], TEMPLATE, stored)
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -2980,7 +2980,7 @@ pub(crate) mod tests {
         let dir = temp("held");
         // (four heads of 64 channels, a feed-forward of 512, 320 tokens: every matrix of 256 rows and columns or more)
         let file = |ffn_gate: u32, ffn_up: u32| {
-            sized_model(1, 256, [4, 4, 64, 512, 59, 128], &|name, x| {
+            sized_model(1, 256, [4, 4, 64, 512, 59, 128], TEMPLATE, &|name, x| {
                 let ty = match name {
                     n if n.contains("norm") => return (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     "token_embd.weight" | "blk.0.attn_v.weight" => q::Q6_K,
@@ -3072,7 +3072,7 @@ pub(crate) mod tests {
         let dir = temp("as-it-is");
         let file = dir.join("small-Q4_K_M.gguf");
         // (two heads of 128 channels, which a plan takes)
-        let model = sized_model(1, 256, [2, 2, 128, 512, 59, 65536], &|name, x| match name.contains("norm") {
+        let model = sized_model(1, 256, [2, 2, 128, 512, 59, 65536], TEMPLATE, &|name, x| match name.contains("norm") {
             true => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
             false => (gguf_quant::Q4_K, crate::gguf_held::blocks(gguf_quant::Q4_K, x.len(), &mut (name.len() as u64 * 977))),
         });

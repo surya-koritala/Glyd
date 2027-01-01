@@ -1212,11 +1212,35 @@ impl Models {
     }
 }
 
-/// The model a request names, as the service can serve it: a short name or a Hub id that is downloaded. Err: (status, message) for the client.
+/// The model that another program keeps and `name` names, with the level that may stand after it. One that Glyd has downloaded under the same name is that one.
+fn of_another_program(name: &str, local: &[models::Local]) -> Option<Spec> {
+    // (Ollama's own names have no case, and one with no tag is its `latest`)
+    let is = |l: &models::Local, n: &str| match crate::others::is_ollama(n) {
+        true => l.repo.eq_ignore_ascii_case(n) || l.repo.strip_suffix(":latest").is_some_and(|r| r.eq_ignore_ascii_case(n)),
+        false => l.repo == n,
+    };
+    let named = |n: &str| local.iter().find(|l| is(l, n)).and_then(|l| Some((l.repo.as_str(), l.kept_by.as_ref()?)));
+    let ((repo, by), level) = match named(name) {
+        Some(one) => (one, ""),
+        None => {
+            let (of, level) = crate::levels::split_tag(name);
+            crate::levels::by_name(&level?)?;
+            (named(of)?, &name[of.len()..])
+        }
+    };
+    let at_level = |s: &str| format!("{s}{level}");
+    Some(Spec { arg: at_level(repo), name: at_level(repo), serve: Some(at_level(&by.word)), ..Spec::default() })
+}
+
+/// The model a request names, as the service can serve it: a short name or a Hub id that is downloaded, or a model that another program keeps here, by the name that
+/// the lists have for it. Err: (status, message) for the client.
 pub fn spec_of(name: &str, manifest: &Manifest, local: &[models::Local]) -> Result<Spec, (u16, String)> {
     let not_found = |m: String| (404u16, m);
     if name.is_empty() {
         return Err(not_found("the request names no model (\"model\": a name from /v1/models)".into()));
+    }
+    if let Some(spec) = of_another_program(name, local) {
+        return Ok(spec);
     }
     let (repo, level, shown) = match models::resolve(name, manifest) {
         Ok(Some(r)) => (r.repo.clone(), r.level.clone(), r.name),
@@ -1693,6 +1717,30 @@ impl Launcher for Processes {
     }
 }
 
+/// The loads that go on now, by their models' keys: the bytes that are on the GPU, of those that the plan holds.
+static LOADS: std::sync::Mutex<std::collections::BTreeMap<String, (u64, u64)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// One of `LOADS`, for as long as it goes on.
+struct Loads<'a> {
+    arg: &'a str,
+    log: &'a Path,
+}
+
+impl Loads<'_> {
+    fn look(&self) {
+        if let Some(said) = crate::load_watch::of_the_server(self.log) {
+            LOADS.lock().unwrap_or_else(|e| e.into_inner()).insert(self.arg.to_string(), said);
+        }
+    }
+}
+
+impl Drop for Loads<'_> {
+    fn drop(&mut self) {
+        LOADS.lock().unwrap_or_else(|e| e.into_inner()).remove(self.arg);
+        crate::load_watch::is_over(self.log);
+    }
+}
+
 impl Processes {
     /// `Launcher::start`, with this program or with what `to` says.
     fn start_with(&self, spec: &Spec, to: Option<&crate::backend::Again>) -> Result<Box<dyn Handle>, String> {
@@ -1740,7 +1788,9 @@ impl Processes {
         cmd.envs(crate::config::current().filter(|r| r.file.mcp.is_some()).and_then(|r| r.file.path.clone()).map(|p| (crate::mcp::FROM_FILE, p)));
         let mut child = Child { child: cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?, port: 0, grace: self.stop };
         let t0 = Instant::now();
+        let goes = Loads { arg: &spec.arg, log: &log };
         loop {
+            goes.look();
             if let Ok(Some(status)) = child.child.try_wait() {
                 return Err(format!("the worker for {} ended ({status}) before it was ready; its log, {}:\n{}", spec.arg, log.display(), tail(&log, 8)));
             }
@@ -3566,6 +3616,12 @@ fn client_left(s: &mut Stream) -> bool {
     left
 }
 
+/// Why `l` is not removed here, where another program keeps it. None: it is Glyd's own download.
+pub(crate) fn not_ours(l: &models::Local) -> Option<String> {
+    let by = l.kept_by.as_ref()?;
+    Some(format!("{} is {}'s model. Glyd reads it where it is and never deletes it: remove it in {}", l.repo, by.program, by.program))
+}
+
 /// The name a downloaded model is listed by (`/v1/models`, `/api/tags`): its manifest name, with its level where it is not penguin, else its repo.
 pub(crate) fn local_id(l: &models::Local) -> String {
     l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone())
@@ -3785,6 +3841,14 @@ impl Server {
             .iter()
             .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id), "reply_room": room(id)}))
             .collect();
+        // (of one that is loading: the bytes that are on the GPU, of those that it takes there)
+        for d in data.iter_mut().filter(|d| d["status"] == "loading") {
+            let key = d["id"].as_str().and_then(key_of);
+            let goes = key.and_then(|k| LOADS.lock().unwrap_or_else(|e| e.into_inner()).get(&k).copied());
+            if let Some((done, total)) = goes {
+                d["load"] = serde_json::json!({"bytes": done, "of": total});
+            }
+        }
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
             data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true, "status": status(&v.name)}));
@@ -4139,6 +4203,9 @@ impl Server {
                 self.pool.events.emit("deleted", &x.name, &x.from, serde_json::json!({ "freed_bytes": 0 }));
                 return Ok(serde_json::json!({"model": x.name, "removed": [], "freed_bytes": 0}));
             }
+        }
+        if let Some(why) = (self.local)().iter().find(|l| l.repo == name).and_then(not_ours) {
+            return Err((400, why));
         }
         let (repo, level) = hub_model(name, &self.manifest)?;
         let repos = models::repos_of(&repo, level.as_deref()).map_err(|why| (400, why))?;
@@ -6161,7 +6228,7 @@ pub fn run(a: &Args) -> i32 {
     }
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
-    let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
+    let local = Box::new(move || crate::others::with_them(models::scan(&crate::hub::hub_cache(), &scan_with)));
     let admin =
         Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage"), unsigned_local: a.has("allow-unsigned-local") };
     let (allow_pull, remote, unsigned_local) = (admin.allow_pull, admin.remote, admin.unsigned_local);
@@ -7581,7 +7648,7 @@ pub fn attach(a: &Args, opening: &crate::cli::Opening) -> Option<i32> {
     let model = a.pos.get(1)?.clone();
     // (a model that is not downloaded is the run's own to download: it is not asked of the service, which loads only what is there)
     let manifest = Manifest::load();
-    spec_of(&model, &manifest, &models::scan(&crate::hub::hub_cache(), &manifest)).ok()?;
+    spec_of(&model, &manifest, &crate::others::with_them(models::scan(&crate::hub::hub_cache(), &manifest))).ok()?;
     let name = model.clone();
     eprintln!("glyd run: {name} through the service on port {port} (GLYD_SERVICE=0: a copy of its own)");
     // (its page is the service's own, opened on this model)
@@ -7992,7 +8059,10 @@ pub(crate) mod tests {
     fn a_request_names_a_downloaded_model_or_is_refused_with_what_to_do() {
         let m = Manifest::load();
         let local = |repos: &[&str]| -> Vec<models::Local> {
-            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
+            repos
+                .iter()
+                .map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None, kept_by: None })
+                .collect()
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
@@ -8298,7 +8368,7 @@ pub(crate) mod tests {
         let context = x.flags.iter().find(|f| f.0 == "context").cloned();
         assert_eq!((context, x.keep_alive, x.pin), (Some(("context".to_string(), Some("4096".to_string()))), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
-        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
+        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None, kept_by: None }];
         let m = Manifest::load();
         assert_eq!(models.spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own.pin)), Ok(("a/x:wren".to_string(), true)));
         assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
@@ -9069,6 +9139,46 @@ pub(crate) mod tests {
         assert_eq!(f.starts.load(Ordering::SeqCst), 0, "no model was started by these");
     }
 
+    /// A model that another program keeps is asked for by the name that the lists have for it, is served from where it is, and is removed by nothing here. One that Glyd has
+    /// downloaded under the same name is the download.
+    #[test]
+    fn a_model_of_another_program_is_served_by_its_name_and_never_removed() {
+        let m = Manifest::load();
+        let of = |name: &str, program, word: &str| models::Local {
+            repo: name.into(),
+            bytes: 1,
+            level: "gguf".into(),
+            name: None,
+            license: None,
+            part: None,
+            kept_by: Some(models::KeptBy { program, word: word.into() }),
+        };
+        let local = [
+            of("ollama:small:latest", "Ollama", "ollama:small:latest"),
+            of("ollama:small:wren", "Ollama", "ollama:small:wren"),
+            of("Small-Q4_K_M.gguf", "LM Studio", "/home/me/.lmstudio/models/maker/Small/Small-Q4_K_M.gguf"),
+            of("maker/folder", "LM Studio", "/home/me/.lmstudio/models/maker/folder"),
+        ];
+        let asked = |name: &str| spec_of(name, &m, &local).map(|s| (s.arg, s.serve.unwrap_or_default()));
+        let is = |name: &str, arg: &str, word: &str| assert_eq!(asked(name), Ok((arg.to_string(), word.to_string())), "{name}");
+        is("ollama:small:latest", "ollama:small:latest", "ollama:small:latest");
+        is("ollama:Small", "ollama:small:latest", "ollama:small:latest");
+        is("ollama:small:latest:kestrel", "ollama:small:latest:kestrel", "ollama:small:latest:kestrel");
+        // (a tag of Ollama's before a level of the same name)
+        is("ollama:small:wren", "ollama:small:wren", "ollama:small:wren");
+        is("Small-Q4_K_M.gguf:wren", "Small-Q4_K_M.gguf:wren", "/home/me/.lmstudio/models/maker/Small/Small-Q4_K_M.gguf:wren");
+        is("maker/folder", "maker/folder", "/home/me/.lmstudio/models/maker/folder");
+        // (no path, and no model that is not on the list, is served)
+        for name in ["/home/me/.lmstudio/models/maker/folder", "ollama:other", "../Small-Q4_K_M.gguf", "maker/other"] {
+            assert_eq!(asked(name).unwrap_err().0, 404, "{name}");
+        }
+        let downloaded = models::Local { kept_by: None, ..of("maker/folder", "Ollama", "") };
+        let both = crate::others::beside(vec![downloaded], &local);
+        assert_eq!((both.len(), spec_of("maker/folder", &m, &both).unwrap().serve), (4, None));
+        assert!(local.iter().all(|l| not_ours(l).is_some_and(|w| w.contains("never deletes it"))) && not_ours(&both[0]).is_none());
+        assert_eq!(listed(&local, &[], &|_| None), local.iter().map(|l| l.repo.clone()).collect::<Vec<_>>());
+    }
+
     #[test]
     fn a_model_loaded_at_a_level_packed_here_is_in_the_list_by_the_name_it_was_asked_for() {
         let m = Manifest::load();
@@ -9080,6 +9190,7 @@ pub(crate) mod tests {
             name: name.map(str::to_string),
             license: None,
             part: None,
+            kept_by: None,
         };
         let local = [of(entry("qwen3.8:27b").repo, Some("qwen3.8:27b")), of("org/other".into(), None)];
         let key_of = |id: &str| spec_of(id, &m, &local).ok().map(|s| s.arg);
@@ -9248,7 +9359,7 @@ pub(crate) mod tests {
         let more = f.clone();
         let have = move || {
             let all = ["a/x", "a/y", "a/z"].map(String::from).into_iter().chain(more.here.lock().unwrap().clone());
-            all.map(|repo| models::Local { repo, bytes: 1, level: "penguin".into(), name: None, license: None, part: None }).collect()
+            all.map(|repo| models::Local { repo, bytes: 1, level: "penguin".into(), name: None, license: None, part: None, kept_by: None }).collect()
         };
         let none = Store {
             cache: PathBuf::from("no-cache"),
@@ -9603,7 +9714,7 @@ pub(crate) mod tests {
         let (a, b) = (std::net::Ipv4Addr::new(127, 0, 0, 2), std::net::Ipv4Addr::new(127, 0, 0, 3));
         let conns = crate::server::conns::Conns::new(crate::server::conns::Limits { open: 64, per_address: 2, body_per_address: 0 });
         let fronts = Arc::new(Fronts { conns: conns.clone(), queues: Mutex::default() });
-        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None }];
+        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None, part: None, kept_by: None }];
         let none = Store {
             cache: PathBuf::from("no-cache"),
             packed: PathBuf::from("no-packed"),

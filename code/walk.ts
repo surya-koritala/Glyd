@@ -8,11 +8,11 @@
 // Each check has what a person would see were it not so. Where one fails, OUT has the terminal's screen, all that was written to it, the page's picture and the logs.
 import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { Chrome, type Tab } from "./chrome"
-import { ANSWER, Hub, MODELS, tiny } from "./hub"
+import { ANSWER, EDIT, gguf, Hub, MODELS, tiny, WRITER, WRITES } from "./hub"
 import { Computer, ctrlC, flat, Missing, run, type Window, windows } from "./person"
 
 const words = process.argv.slice(2)
@@ -78,7 +78,8 @@ const name = path.basename(archive)
 await copyFile(archive, path.join(release, name))
 await writeFile(path.join(release, "SHA256SUMS"), `${createHash("sha256").update(await readFile(archive)).digest("hex")}  ${name}\n`)
 await tiny(path.join(release, "tiny"), model)
-const hub = await Hub.of(model, path.join(release, "tiny"))
+await tiny(path.join(release, "writer"), model, EDIT)
+const hub = await Hub.of(model, path.join(release, "tiny"), path.join(release, "writer"))
 const given = {
   HF_ENDPOINT: `http://127.0.0.1:${hub.port}`,
   GLYD_MODELS: await hub.catalog(path.join(release, "models.json")),
@@ -152,6 +153,92 @@ const parts: Record<string, () => Promise<void>> = {
       await window.ends(30)
       must(hub.sent < HEAD, `${hub.sent} bytes of a model came down`)
       await nothingLeft(one)
+    })
+  },
+
+  /** Somebody who has run models with Ollama and LM Studio until now. */
+  async moving() {
+    const one = await computer()
+    const template = (JSON.parse(await readFile(path.join(release, "tiny", "tokenizer_config.json"), "utf8")) as { chat_template: string }).chat_template
+    const [file, store, lm] = [gguf(template), path.join(one.home, ".ollama", "models"), path.join(one.home, ".lmstudio", "models", "maker", "Small-mlx")]
+    const sum = createHash("sha256").update(file).digest("hex")
+    const manifest = path.join(store, "manifests", "registry.ollama.ai", "library", "small")
+    for (const folder of [path.join(store, "blobs"), manifest]) await mkdir(folder, { recursive: true })
+    await writeFile(path.join(store, "blobs", `sha256-${sum}`), file)
+    await writeFile(path.join(manifest, "latest"), JSON.stringify({ schemaVersion: 2, layers: [{ mediaType: "application/vnd.ollama.image.model", digest: `sha256:${sum}`, size: file.length }] }))
+    await cp(path.join(release, "tiny"), lm, { recursive: true })
+    const theirs = async () => (await Promise.all([store, lm].map(async (at) => (await readdir(at, { recursive: true })).toSorted().join("\n")))).join("\n")
+    const before = await theirs()
+    const asked_ = hub.asked.length
+    await holds("glyd alone offers the models that are here already, before any download", "a download of gigabytes, though Ollama has a model that runs", async () => {
+      const window = open(one, [])
+      await window.see("Which one? [1]", 120)
+      const text = window.shown()
+      must(/ollama:small:latest +Ollama, /.test(text) && /maker\/Small-mlx +LM Studio, /.test(text), `it does not list both:\n${text}`)
+      must(hub.asked.length === asked_, `the Hub was asked: ${hub.asked.slice(asked_).join(", ")}`)
+      const at = /(\d) +ollama:small:latest/.exec(text)![1]
+      window.type(`${at}\r`)
+      await window.see(/>>>|\/bye/, 120)
+      window.type("Say hello.\r")
+      await window.see(ANSWER, 120)
+      window.type("/bye\r")
+      await window.ends(60)
+      must(hub.asked.length === asked_, `the Hub was asked: ${hub.asked.slice(asked_).join(", ")}`)
+    })
+    await holds("the next time it opens that one and asks nothing", "the same question at every start", async () => {
+      const window = open(one, [])
+      await window.see(/>>>|\/bye/, 120)
+      must(!/Which one/.test(window.said()) && /ollama:small:latest is opened, the model of the last time/.test(window.said()), window.shown())
+      window.type("/bye\r")
+      await window.ends(60)
+      await nothingLeft(one)
+    })
+    let window = open(one, ["code"])
+    await holds("glyd code offers them too, and the one that is chosen answers", "a coding agent that wants gigabytes first", async () => {
+      await window.see("Which one? [1]", 120)
+      const at = /(\d) +maker\/Small-mlx/.exec(window.shown())?.[1]
+      must(at, `LM Studio's is not listed:\n${window.shown()}`)
+      window.type(`${at}\r`)
+      await window.see(/Ask anything/, 240)
+      await asked(window, "Say hello.")
+      must(hub.sent < HEAD, `${hub.sent} bytes of a model came down`)
+    })
+    await holds("the others stand in Glyd Code's list of models, and answer when they are chosen", "one model alone, and no way to the others", async () => {
+      const list = (await one.ask("GET", "/v1/models")).data as { id: string; status: string }[]
+      must(["ollama:small:latest", "maker/Small-mlx"].every((id) => list.some((m) => m.id === id)), `the service has ${JSON.stringify(list)}`)
+      window.type("/models")
+      await Bun.sleep(700)
+      window.type("\r")
+      await window.see(/Search models|To download/i, 60)
+      window.type("ollama")
+      await window.see(/ollama:small/i, 20)
+      await Bun.sleep(700)
+      window.type("\r")
+      await Bun.sleep(1500)
+      const from = window.stream.length
+      await asked(window, "And who answers now?", 600)
+      const now_ = ((await one.ask("GET", "/v1/models")).data as { id: string; status: string }[]).find((m) => m.status === "loaded" && m.id === "ollama:small:latest")
+      must(now_, `Ollama's is not the one that answered:\n${window.said(from)}`)
+    })
+    await holds("a model of another program is not Glyd's to remove", "their Ollama has lost a model", async () => {
+      const gone = await one.ask("DELETE", "/api/delete", { model: "ollama:small:latest" })
+      must(/remove it in Ollama/.test(JSON.stringify(gone)), `it says ${JSON.stringify(gone)}`)
+      must((await theirs()) === before, `their folders have changed:\n${await theirs()}`)
+      must(createHash("sha256").update(await readFile(path.join(store, "blobs", `sha256-${sum}`))).digest("hex") === sum, "Ollama's file is another")
+    })
+    await quits(window)
+    await nothingLeft(one)
+    const fresh = await computer()
+    await cp(store, path.join(fresh.home, ".ollama", "models"), { recursive: true })
+    await holds("d leads to the download that suits this computer, which is asked about", "no way to a better model than the old one", async () => {
+      window = open(fresh, [])
+      await window.see("Which one? [1]", 120)
+      window.type("d\r")
+      await window.see(/\[Y\/n/, 120)
+      must(/download of [\d.]+ [GM]B/.test(flat(window.shown())), `the question does not say how large:\n${window.shown()}`)
+      window.type("n\r")
+      await window.ends(30)
+      must(hub.sent < HEAD, `${hub.sent} bytes of a model came down`)
     })
   },
 
@@ -290,6 +377,120 @@ const parts: Record<string, () => Promise<void>> = {
       must((await tokens()) === 49_152 && !/instructions are long/.test(again.said()), `the chat length is ${await tokens()}:\n${again.said().slice(0, 800)}`)
       await quits(again)
     })
+  },
+
+  /**
+   * The first ten minutes, step by step, from the line that installs Glyd to a coding agent's first edit: how long a person waits at each, and what comes over the network meanwhile; of the
+   * release in --old too, where it is given. The line is as fast as it goes here and the model as small as one can be, so the seconds are Glyd's own and this computer's: a real
+   * download and a real model come on top.
+   */
+  async minutes() {
+    type Step = { step: string; ms: number; first: number; bytes: number }
+    const size = async (folder: string, of: RegExp) => (await Promise.all((await readdir(folder)).filter((name) => of.test(name)).map(async (name) => (await stat(path.join(folder, name))).size))).reduce((all, one) => all + one, 0)
+    const walked = async (program: string, more: Record<string, string>, bytes: number) => {
+      const steps: Step[] = []
+      let [since, sent, first] = [Date.now(), hub.sent, 0]
+      let window: Window | undefined
+      let from = 0
+      const begin = (next?: Window) => ([since, sent, first, window, from] = [Date.now(), hub.sent, 0, next ?? window, next ? 0 : (window?.stream.length ?? 0)])
+      // (what a person sees first, be it a line or a mark that turns)
+      const until = async (what: string | RegExp, seconds: number) => {
+        const end = { over: false }
+        const looks = (async () => {
+          while (!end.over && !first) {
+            if ((window?.stream.length ?? 0) > from) first = Date.now() - since
+            await Bun.sleep(10)
+          }
+        })()
+        await window!.see(what, seconds).finally(() => (end.over = true))
+        await looks
+      }
+      const took = (step: string, bytes = hub.sent - sent) => {
+        steps.push({ step, ms: Date.now() - since, first: first || Date.now() - since, bytes })
+        begin()
+      }
+      // (nothing of Glyd's is on this computer yet)
+      const one = (now.computer = await Computer.of(program, { ...given, ...more }))
+      begin((now.window = one.open([])))
+      await until(/\[Y\/n/, 120)
+      took("glyd: what it offers, and its question")
+      // (the small one: what a large one thinks about is the model's own time)
+      window!.type("m\r")
+      await window!.see("Which one is downloaded?", 60)
+      const at = /(\d) +smaller:1b/.exec(window!.shown())![1]
+      begin()
+      window!.type(`${at}\r`)
+      await until(/>>>|\/bye/, 300)
+      took("the model, once its files are here: checked and loaded")
+      window!.type("Say hello.\r")
+      await until(ANSWER, 120)
+      took("the first answer")
+      window!.type("/bye\r")
+      await window!.ends(60)
+      begin((now.window = one.open(["code", WRITER])))
+      await until("[Y/n]", 120)
+      took("glyd code: its question")
+      window!.type("\r")
+      await until(/Glyd Code works on|Ask anything/, 300)
+      took("Glyd Code, once it is here: unpacked; its model loaded", bytes)
+      await until(/Ask anything/, 240)
+      took("Glyd Code's screen")
+      window!.type("Write a file that says hello.")
+      await Bun.sleep(300)
+      begin()
+      window!.type("\r")
+      const file = path.join(one.home, "work", WRITES.file)
+      for (const end = Date.now() + 300_000; !existsSync(file); await Bun.sleep(20)) {
+        // (where the agent may not write by itself the person is asked)
+        if (/Allow once/.test(window!.screen.text())) window!.type("\r")
+        must(Date.now() < end && !window!.over, `no file came:\n${window!.shown()}`)
+      }
+      took("the question read, and the file written")
+      must((await readFile(file, "utf8")).trim() === WRITES.text, "the file says something else")
+      window!.type("\x1b")
+      await Bun.sleep(300)
+      window!.type("\x1b")
+      await Bun.sleep(1000)
+      await quits(window!)
+      begin((now.window = one.open(["code"])))
+      await until(/Ask anything/, 240)
+      took("glyd code the next day, to its screen")
+      await quits(window!)
+      await nothingLeft(one)
+      return steps
+    }
+    const installed = async (by: string) => {
+      const more = { GLYD_RELEASE_URL: url(old!), GLYD_NO_SERVICE: "1", GLYD_NO_START: "1", GLYD_NO_PATH: "1", ...(process.platform === "linux" && { GLYD_ENGINE: "cpu" }) }
+      const one = (now.computer = await Computer.of(glyd!, { ...given, ...more }))
+      const began = Date.now()
+      const done = await one.does(windows ? ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", by] : ["/bin/sh", by])
+      const program = windows ? path.join(one.env.LOCALAPPDATA!, "Glyd", "glyd.exe") : path.join(one.home, ".local", "bin", "glyd")
+      must(done.code === 0 && existsSync(program), done.said.slice(-2000))
+      const ms = Date.now() - began
+      return { program, steps: [{ step: "installed: checked, unpacked, in its place", ms, first: ms, bytes: await size(old!, /^glyd-(?:v|core|engine|backend).*\.(?:tar\.gz|zip)$/) }] as Step[] }
+    }
+    const installer = windows ? "install.ps1" : "install.sh"
+    const columns: [name: string, steps: Step[]][] = []
+    if (old)
+      await holds("from the line that installs the earlier release to its agent's first edit", "a wait with nothing said", async () => {
+        const { program, steps } = await installed(path.join(old, installer))
+        columns.push(["before", [...steps, ...(await walked(program, { GLYD_RELEASE_URL: url(old) }, await size(old, /^glyd-code-.*\.(?:tar\.gz|zip)$/)))]])
+      })
+    await holds("from the line that installs Glyd to a coding agent's first edit", "a wait with nothing said", async () => {
+      const steps = old ? (await installed(path.join(import.meta.dir, "..", "scripts", installer))).steps : []
+      columns.push(["now", [...steps, ...(await walked(glyd!, {}, (await stat(archive!)).size))]])
+    })
+    const seconds = (ms: number) => (ms / 1000).toFixed(1).padStart(6)
+    const names = [...new Set(columns.flatMap(([, steps]) => steps.map((one) => one.step)))]
+    const wide = Math.max(...names.map((name) => name.length))
+    console.log(`  ${"".padEnd(wide)}  ${columns.map(([name]) => `${name}: first sign, done, network`.padEnd(32)).join("")}`)
+    for (const name of names) {
+      const cell = (steps: Step[]) => {
+        const one = steps.find((step) => step.step === name)
+        return (one ? `${seconds(one.first)} s ${seconds(one.ms)} s ${one.bytes > 50_000 ? `${(one.bytes / 1e6).toFixed(1).padStart(7)} MB` : ""}` : "").padEnd(32)
+      }
+      console.log(`  ${name.padEnd(wide)}  ${columns.map(([, steps]) => cell(steps)).join("")}`)
+    }
   },
 
   async update() {

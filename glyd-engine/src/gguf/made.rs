@@ -5,12 +5,23 @@ use super::*;
 /// A one-layer Qwen3 of 256 channels and a context of 4,096 whose matrices are Q4_K blocks of fixed values: a file every command takes in a moment, whose
 /// replies say nothing.
 pub fn small_model() -> Vec<u8> {
-    sized_model(1, 256, [4, 4, 64, 512, 59, 4096], &|name, x| match name {
+    sized_model(1, 256, [4, 4, 64, 512, 59, 4096], TEMPLATE, &in_blocks).remove(0)
+}
+
+/// `small_model` with a context of 131,072 and heads as the releases of today have them, so that a plan for any card takes it, and with the chat template `template`.
+pub fn long_model(template: &str) -> Vec<u8> {
+    sized_model(1, 256, [2, 2, 128, 512, 59, 131_072], template, &in_blocks).remove(0)
+}
+
+fn in_blocks(name: &str, x: &[f32]) -> (u32, Vec<u8>) {
+    match name {
         n if n.contains("norm") => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
         _ => (crate::gguf_quant::Q4_K, crate::gguf_held::blocks(crate::gguf_quant::Q4_K, x.len(), &mut (name.len() as u64 * 977))),
-    })
-    .remove(0)
+    }
 }
+
+/// The chat template of the models made here.
+pub(super) const TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}";
 
 /// A GGUF file's bytes: `meta` the key-value pairs (already encoded), `tensors` (name, ne, type, data) with their data after the header.
 pub(super) struct Build {
@@ -101,6 +112,7 @@ pub(super) fn sized_model(
     parts: usize,
     hidden: u64,
     [heads, kv, head, inter, more, context]: [u64; 6],
+    template: &str,
     stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>),
 ) -> Vec<Vec<u8>> {
     let mut vocab: Vec<String> = Vec::new();
@@ -139,7 +151,7 @@ pub(super) fn sized_model(
         .ints("tokenizer.ggml.token_type", &types)
         .strings("tokenizer.ggml.merges", &["h e", "he l"])
         .u32("tokenizer.ggml.eos_token_id", n_plain as u32 + 1)
-        .s("tokenizer.chat_template", "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}");
+        .s("tokenizer.chat_template", template);
     let n = vocab.len() as u64;
     // (values that are bf16 values, as a BF16 model's weights are)
     let w = |count: usize, scale: f32| -> Vec<f32> { (0..count).map(|i| f32::from_bits(((i as f32 + 1.0) * scale).to_bits() >> 16 << 16)).collect() };

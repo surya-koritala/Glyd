@@ -1102,7 +1102,7 @@ fn host_of(a: &Args) -> Result<Host, String> {
         here: Box::new(|| {
             // (an adapter is no model by itself)
             let cache = crate::hub::hub_cache();
-            let mut all = models::scan(&cache, &Manifest::load());
+            let mut all = crate::others::with_them(models::scan(&cache, &Manifest::load()));
             all.retain(|l| l.part.is_none() && models::adapter_base(&cache.join(models::dir_of_repo(&l.repo))).is_none());
             all
         }),
@@ -1304,7 +1304,7 @@ mod tests {
             images: None,
             manage: false,
             manifest: Manifest::load(),
-            here: Box::new(|| vec![Local { repo: NAME.into(), bytes: 7, level: "penguin".into(), name: None, license: None, part: None }]),
+            here: Box::new(|| vec![Local { repo: NAME.into(), bytes: 7, level: "penguin".into(), name: None, license: None, part: None, kept_by: None }]),
             fit: Box::new(|f, _| Ok(format!("{} {:?} {:?}", f.model, f.context, f.users))),
         }
     }

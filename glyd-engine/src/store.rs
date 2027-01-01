@@ -634,10 +634,11 @@ fn pack_in_by(
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}"), expect);
+    glyd_gpu::save::not_begun();
     let result = std::thread::scope(|s| {
         let work = s.spawn(|| crate::pack::run_by_table(source, config, &tmp, 16, layout, table));
         while !work.is_finished() {
-            bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
+            bar.update(&mut ui.borrow_mut(), packed_so_far(glyd_gpu::save::encoded(), dir_bytes(&tmp), expect), false);
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         work.join().unwrap_or_else(|_| err("the packing thread panicked"))
@@ -656,6 +657,14 @@ fn pack_in_by(
     }
     ui.borrow_mut().line(&format!("Packed in {} ({}).", fmt_time(t0.elapsed().as_secs_f64()), gb(dir_bytes(&dir))));
     Ok(dir)
+}
+
+/// How far a packing is, as bytes of the `expect` that it writes: by what is encoded of its matrices (`done` of `all`), which takes most of its time and is written in pieces of
+/// gigabytes, and by what is `written`.
+fn packed_so_far((done, all): (u64, u64), written: u64, expect: u64) -> u64 {
+    let part = |n: u64, of: u64| (n as f64 / of.max(1) as f64).min(1.0);
+    let (encoded, written) = (if all == 0 { 0.0 } else { part(done, all) }, part(written, expect));
+    (expect as f64 * (0.8 * encoded + 0.2 * written)) as u64
 }
 
 /// Where `source`'s routed experts at the block level `layout` are saved (`save_experts`), where they are: the cache's copy of the release at that layout.
@@ -979,6 +988,14 @@ mod tests {
     use super::*;
 
     /// What a run that was stopped left of a copy is removed; one being written now, one of a process that runs and a whole one are not.
+    /// The bar moves from the first matrix on, though nothing is written yet, and is at its end when all is encoded and written.
+    #[test]
+    fn a_packing_moves_before_its_first_shard_is_written() {
+        let at = |done, written| packed_so_far((done, 1000), written, 200);
+        assert_eq!([at(0, 0), at(250, 0), at(1000, 0), at(1000, 100), at(1000, 200), at(1000, 260)], [0, 40, 160, 180, 200, 200]);
+        assert_eq!(packed_so_far((0, 0), 0, 200), 0);
+    }
+
     #[test]
     fn an_unfinished_copy_goes_and_no_other() {
         let root = std::env::temp_dir().join(format!("glyd-unfinished-{}", std::process::id()));

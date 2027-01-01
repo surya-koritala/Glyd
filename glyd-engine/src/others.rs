@@ -7,11 +7,13 @@
 //! hexadecimal digits before either is part of a path, and a link that leads out of a program's folder is not followed.
 
 use crate::levels;
+use crate::models::{KeptBy, Local};
 use crate::ui::Refusal;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// What stands before the name of a model of Ollama's.
 const OLLAMA: &str = "ollama:";
@@ -285,6 +287,14 @@ pub fn is_ollama(word: &str) -> bool {
     word.starts_with(OLLAMA)
 }
 
+/// `word` as it was typed for a model, without the level that stands after its name. (`ollama:NAME` and `ollama:NAME:latest` name a model and a tag of Ollama's, which are no level.)
+pub(crate) fn without_level(word: &str) -> &str {
+    match levels::split_tag(word) {
+        (_, Some(tag)) if is_ollama(word) && (levels::by_name(&tag).is_none() || word.matches(':').count() == 1) => word,
+        (name, _) => name,
+    }
+}
+
 /// The GGUF file of the model that `word` (`ollama:NAME[:TAG][:LEVEL]`) names in Ollama's store here, and its `:LEVEL` (empty where it has none).
 pub fn ollama_model(word: &str) -> Result<(String, &str), Refusal> {
     ollama_in(word, &places_here().ollama)
@@ -453,7 +463,24 @@ fn files(root: &Path, dir: &Path, depth: usize, program: &'static str, out: &mut
 
 /// Why glyd does not run the model at `path`, a GGUF file or a folder of safetensors, without the path or name the reason begins with (the line says it); None
 /// where it reads it.
+///
+/// A header is read once as long as its file stays as it is: the vocabulary in it takes a part of a second, and a service looks often.
 fn refused(path: &Path) -> Option<String> {
+    type Read = std::collections::HashMap<(PathBuf, u64, Option<std::time::SystemTime>), Option<String>>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let of = if path.is_dir() { path.join("config.json") } else { path.to_path_buf() };
+    let Ok(m) = std::fs::metadata(&of) else { return refused_now(path) };
+    let key = (path.to_path_buf(), m.len(), m.modified().ok());
+    let read = || READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(said) = read().as_ref().and_then(|r| r.get(&key).cloned()) {
+        return said;
+    }
+    let said = refused_now(path);
+    read().get_or_insert_default().insert(key, said.clone());
+    said
+}
+
+fn refused_now(path: &Path) -> Option<String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let why = if !path.is_dir() {
         crate::gguf::refused(path)?
@@ -578,6 +605,85 @@ fn typed(model: &str, windows: bool, home: &Path) -> String {
         (false, true) => format!("\"{model}\""),
         (false, false) => format!("'{}'", model.replace('\'', "'\\''")),
     }
+}
+
+/// Those of them that glyd reads, as the lists of this computer's models have them (`models::Local`): `ollama:NAME`; a GGUF file by its name, with the folders it is in
+/// where two have the same; a folder of safetensors as PUBLISHER/MODEL. One whose name a request cannot carry as it is (`plain`) is run by its path alone.
+fn listed(found: &[Other], at: &Places) -> Vec<Local> {
+    let parts = |o: &Other| -> Vec<String> {
+        let path = Path::new(&o.model);
+        let under = at.folders().into_iter().flat_map(|(_, dirs, _)| dirs).filter_map(|d| path.strip_prefix(d).ok()).min_by_key(|p| p.components().count());
+        under.unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
+    };
+    let gguf = |p: &[String]| p.last().is_some_and(|f| f.to_ascii_lowercase().ends_with(".gguf"));
+    let all: Vec<(&Other, Vec<String>)> =
+        found.iter().filter(|o| o.why.is_none()).map(|o| (o, if is_ollama(&o.model) { Vec::new() } else { parts(o) })).collect();
+    let twice = |file: &str| all.iter().filter(|(_, p)| gguf(p) && p.last().is_some_and(|f| f == file)).count() > 1;
+    let mut out: Vec<Local> = Vec::new();
+    for (o, p) in &all {
+        let name = match p.last() {
+            None => o.model.clone(),
+            Some(file) if gguf(p) && !twice(file) => file.clone(),
+            Some(_) => p[p.len().saturating_sub(if gguf(p) { 3 } else { 2 })..].join("/"),
+        };
+        // (a folder by itself has a name that could be the catalog's)
+        let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || "._-:/+".contains(c)) && (p.is_empty() || gguf(p) || name.contains('/'));
+        if plain && !out.iter().any(|l| l.repo == name) {
+            let kept_by = Some(KeptBy { program: o.program, word: o.model.clone() });
+            out.push(Local { repo: name, bytes: o.bytes, level: "gguf".into(), name: None, license: None, part: None, kept_by });
+        }
+    }
+    out
+}
+
+/// What the last look found.
+struct Look {
+    at: Option<Instant>,
+    /// One is under way.
+    busy: bool,
+    found: Vec<Local>,
+}
+
+/// `downloaded`, and after them the models that other programs keep here and glyd reads. A service asks at every request: what was found is good for a few seconds, and a folder that
+/// does not answer (another computer's that is off) holds nobody up for longer than a moment.
+pub fn with_them(downloaded: Vec<Local>) -> Vec<Local> {
+    static LAST: Mutex<Look> = Mutex::new(Look { at: None, busy: false, found: Vec::new() });
+    static LOOKED: Condvar = Condvar::new();
+    let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut look = last();
+    if !look.busy && look.at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+        look.busy = true;
+        std::thread::spawn(move || {
+            let found = std::panic::catch_unwind(|| {
+                let at = places_here();
+                listed(&find_in(&at, &crate::hub::hub_cache()), &at)
+            });
+            *last() = Look { at: Some(Instant::now()), busy: false, found: found.unwrap_or_default() };
+            LOOKED.notify_all();
+        });
+    }
+    let most = Duration::from_secs(if look.at.is_none() { 10 } else { 1 });
+    look = LOOKED.wait_timeout_while(look, most, |l| l.busy).unwrap_or_else(|e| e.into_inner()).0;
+    beside(downloaded, &look.found)
+}
+
+/// `downloaded`, and those of `theirs` whose name none of them has.
+pub(crate) fn beside(mut downloaded: Vec<Local>, theirs: &[Local]) -> Vec<Local> {
+    let fresh: Vec<Local> = theirs.iter().filter(|t| !downloaded.iter().any(|l| l.repo == t.repo)).cloned().collect();
+    downloaded.extend(fresh);
+    downloaded
+}
+
+/// The chat template of the model that `glyd serve` takes `word` for, read where it is. None: it has none, or writes no text (an embedding model).
+pub(crate) fn chat_of(word: &str) -> Option<crate::chat::Chat> {
+    let path = if is_ollama(word) { ollama_model(word).ok()?.0 } else { word.to_string() };
+    let path = Path::new(&path);
+    if path.is_dir() {
+        return crate::chat::Chat::load(path).ok().flatten().filter(|_| !path.join("modules.json").exists());
+    }
+    let g = crate::gguf::File::open(path).ok()?.gguf;
+    let embeds = g.str("general.architecture").is_some_and(|a| g.u64(&format!("{a}.pooling_type")).is_some_and(|n| n > 0));
+    crate::chat::Chat::from_template(g.str("tokenizer.chat_template").filter(|_| !embeds)?).ok()
 }
 
 /// The lines of `glyd ls` for them, none where there are none: the ones glyd reads, then the others, each with its reason.
@@ -819,6 +925,51 @@ mod tests {
         let listed = find_in(&at, Path::new("/none"));
         assert_eq!(listed.iter().filter(|o| o.program == NAMED && o.bytes > 0).count(), 4, "{listed:?}");
         assert!(listed.iter().any(|o| o.model.ends_with("gone") && o.why.as_deref().is_some_and(|w| w.contains("no such folder"))), "{listed:?}");
+    }
+
+    #[test]
+    fn a_tag_of_ollamas_is_no_level_of_its_name() {
+        for (word, name) in [
+            ("ollama:small", "ollama:small"),
+            ("ollama:small:latest", "ollama:small:latest"),
+            ("ollama:small:8b:wren", "ollama:small:8b"),
+            ("ollama:wren", "ollama:wren"),
+            ("org/m-GGUF:Q4_K_M:kestrel", "org/m-GGUF:Q4_K_M"),
+            ("./m.gguf:wren", "./m.gguf"),
+        ] {
+            assert_eq!(without_level(word), name);
+        }
+    }
+
+    #[test]
+    fn a_model_has_one_name_in_the_lists_that_a_request_can_carry() {
+        let at = Places { lm_studio: vec!["/lm".into()], named: vec!["/mine".into()], ..Places::default() };
+        let of = |model: &str, why: Option<&str>| Other { model: model.into(), program: "LM Studio", bytes: 7, why: why.map(Into::into) };
+        let found = [
+            of("ollama:small:latest", None),
+            of("/lm/maker/A-GGUF/A-Q4_K_M.gguf", None),
+            // (two of one name, each with its folders)
+            of("/lm/maker/B-GGUF/model.gguf", None),
+            of("/mine/C/model.gguf", None),
+            of("/lm/maker/mlx-4bit", None),
+            // (not read; a name by itself that could be the catalog's; and two that a request would not carry as they are)
+            of("/lm/maker/D/D.gguf", Some("no")),
+            of("/mine/granite4.2", None),
+            of("/mine/E/my model.gguf", None),
+            of("/mine/E/a@b.gguf", None),
+        ];
+        let all = listed(&found, &at);
+        let names: Vec<(&str, &str)> = all.iter().map(|l| (l.repo.as_str(), l.kept_by.as_ref().unwrap().word.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("ollama:small:latest", "ollama:small:latest"),
+                ("A-Q4_K_M.gguf", "/lm/maker/A-GGUF/A-Q4_K_M.gguf"),
+                ("maker/B-GGUF/model.gguf", "/lm/maker/B-GGUF/model.gguf"),
+                ("C/model.gguf", "/mine/C/model.gguf"),
+                ("maker/mlx-4bit", "/lm/maker/mlx-4bit"),
+            ]
+        );
     }
 
     #[test]

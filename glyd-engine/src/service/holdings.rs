@@ -37,14 +37,15 @@ impl Server {
             .map(|l| {
                 let id = local_id(l);
                 let (status, pinned) = state(&id);
-                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": taken(l), "part": l.part.is_some(), "status": status, "pinned": pinned})
+                json!({"id": id, "repo": l.repo, "level": l.level, "bytes": l.bytes, "size": taken(l), "part": l.part.is_some(), "kept_by": l.kept_by.as_ref().map(|b| b.program),
+                       "status": status, "pinned": pinned})
             })
             .collect();
         data.extend(self.variants().iter().map(|v| {
             let (status, pinned) = state(&v.name);
             json!({"id": v.name, "own": true, "from": v.from, "system": v.system, "adapter": v.adapter, "bytes": 0, "size": "", "status": status, "pinned": pinned})
         }));
-        json!({"object": "glyd.holdings", "data": data, "size": size(local.iter().map(|l| l.bytes).sum())})
+        json!({"object": "glyd.holdings", "data": data, "size": size(local.iter().filter(|l| l.kept_by.is_none()).map(|l| l.bytes).sum())})
     }
 
     /// The model that `v` names taken off this computer. Without `"yes": true` it says what that frees.
@@ -54,6 +55,9 @@ impl Server {
         let Some(one) = here["data"].as_array().into_iter().flatten().find(|m| m["id"] == name) else {
             return Err(settings::No::new(404, &format!("{name} isn't on this computer.")));
         };
+        if let Some(why) = (self.local)().iter().find(|l| l.repo == name).and_then(not_ours) {
+            return Err(settings::No::new(400, &format!("{why}.")));
+        }
         if v["yes"] != true {
             let words = match one["own"] == true {
                 true => {
@@ -117,7 +121,8 @@ mod tests {
     /// A part of a model is on the list of what this computer has, as what has come of it, and on none of those that a model is chosen from.
     #[test]
     fn a_part_of_a_model_takes_its_room_and_is_not_chosen() {
-        let model = |part| crate::models::Local { repo: "a/x".into(), bytes: 1_200_000_000, level: "penguin".into(), name: None, license: None, part };
+        let model =
+            |part| crate::models::Local { repo: "a/x".into(), bytes: 1_200_000_000, level: "penguin".into(), name: None, license: None, part, kept_by: None };
         let of = |kept| model(Some(crate::models::Part { kept, rest: None }));
         assert_eq!([of(Some(960_000_000)), of(None), model(None)].map(|l| taken(&l)), ["960 MB so far", "not fully downloaded", "1.2 GB"]);
         assert_eq!(listed(&[of(None)], &[], &|_| None), Vec::<String>::new());

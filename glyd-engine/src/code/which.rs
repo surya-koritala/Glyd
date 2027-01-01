@@ -2,7 +2,7 @@
 //! each; and where none of them will do, the largest recent one of the catalog's that runs well here and comes within an hour, with a small one beside it where that
 //! takes a while. Its download begins only when the person says yes. One rule and one set of words for both commands: what they need of a model is in `Whose`.
 
-use super::{answered, calls_tools_in, given_by, plan_for, says_yes, takes, unless_stopped, Model, Stop, TIGHT};
+use super::{answered, calls_tools, calls_tools_in, given_by, plan_for, says_yes, takes, unless_stopped, Model, Stop, TIGHT};
 use crate::hub::look::Day;
 use crate::models::{Entry, Manifest};
 use crate::plan::AGENT_PACE;
@@ -89,6 +89,43 @@ impl Whose {
             }
         }
         out
+    }
+
+    /// The models of other programs on this computer that can do its work.
+    fn of_others(self) -> Vec<Theirs> {
+        let all = crate::others::with_them(Vec::new());
+        let can = |l: &crate::models::Local| {
+            let by = l.kept_by.as_ref().filter(|by| crate::others::chat_of(&by.word).is_some_and(|c| self == Whose::Chat || calls_tools(&c)));
+            Ok(by.map(|by| Theirs { name: l.repo.clone(), by: by.clone(), bytes: l.bytes }))
+        };
+        a_few_at_once(&all, &can).unwrap_or_default()
+    }
+
+    /// The names of `here`, and of the models that other programs keep.
+    pub(super) fn all_here(self, cache: &Path) -> Vec<String> {
+        let mut out = self.here(cache);
+        let theirs: Vec<String> = self.of_others().into_iter().map(|t| t.name).filter(|n| !out.contains(n)).collect();
+        out.extend(theirs);
+        out
+    }
+}
+
+/// A model that another program keeps here.
+struct Theirs {
+    /// What a service has it by.
+    name: String,
+    by: crate::models::KeptBy,
+    bytes: u64,
+}
+
+impl Theirs {
+    /// It at the level of its plan `f`, which was made by the word for it: for `glyd run` that word, which another folder finds too; for a service its name there.
+    fn model(&self, whose: Whose, f: &Fits) -> Model {
+        let word = match whose {
+            Whose::Agent => &self.name,
+            Whose::Chat => &self.by.word,
+        };
+        Model::of_kept(&format!("{word}{}", f.name.strip_prefix(&self.by.word).unwrap_or("")))
     }
 }
 
@@ -1210,19 +1247,43 @@ fn line_of(said: &str, of: usize) -> Option<usize> {
     }
 }
 
-/// One of `fits` (the best first), as the person says.
-fn one_of(whose: Whose, fits: Vec<Fits>) -> Result<String, Stop> {
-    eprintln!("No model runs here yet. These are on this computer:");
-    let wide = fits.iter().map(|f| f.name.len()).max().unwrap_or(0);
-    for (i, f) in fits.iter().enumerate() {
-        eprintln!("  {:>2}  {:<wide$}  {}", i + 1, f.name, f.where_it_runs());
+/// A model of this computer that runs here.
+struct Ready {
+    model: Model,
+    /// What the person reads of it: its name, whose it is, and how it runs.
+    says: [String; 3],
+}
+
+impl Ready {
+    fn new(model: Model, name: &str, whose: &str, f: &Fits) -> Ready {
+        Ready { model, says: [name.to_string(), whose.to_string(), f.briefly()] }
     }
+}
+
+/// The lines of those that are here, each with its number.
+fn on_this_computer(all: &[Ready]) -> String {
+    let wide = |i: usize| all.iter().map(|r| r.says[i].chars().count()).max().unwrap_or(0);
+    let (a, b) = (wide(0), wide(1));
+    let line = |(i, r): (usize, &Ready)| {
+        let [name, whose, runs] = &r.says;
+        format!("  {:>2}  {name:<a$}  {whose:<b$}  {runs}", i + 1)
+    };
+    all.iter().enumerate().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// One of `all` (the best first), as the person says; None: another one is to be downloaded.
+fn one_of(whose: Whose, mut all: Vec<Ready>) -> Result<Option<Model>, Stop> {
+    eprintln!("On this computer already:\n{}\n   d  another one, which is downloaded", on_this_computer(&all));
     loop {
         eprint!("Which one? [1] ");
         let Some(said) = answered()? else { return Err(Stop::Why(format!("no model was chosen: name one, as in {} NAME", whose.command()))) };
-        match line_of(&said, fits.len()) {
-            Some(i) => return Ok(fits[i].name.clone()),
-            None => eprintln!("A number from 1 to {}, or Enter for the first.", fits.len()),
+        if said.trim().eq_ignore_ascii_case("d") {
+            return Ok(None);
+        }
+        match line_of(&said, all.len()) {
+            Some(i) => return Ok(Some(all.swap_remove(i).model)),
+            None if all.len() == 1 => eprintln!("1, or d for another one."),
+            None => eprintln!("A number from 1 to {}, or d for another one.", all.len()),
         }
     }
 }
@@ -1258,7 +1319,7 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
     let made = |l: &str| {
         whose == Whose::Chat && crate::others::is_ollama(l) && crate::others::ollama_model(l).is_ok()
             || crate::variant::load_in(&crate::variant::dir(), l, &manifest).is_some()
-            || crate::service::spec_of(l, &manifest, &crate::models::scan(cache, &manifest)).is_ok()
+            || crate::service::spec_of(l, &manifest, &crate::others::with_them(crate::models::scan(cache, &manifest))).is_ok()
     };
     if let Some(l) = last(std::fs::read_to_string(whose.last_in()).ok(), &here, &made) {
         note(format!("{} is opened, the model of the last time (another one: {command} NAME)", l.word()));
@@ -1268,30 +1329,52 @@ pub(super) fn one(w: &Wanted, cache: &Path, note: &mut dyn FnMut(String)) -> Res
         note("looking at what this computer runs of the models that are here".into());
     }
     let (fits, _) = planned_side_by_side(w, &here, true, None, &|name| name, &|_| true, &|_, _| {})?;
-    let fits = best_first(fits.into_iter().map(|(f, _)| f).collect());
-    match fits.first() {
-        Some(first) if fits.len() == 1 || !asks => {
-            note(format!(
-                "{} is opened, {} (another one: {command} NAME)",
-                first.name,
-                if fits.len() == 1 { "the one on this computer" } else { "the best of those here" }
-            ));
-            return Ok(Model::Name(first.name.clone()));
+    let mut ready: Vec<Ready> =
+        best_first(fits.into_iter().map(|(f, _)| f).collect()).into_iter().map(|f| Ready::new(Model::Name(f.name.clone()), &f.name, "Glyd", &f)).collect();
+    // (the one that the person downloaded is opened. With none or several of those, what other programs have here is offered too, before any download)
+    let downloaded = ready.len();
+    if downloaded != 1 {
+        let theirs = whose.of_others();
+        if !theirs.is_empty() && here.is_empty() {
+            note("looking at how the models that other programs have on this computer run with Glyd".into());
         }
-        Some(_) => return one_of(whose, fits).map(Model::Name),
-        None => {}
+        let (mut fits, _) = planned_side_by_side(w, &theirs, true, None, &|t| &t.by.word, &|_| true, &|_, _| {})?;
+        fits.sort_by(|a, b| better(&a.0, &b.0));
+        ready.extend(fits.iter().map(|(f, t)| {
+            let model = t.model(Whose::Agent, f).word();
+            Ready::new(t.model(whose, f), &model, &format!("{}, {}", t.by.program, crate::ui::gb(t.bytes)), f)
+        }));
+    }
+    let mut another = false;
+    match ready.len() {
+        0 => {}
+        n if !asks || n == 1 && downloaded == 1 => {
+            let first = ready.swap_remove(0);
+            let which = if n == 1 { "the one on this computer" } else { "the best of those here" };
+            note(format!("{} is opened, {which} (another one: {command} NAME)", first.says[0]));
+            return Ok(first.model);
+        }
+        _ => match one_of(whose, ready)? {
+            Some(m) => return Ok(m),
+            None => another = true,
+        },
     }
     let kind = whose.kind();
-    let none = if here.is_empty() { format!("no {kind} is on this computer") } else { format!("no {kind} of those here fits this computer") };
+    let none = match another {
+        true => "another model is wanted".to_string(),
+        false if here.is_empty() => format!("no {kind} is on this computer"),
+        false => format!("no {kind} of those here fits this computer"),
+    };
     if let Some(by) = crate::net::offline() {
         return Err(Stop::Why(format!("{none}, and nothing is downloaded offline ({by})")));
     }
-    note(format!("{none}: looking for one that it runs"));
+    note(if another { "looking for one that suits this computer".into() } else { format!("{none}: looking for one that it runs") });
     let unread = || unread(&manifest, command).map(|why| format!("{none}, and {why}"));
     // (one that is known to run well is asked about at once, the others are looked at behind the question)
     if asks {
         let mut search = Search::begin(w, &manifest, cache, Has::here(w));
         if let Some(o) = search.first(PATIENCE, &unread)? {
+            super::agent_looked_at()?;
             let taken = ask_first(&mut search, &o)?;
             let why =
                 || format!("nothing was downloaded. {command} NAME opens a model of your own choice (glyd ls --all lists them), and glyd help the commands");
@@ -1948,6 +2031,29 @@ mod tests {
         let stops = a_few_at_once(&all, &|n| if *n == 7 { Err(Stop::Why("no".into())) } else { Ok(Some(*n)) });
         assert!(matches!(stops, Err(Stop::Why(w)) if w == "no"));
         assert!(matches!(a_few_at_once(&all[..0], &|n| Ok(Some(*n))), Ok(v) if v.is_empty()));
+    }
+
+    /// What other programs have here is offered with whose it is, and is opened by the word that the command takes for it, at the level of its plan.
+    #[test]
+    fn a_model_of_another_program_is_offered_by_its_name() {
+        let theirs =
+            |name: &str, program, word: &str| Theirs { name: name.into(), by: crate::models::KeptBy { program, word: word.into() }, bytes: 5_200_000_000 };
+        let file = theirs("Small-Q4_K_M.gguf", "LM Studio", "/lm/maker/Small/Small-Q4_K_M.gguf");
+        let at = |t: &Theirs, level: &str| Fits { name: format!("{}{level}", t.by.word), ..fits("", 8.0, 65_536, Place::Card, Some(61.0)) };
+        assert_eq!(file.model(Whose::Agent, &at(&file, "")), Model::Name("Small-Q4_K_M.gguf".into()));
+        assert_eq!(file.model(Whose::Agent, &at(&file, ":wren")), Model::Name("Small-Q4_K_M.gguf:wren".into()));
+        if cfg!(unix) {
+            assert_eq!(file.model(Whose::Chat, &at(&file, "")), Model::At("/lm/maker/Small/Small-Q4_K_M.gguf".into()));
+        }
+        let ollamas = theirs("ollama:small:latest", "Ollama", "ollama:small:latest");
+        for whose in [Whose::Agent, Whose::Chat] {
+            assert_eq!(ollamas.model(whose, &at(&ollamas, "")), Model::Name("ollama:small:latest".into()));
+        }
+        let ready = |t: &Theirs| Ready::new(t.model(Whose::Agent, &at(t, "")), &t.name, &format!("{}, 5.2 GB", t.by.program), &at(t, ""));
+        assert_eq!(
+            on_this_computer(&[ready(&ollamas), ready(&file)]),
+            "   1  ollama:small:latest  Ollama, 5.2 GB     about 61 tokens/s\n   2  Small-Q4_K_M.gguf    LM Studio, 5.2 GB  about 61 tokens/s"
+        );
     }
 
     #[test]

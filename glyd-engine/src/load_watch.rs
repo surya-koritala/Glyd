@@ -5,6 +5,10 @@
 //! as they were.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 /// The words of the error an allocation gives once the watcher said stop.
 pub const STOPPED: &str = "the load was cancelled";
@@ -71,11 +75,15 @@ pub fn files(done: u64, total: u64) {
 /// The GPU memory the load's plan holds (its weights and its cache), said before the load (src/cli.rs): what the allocations after it are counted against,
 /// from 0. The allocations before it (a look at the GPU's bandwidth, the planner's) are not the load's: they are not told.
 pub fn expect_gpu(total: u64) {
+    DONE.store(0, Relaxed);
+    TOTAL.store(total, Relaxed);
     with(|w| (w.gpu_total, w.gpu_done) = (total, 0));
 }
 
 /// `bytes` of GPU memory about to be allocated (`dev::Buf::new`): an error where the watcher said stop, now or before.
 pub fn gpu_alloc(bytes: u64) -> crate::ffi::Result<()> {
+    DONE.fetch_add(bytes, Relaxed);
+    beside_the_log();
     let go = with(|w| {
         if w.gpu_total == 0 {
             return !w.stopped;
@@ -89,6 +97,45 @@ pub fn gpu_alloc(bytes: u64) -> crate::ffi::Result<()> {
         Some(false) => crate::ffi::err(STOPPED),
         _ => Ok(()),
     }
+}
+
+/// The load of this process, whichever thread it is on: the GPU memory it has taken, of what its plan holds (0: none is known).
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// How far the load of this process is, for the line that a person reads meanwhile: the bytes on the GPU, of those that the plan holds. None: no load has said them.
+pub fn on_the_gpu() -> Option<(u64, u64)> {
+    let total = TOTAL.load(Relaxed);
+    (total > 0).then(|| (DONE.load(Relaxed).min(total), total))
+}
+
+/// Where a model's server says how far its load is, for the service or the window that started it: beside its log, which they name to it.
+fn beside(log: &Path) -> PathBuf {
+    log.with_extension("load")
+}
+
+/// `on_the_gpu` of this process written there, a few times a second.
+fn beside_the_log() {
+    static AT: OnceLock<Option<(PathBuf, Instant)>> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let log = || std::env::var_os("GLYD_WORKER_LOG").filter(|v| !v.is_empty());
+    let (Some((at, since)), Some((done, total))) = (AT.get_or_init(|| Some((beside(Path::new(&log()?)), Instant::now()))), on_the_gpu()) else { return };
+    let (now, last) = (since.elapsed().as_millis() as u64 + 1000, LAST.load(Relaxed));
+    if now >= last + 250 && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let _ = std::fs::write(at, format!("{done} {total}"));
+    }
+}
+
+/// How far the load is of the server whose log is `log`: the bytes on the GPU, of those that its plan holds. None: it has said nothing of it.
+pub fn of_the_server(log: &Path) -> Option<(u64, u64)> {
+    let said = std::fs::read_to_string(beside(log)).ok()?;
+    let (done, total) = said.split_once(' ')?;
+    Some((done.parse().ok()?, total.parse().ok().filter(|t| *t > 0)?))
+}
+
+/// That load is over: nothing of it is kept.
+pub fn is_over(log: &Path) {
+    let _ = std::fs::remove_file(beside(log));
 }
 
 /// The one GPU the watched load is to use, where its watcher names one (`dev::Dev::probe_all` shows that one alone).
@@ -108,6 +155,19 @@ mod tests {
 
     /// A load watched hears its files' bytes and its allocations against the plan's; once the watcher says stop every allocation after fails, and the watch
     /// ends with the load: an allocation after it, or on a thread that did not ask, is not watched.
+    /// What a server says of its load beside its log is read there, a piece of it or none is no figure, and it goes with the load.
+    #[test]
+    fn a_servers_load_is_read_beside_its_log() {
+        let log = std::env::temp_dir().join(format!("glyd-load-{}.log", std::process::id()));
+        assert_eq!(of_the_server(&log), None);
+        for (said, is) in [("5 9", Some((5, 9))), ("", None), ("5", None), ("5 ", None), ("5 0", None)] {
+            std::fs::write(beside(&log), said).unwrap();
+            assert_eq!(of_the_server(&log), is, "{said:?}");
+        }
+        is_over(&log);
+        assert!(!beside(&log).exists());
+    }
+
     #[test]
     fn a_watched_load_is_told_and_stopped() {
         let heard = Arc::new(Mutex::new(Vec::new()));

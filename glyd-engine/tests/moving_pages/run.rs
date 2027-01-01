@@ -32,17 +32,20 @@ fn safetensors(tensors: &[(String, &str, Vec<u64>, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// The small model in each form the pages name: a GGUF file, a release's folder, and a folder of MLX's (4-bit codes in groups of 64).
-struct Model {
-    gguf: Vec<u8>,
-    release: Files,
+pub(super) struct Model {
+    pub(super) gguf: Vec<u8>,
+    pub(super) release: Files,
     mlx: Files,
 }
 
 fn model() -> &'static Model {
     static MADE: OnceLock<Model> = OnceLock::new();
-    MADE.get_or_init(|| {
+    MADE.get_or_init(|| Model::of(glyd_engine::gguf::made::small_model()))
+}
+
+impl Model {
+    pub(super) fn of(gguf: Vec<u8>) -> Model {
         let at = folder("model");
-        let gguf = glyd_engine::gguf::made::small_model();
         let file = at.join("small-Q4_K_M.gguf");
         std::fs::write(&file, &gguf).unwrap();
         let dir = glyd_engine::gguf::materialize(&file, &at.join("cache"), &|_| {}).unwrap_or_else(|r| panic!("{}", r.what));
@@ -78,7 +81,7 @@ fn model() -> &'static Model {
         mlx.last_mut().unwrap().1 = safetensors(&tensors);
         std::fs::remove_dir_all(&at).unwrap();
         Model { gguf, release, mlx }
-    })
+    }
 }
 
 /// A folder of this test's own, new.
@@ -89,15 +92,15 @@ fn folder(name: &str) -> PathBuf {
     d
 }
 
-fn put(at: &Path, bytes: &[u8]) {
+pub(super) fn put(at: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     std::fs::write(at, bytes).unwrap();
 }
 
 /// A person's computer: a home with the other programs' models in their folders and the small model in the Hub's cache, and a folder to work in. Taken out with
 /// the service that runs in it.
-struct Place {
-    root: PathBuf,
+pub(super) struct Place {
+    pub(super) root: PathBuf,
     gpu: bool,
 }
 
@@ -111,7 +114,7 @@ impl Drop for Place {
 }
 
 /// Asks the process `pid` to end, which has 20 seconds to; then ends it. One that is gone already is not asked.
-fn end(pid: i32, mut gone: impl FnMut() -> bool) {
+pub(super) fn end(pid: i32, mut gone: impl FnMut() -> bool) {
     if gone() {
         return;
     }
@@ -148,7 +151,7 @@ esac
 "#;
 
 impl Place {
-    fn new() -> Place {
+    pub(super) fn new() -> Place {
         let (p, m) = (Place { root: folder("place"), gpu: false }, model());
         let root = &p.root;
         // (the Hub's cache as its own client keeps it, with a repo of a release and one of GGUF files)
@@ -244,8 +247,13 @@ impl Place {
 
     /// The program with `words`, in this place alone: its own folders, no network, no GPU but where one is asked for.
     fn program(&self, words: &[&str], vars: &[(String, String)]) -> std::process::Command {
+        self.command(Path::new(env!("CARGO_BIN_EXE_glyd-engine")), words, vars)
+    }
+
+    /// `program` for any program: what it starts has this place around it too.
+    pub(super) fn command(&self, program: &Path, words: &[&str], vars: &[(String, String)]) -> std::process::Command {
         let at = |d: &str| self.root.join(d);
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_glyd-engine"));
+        let mut c = std::process::Command::new(program);
         c.args(words).current_dir(at("work")).stdin(Stdio::null());
         for (k, _) in std::env::vars().filter(|(k, _)| ["GLYD_", "HF_", "HUGGING_FACE_", "OLLAMA_", "LLAMA_", "VLLM_"].iter().any(|p| k.starts_with(p))) {
             c.env_remove(k);
@@ -320,7 +328,7 @@ impl Place {
     }
 }
 
-fn mode(at: &Path, mode: u32) {
+pub(super) fn mode(at: &Path, mode: u32) {
     std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
 }
 
@@ -435,9 +443,9 @@ impl Up<'_> {
 }
 
 /// The certificate of a server at this computer's own address and its key, made here: `cert.pem`, `key.pem` and, for the client, `cert.der`.
-fn certificate(work: &Path) {
+pub(super) fn certificate(work: &Path) {
     let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap().self_signed(&key).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap().self_signed(&key).unwrap();
     let pem = |what: &str, der: &[u8]| {
         const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut lines = format!("-----BEGIN {what}-----\n");

@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
 /// A shard is closed once it holds this many bytes (save_pretrained's shard_bytes).
@@ -1277,6 +1278,20 @@ impl Put {
     }
 }
 
+static ENCODED: AtomicU64 = AtomicU64::new(0);
+static TO_ENCODE: AtomicU64 = AtomicU64::new(0);
+
+/// How far the save is that runs in this process: of the bytes that its matrices weigh, those it has encoded, and all of them (0: it has not begun). Most of a save's time goes
+/// there, and gigabytes of codes are made before the first of them is written, so its folder says little of it.
+pub fn encoded() -> (u64, u64) {
+    (ENCODED.load(Relaxed), TO_ENCODE.load(Relaxed))
+}
+
+/// The next save has not begun (`encoded`).
+pub fn not_begun() {
+    TO_ENCODE.store(0, Relaxed);
+}
+
 /// items run on `threads` threads, their results handed to `done` in their order. A thread takes the item `done`
 /// waits for, else a `big` one (a large matrix's pack runs beside the others, not after them), else the next in order,
 /// but for the one `done` waits for only while the items taken and not yet handed to `done` weigh at most `budget`
@@ -1696,6 +1711,8 @@ fn save_as<const EXTRAS: bool>(
     let (mut checked, mut calibrated) = (0, 0);
     let weights: Vec<u64> = plan.puts.iter().map(|p| p.weight(&src)).collect();
     let bytes: u64 = weights.iter().sum();
+    ENCODED.store(0, Relaxed);
+    TO_ENCODE.store(bytes, Relaxed);
     let given = codes.as_ref().map(|c| Given::Dir(&c.0)).or(made.map(Given::By));
     // (a model's output layer, its embedding; none is taken before its turn where codes are waited for: every thread would wait for codes made after those that nobody takes)
     let big: Vec<bool> = weights.iter().map(|&w| made.is_none() && w >= bytes / 16).collect();
@@ -1724,7 +1741,11 @@ fn save_as<const EXTRAS: bool>(
                 &big,
                 threads,
                 shard_bytes,
-                |p| p.run(&src, layout, given, hb),
+                |p| {
+                    let d = p.run(&src, layout, given, hb);
+                    ENCODED.fetch_add(p.weight(&src), Relaxed);
+                    d
+                },
                 |d: Done| {
                     checked += d.checked;
                     calibrated += d.coded;
