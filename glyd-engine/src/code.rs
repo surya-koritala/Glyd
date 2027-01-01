@@ -1660,7 +1660,7 @@ fn loads_here(model: &str) -> Result<(), Stop> {
     }
     let spec = service::Spec { arg: model.to_string(), own: service::Own { flags, ..Default::default() }, ..Default::default() };
     let moving = Moving::start(&format!("looking whether {model} runs on this computer"));
-    let says = fit_says(&spec, false, None)?;
+    let says = fit_says(&spec, Asks::Now, None)?;
     if !says.as_ref().is_some_and(loads_nowhere) {
         return Ok(());
     }
