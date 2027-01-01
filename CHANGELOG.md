@@ -55,7 +55,6 @@ every earlier format.
 - `glyd code NAME` says that a model does not fit this computer before it downloads it, with what it needs and what helps. Before, it downloaded all of it first, and then spoke of a service, a worker and an exit status.
 - Glyd breaks its lines at the width of the window on a Mac and on Windows too.
 - `glyd code --web` on Windows opens no browser there where it is run over SSH.
-- With a model that keeps states, the step after a summary finds the beginning of the chat again, also where conversations are not kept in the computer's memory.
 - One step without thinking in a chat keeps what the chat has in the cache, with a model whose template writes the effort as one word in its first line.
 - The icon in the system tray on Linux uses version 6.12 of its D-Bus library (zbus), in which a service no longer stops answering by a deadlock (RUSTSEC-2026-0752).
 - The key that weights are shared under (`GLYD_WEIGHTS_KEY`, with `--share-weights` and `glyd broker`) is proved by both sides for each request, and sent by neither. What a server or a broker answers is held to its proof byte for byte before anything is made of it, over plain http too.

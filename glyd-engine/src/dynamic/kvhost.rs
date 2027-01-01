@@ -1091,8 +1091,8 @@ impl Dyn {
     /// The copy of the pool of states that one for `key` is about to be written over (`Lru::place`, `renew`) sent to the host first, with the block it ends, where
     /// the host has none of it: the pool keeps no more than a few large ones, and a conversation whose states are nowhere runs its tokens again however many of its
     /// blocks are held.
-    pub(super) fn host_states_leave(&mut self, key: u128, kind: super::snaps::Kind) -> Result<()> {
-        let (Some(hx), Some(pg), Some(k)) = (&self.host_kv, &self.paged, self.named.lru.leaves(key, kind)) else { return Ok(()) };
+    pub(super) fn host_states_leave(&mut self, key: u128, end: bool) -> Result<()> {
+        let (Some(hx), Some(pg), Some(k)) = (&self.host_kv, &self.paged, self.named.lru.leaves(key, end)) else { return Ok(()) };
         // (as with any block: where that would wait, for a conversation that came back alone)
         if !(pg.pages.came_back(k) || hx.stage.borrow().quiet()?) {
             return Ok(());
@@ -1568,7 +1568,7 @@ impl Dyn {
         self.host_note()?;
         self.host_copy(Which::Blocks(&taken), false)?;
         if !self.cuts() && self.kept_copy(keys, n).is_none() {
-            self.host_states_leave(keys[n - 1], super::snaps::Kind::Boundary)?;
+            self.host_states_leave(keys[n - 1], false)?;
         }
         fault(Fault::BeforeCopy)?;
         let began = std::time::Instant::now();
