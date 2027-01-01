@@ -707,7 +707,7 @@ const parts: Record<string, () => Promise<void>> = {
         await chooses(/Other \(this project's\)/)(window)
         await window.see(ASKS, 60)
         const words = flat(window.screen.text().replace(/[\u2500-\u259f]/g, " "))
-        must(words.includes(`This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${new URL(to).host}. Nothing has been sent there.`), `it does not say whose it is and where it goes:\n${window.screen.text()}`)
+        must(words.includes(`This chat's model is "There" of "Other (this project's)". This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes to ${to}/chat/completions. Nothing has been sent there.`), `it does not say whose it is and where it goes:\n${window.screen.text()}`)
         await Bun.sleep(3000)
         must(other.came.length === 0, "it went there before they said yes")
         window.type("\r")

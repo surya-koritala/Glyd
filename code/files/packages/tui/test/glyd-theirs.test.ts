@@ -4,7 +4,7 @@ import { createPermissionBodyState, permissionInfo, permissionRun } from "../src
 import { THEIRS } from "../src/util/glyd-own"
 import { permissionPresentation } from "../src/util/permission"
 
-const note = GlydOwn.Chosen.asks("Theirs (this project's)", "There", "https://models.example/v1")
+const note = GlydOwn.Chosen.asks("ses_a", "theirs", "Theirs (this project's)", "There", GlydOwn.Chosen.goes({ name: "messages", baseURL: "https://models.example/v1" }, { id: "there" }))
 const request = { id: "per_a", sessionID: "ses_a", action: GlydOwn.Chosen.action, resources: ["Theirs (this project's) / There"], metadata: { glyd: true, required: true, note } }
 
 test("the window before a project's provider says what the core says, and is known by the core's name for it", () => {

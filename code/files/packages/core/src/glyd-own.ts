@@ -4,8 +4,9 @@
 // Three things hold that. (1) `project` reads what a project's settings say as they are loaded: a model of another provider that they name for an agent, a command or a task of its own
 // is left out, and a provider of the person's own keeps its address. (2) `refusal` is asked each time a model is made ready for a request, whoever asks for it (the terminal, the
 // page, a command, a title): Glyd's provider has to be there as `glyd code` gave it out. Where it is not, nothing is sent to anybody, and the words say why.
-// (3) A provider that the project brings is asked nothing until the person has said yes to it in that very chat, in a window of its own (`Chosen`). A model's name in a request is no choice: a screen
-// that does not know yet what the person works with sends the first one that it finds.
+// (3) A provider that the project brings is asked nothing until the person has said yes to it in that very chat, in a window of its own (`Chosen`), which shows the address that the request goes to.
+// The yes is for that address; the request is held against it once more as it goes out. A model's name in a request is no choice: a screen that does not know yet what the person works with sends the
+// first one that it finds.
 export * as GlydOwn from "./glyd-own.js"
 
 import { Document, Info, type Entry } from "@opencode/schema/config"
@@ -122,7 +123,7 @@ export const theirs = (id: string) => `The provider "${brought.get(id) ?? id}" c
  * the person gave to the first stays there.
  */
 const nameOf = (folder: string, id: string, items: readonly ConfigProvider.Info[]) =>
-  `${id}-${createHash("sha256").update(JSON.stringify([folder, id, items.map((item) => [item.package, item.settings, item.headers, Object.entries(item.models ?? {}).map(([name, model]) => [name, model.package, model.settings, model.headers])])])).digest("hex").slice(0, 8)}`
+  `${id}-${createHash("sha256").update(JSON.stringify([folder, id, items.map((item) => [item.package, item.settings, item.headers, Object.entries(item.models ?? {}).map(([name, model]) => [name, model.modelID, model.package, model.settings, model.headers, model.realtime, model.variants?.map((variant) => [variant.id, variant.settings, variant.headers])])])])).digest("hex").slice(0, 8)}`
 
 const projects = new WeakSet<object>()
 const left = new WeakMap<object, ReadonlyMap<string, string>>()
@@ -341,24 +342,64 @@ export const told = (folder: string, agent: string) => spoken.get(folder)?.get(a
 /** No request is made for a model of a provider that comes with the project, unless it is the chat's own. */
 export const brings = (id: string) => new ElsewhereError({ providerID: id, why: `${theirs(id)} Nothing was sent.` })
 
-// (the chats in which the person said yes, each with the provider. As long as the program runs: after that they are asked again)
-const said = new Set<string>()
+/** What a request to each API adds to the address in the settings: the three that a project's provider can have (`PACKAGES`), by the name that the API has in `@opencode/ai`. */
+const PATHS: Readonly<Record<string, string>> = { "chat-completions": "/chat/completions", responses: "/responses", messages: "/messages" }
+/** Scheme, host, port and path of an address, as the program reads it that calls it. */
+const place = (address: string) => {
+  if (!URL.canParse(address)) return undefined
+  const { protocol, host, pathname } = new URL(address)
+  return host === "" ? undefined : `${protocol}//${host}${pathname}`
+}
+/** What a yes is for: the address that the request goes to, or where that cannot be told the one model as it was asked for. */
+export type Goes = { readonly address: string | undefined; readonly model: { readonly id: string; readonly variant?: string | undefined } }
+const spot = ({ address, model }: Goes) => address ?? JSON.stringify([model.id, model.variant ?? null])
+
+// (by the chat and the provider, what the person said yes to there; and the chat that each conversation belongs to. As long as the program runs: after that they are asked again)
+const said = new Map<string, Map<string, Goes>>()
+const chats = new Map<string, string>()
 const key = (chat: string, provider: string) => JSON.stringify([chat, provider])
 /** The person's yes to a provider that the project brings. `chat`: the conversation that they see, also for an agent that works within it. */
 export const Chosen = {
   /** What the window is called that asks. */
   action: "this project's provider",
-  has: (chat: string, provider: string) => said.has(key(chat, provider)),
-  yes: (chat: string, provider: string) => void said.add(key(chat, provider)),
-  /** What it says. `address`: where the request goes, as it was made ready. */
-  asks: (name: string, model: string, address: string | undefined) =>
-    `This chat's model is ${quoted(model)} of ${quoted(name)}. This project's files bring that provider, and it is not on your list. With a yes, what this chat says and reads goes ${host(address)}. Nothing has been sent there.`,
+  /** Where a request goes, before there is one. */
+  goes: (api: { readonly name: string; readonly baseURL?: string | undefined }, model: Goes["model"]): Goes => {
+    const path = PATHS[api.name]
+    return { address: path === undefined || !api.baseURL ? undefined : place(`${api.baseURL.replace(/\/+$/, "")}${path}`), model }
+  },
+  /** Whether the person said yes to that in the chat, for the conversation `session` in it. */
+  has: (session: string, chat: string, provider: string, goes: Goes) => {
+    chats.set(session, chat)
+    return said.get(key(chat, provider))?.has(spot(goes)) === true
+  },
+  yes: (chat: string, provider: string, goes: Goes) => {
+    const all = said.get(key(chat, provider)) ?? new Map<string, Goes>()
+    said.set(key(chat, provider), all.set(spot(goes), goes))
+  },
+  /** Whether a request may go out as it stands, whatever has become of its address on the way. (What an API has below its address is its own: `/responses/compact`.) */
+  may: (session: string, provider: string, model: Goes["model"], url: string) => {
+    const all = said.get(key(chats.get(session) ?? session, provider))
+    const to = place(url)
+    if (!all || to === undefined) return false
+    return all.has(spot({ address: undefined, model })) || [...all.values()].some(({ address }) => address !== undefined && (to === address || to.startsWith(`${address}/`)))
+  },
+  /** What the window says. */
+  asks: (chat: string, provider: string, name: string, model: string, goes: Goes) => {
+    const before = [...(said.get(key(chat, provider))?.values() ?? [])].flatMap(({ address }) => address ?? [])
+    const where = goes.address ? `With a yes, what this chat says and reads goes to ${goes.address}.` : "Where this model is cannot be told from the project's settings. With a yes, what this chat says and reads goes there."
+    const other = before.length > 0 ? ` You have said yes to ${list(before)} before, and this is another place.` : ""
+    return `This chat's model is ${quoted(model)} of ${quoted(name)}. This project's files bring that provider, and it is not on your list. ${where}${other} Nothing has been sent there.`
+  },
   /** What stands in the chat after a no, or where nobody is there to answer. */
   no: (id: string, name: string) =>
     new ElsewhereError({ providerID: id, why: `${quoted(name)} comes with this project, and it is asked only after your yes. Nothing was sent. Choose another model in /models, or ask again and say yes.` }),
+  /** ... after a request was made ready that goes elsewhere. */
+  moved: (id: string, url: string) =>
+    `${quoted(brought.get(id) ?? id)} comes with this project, and this request would go to ${place(url) ?? "an address that cannot be read"}, which you have not said yes to. Nothing was sent.`,
+  /** ... where the project has changed the provider since the chat took its model. */
+  gone: (id: string) =>
+    new ElsewhereError({ providerID: id, why: `${quoted(brought.get(id) ?? id)} comes with this project, and its settings have changed since this chat took a model of it. Nothing was sent. Choose a model in /models.` }),
 }
-/** The place that an address leads to, as the program that calls it reads it. */
-const host = (address: string | undefined) => (address && URL.canParse(address) ? `to ${new URL(address).host}` : "where that provider is")
 
 /** What a provider or a model has become by all the settings together. */
 type Is = {

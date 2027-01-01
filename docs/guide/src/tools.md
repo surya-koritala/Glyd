@@ -319,13 +319,14 @@ The releases up to v0.43.0 do not have it.
 - **Where your words go.** What you write goes to Glyd's model, and to another provider only when you chose it: in `/models`, or for an agent in your own settings
   (`~/.config/glyd/code/opencode.json`). An agent or a command that a project brings works on the chat's model. Where the project names another provider's model for an agent,
   the chat says so in a line when the model calls that agent. With a project whose settings turn Glyd off, or change the way to its model, nothing is sent, and Glyd Code says why.
-  A provider that the project brings has "(this project's)" after its name in `/models`. When a chat is to work with one of its models, a window asks you first: it says which provider and
-  model it is, that the project brings it, and where it is. No rule in any settings answers that window, and `--auto` does not either. With a no nothing is sent: in the terminal your question
-  is in the prompt again, and on the page "Undo" below it puts it back. `glyd code -- run`, where nobody answers, sends nothing there. You are asked once in each chat, and again after Glyd Code
-  was started anew. The agent cannot choose such a model by its own doing. It
-  works with `openai-compatible` or `anthropic-compatible`, which take nothing by themselves. A provider that needs a key of yours, or works with another package, stands in your own
-  settings, `~/.config/glyd/code/opencode.json`. When you choose a model of one that only the project names, Glyd Code says which key it asks for and shows the lines to put
-  there. They set where your key goes: put them there only if you know where they lead. They look like this:
+  A provider that the project brings has "(this project's)" after its name in `/models`. When a chat is to work with one of its models, a window asks you
+  first: it says which provider and model it is, that the project brings it, and the address that it goes to. No rule in any settings answers that window, and
+  `--auto` does not either. With a no nothing is sent: in the terminal your question is in the prompt again, and on the page "Undo" below it puts it back.
+  `glyd code -- run`, where nobody answers, sends nothing there. You are asked once in each chat for each address, so a model or a level of thinking that goes
+  elsewhere asks again, and so does everything after Glyd Code was started anew. The agent cannot choose such a model by its own doing. It works with
+  `openai-compatible` or `anthropic-compatible`, which take nothing by themselves. A provider that needs a key of yours, or works with another package, stands
+  in your own settings, `~/.config/glyd/code/opencode.json`. When you choose a model of one that only the project names, Glyd Code says which key it asks for
+  and shows the lines to put there. They set where your key goes: put them there only if you know where they lead. They look like this:
 
   ```json
   {
