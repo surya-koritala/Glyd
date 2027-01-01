@@ -420,9 +420,12 @@ const parts: Record<string, () => Promise<void>> = {
       })
       await holds("it can be stopped there, and gone on with", "a button that does nothing, or a download that begins anew", async () => {
         await tab.click(SAYS.stop)
-        await comes(tab, SAYS.stopped, 20)
-        hub.rate = 0
-        await tab.click(SAYS.resume)
+        // (at once: Glyd is still asked then how much of it is here)
+        await tab.press(SAYS.resume)
+        // (it goes on: no reason against it, and more of it comes)
+        await comes(tab, /\d+ MB of \d+ MB \(\d+%\)|isn't one of the models/, 30)
+        const text = flat(await tab.text())
+        must(!/isn't one of the models/.test(text) && !SAYS.stopped.test(text), `it does not go on: ${/Larger.{0,300}/.exec(text)?.[0]}`)
       })
       hub.rate = 0
       await holds("once it is there the page says so, and asks whether to use it", "they wait for a model that has long come", async () => {

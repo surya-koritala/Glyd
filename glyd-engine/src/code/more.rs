@@ -7,6 +7,7 @@ use crate::service::{Behind, Role};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Looked {
@@ -14,11 +15,18 @@ struct Looked {
     /// Whether it is still looked for more.
     on: bool,
     found: Vec<which::Offer>,
+    /// Those that the person looked for by their names, the last first: they stay when the list is looked for, as the download of one may be stopped and gone on with.
+    named: Vec<which::Offer>,
     /// What the last look found, as it was said then: in the list until this one has ended.
     before: Vec<Value>,
     /// Why there may be more than was found.
     why: Option<String>,
+    /// When a look ended that found less than there may be.
+    ended: Option<Instant>,
 }
+
+/// How long it is until such a look is made again. (A page asks for the list every second while a download goes on.)
+const AGAIN: Duration = Duration::from_secs(30);
 
 pub(super) struct Downloads {
     asker: Asker,
@@ -117,6 +125,19 @@ impl Downloads {
 }
 
 impl Looked {
+    /// A new look begins. What the person had looked for stays in the list, but for what is here whole by now (`here`: the repos that are).
+    fn begin(&mut self, here: &[String]) {
+        let mut named = std::mem::take(&mut self.named);
+        named.retain(|o| !here.contains(&o.repo));
+        *self = Looked { begun: true, on: true, named, ..Looked::default() };
+    }
+
+    /// One that the person looked for by its name.
+    fn asked(&mut self, o: which::Offer) {
+        self.named.retain(|x| x.fits.name != o.fits.name);
+        self.named.insert(0, o);
+    }
+
     /// One more that was found, at its place: the best first.
     fn add(&mut self, o: which::Offer) {
         self.found.retain(|x| x.fits.name != o.fits.name);
@@ -133,7 +154,10 @@ impl Looked {
             all.push(now.unwrap_or_else(|| old.clone()));
         }
         all.extend(found);
-        all
+        // (the person's own before them)
+        let named: Vec<Value> = self.named.iter().map(said).collect();
+        all.retain(|m| !named.iter().any(|n| n["id"] == m["id"]));
+        named.into_iter().chain(all).collect()
     }
 }
 
@@ -217,8 +241,9 @@ fn said(o: &which::Offer) -> Value {
 impl crate::service::More for Downloads {
     fn list(self: Arc<Self>) -> Value {
         let mut looked = self.looked();
-        if !looked.begun {
-            *looked = Looked { begun: true, on: true, ..Looked::default() };
+        if !looked.begun && looked.ended.is_none_or(|at| at.elapsed() >= AGAIN) {
+            let here = crate::models::scan(&self.cache, &crate::models::Manifest::load());
+            looked.begin(&here.into_iter().filter(|l| l.part.is_none()).map(|l| l.repo).collect::<Vec<_>>());
             let me = self.clone();
             let begun = std::thread::Builder::new().name("more".into()).spawn(move || {
                 let why = me.look().err();
@@ -228,7 +253,7 @@ impl crate::service::More for Downloads {
                     keep(&me.kept, &me.asker.secret, &json!(looked.list()));
                 }
                 // (what stood in the way may be gone when the list is opened again)
-                (looked.on, looked.begun, looked.why) = (false, why.is_none(), why);
+                (looked.on, looked.begun, looked.ended, looked.why) = (false, why.is_none(), why.is_some().then(Instant::now), why);
             });
             if begun.is_err() {
                 *looked = Looked::default();
@@ -255,9 +280,7 @@ impl crate::service::More for Downloads {
         let typed = v["look"].as_str()?;
         Some(self.one(typed).map(|o| {
             let one = said(&o);
-            let mut looked = self.looked();
-            looked.found.retain(|x| x.fits.name != o.fits.name);
-            looked.found.insert(0, o);
+            self.looked().asked(o);
             one
         }))
     }
@@ -290,6 +313,34 @@ mod tests {
         for other in [&br#"{"model":"fam:8b"}"#[..], b"{}", b"words"] {
             assert!(d.wanted(other).unwrap_err().contains("isn't one of the models offered"));
         }
+    }
+
+    /// What a person found by its name stays one of those offered when the list is first looked for, as a page does once its download has begun, and when it is looked for anew: a
+    /// download that is stopped is gone on with by the same name. Once it is here whole it is no offer any more. (Seen on GitHub's machines: Resume, pressed right after Stop, was
+    /// refused, until the look that follows a stop had put the model back into the list.)
+    #[test]
+    fn a_model_that_was_asked_for_by_name_stays_when_the_list_is_looked_for_anew() {
+        let manifest = crate::models::Manifest::load();
+        let e = manifest.families.iter().flat_map(|f| &f.models).next().unwrap();
+        let plan = json!({"level": "linnet", "context": 32_768, "parameters": 8e9, "placement": {"kind": "gpu"}, "degrade": {"loads": true, "steps": []}});
+        let offer = |name: &str| which::Offer::of(which::Fits::of(which::Whose::Agent, name, &plan).unwrap(), e, 5, Path::new("models"));
+        let d = Downloads::new(Asker { secret: "mine".into(), key: None, least: 0 }, Behind::at(1), PathBuf::from("models"), PathBuf::from("more"));
+        let can = |name: &str| d.wanted(json!({"model": format!("{name}:linnet")}).to_string().as_bytes()).is_ok();
+        d.looked().add(offer("fam:8b"));
+        d.looked().asked(offer("org/mine"));
+        assert!(can("org/mine") && can("fam:8b"));
+        d.looked().begin(&[]);
+        assert!(can("org/mine") && !can("fam:8b"));
+        // (the look finds it too: it is there once)
+        d.looked().add(offer("org/mine"));
+        assert_eq!(d.looked().list().len(), 1);
+        d.looked().begin(std::slice::from_ref(&e.repo));
+        assert!(!can("org/mine"));
+        // (a look that ended with a reason is not made again at once)
+        let d = Arc::new(d);
+        *d.looked() = Looked { ended: Some(Instant::now()), why: Some("one did not answer".into()), ..Looked::default() };
+        let v = d.clone().list();
+        assert_eq!((v["looking"].as_bool(), v["why"].as_str()), (Some(false), Some("one did not answer")));
     }
 
     /// While it is looked, the models of the last time are there at once and keep their places; each that is found is in the list right away, the best first.

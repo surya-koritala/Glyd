@@ -191,6 +191,19 @@ export class Tab {
     return thing
   }
 
+  /** The button of this name pressed in the moment that it is there, as a person does who had the mouse on it already: `click` waits until the page stands still. */
+  async press(name: RegExp, seconds = 20) {
+    const pressed = await this.run<boolean>(`(async () => {
+      const is = new RegExp(${JSON.stringify(name.source)})
+      for (const end = Date.now() + ${seconds * 1000}; Date.now() < end; await new Promise((again) => setTimeout(again, 5))) {
+        const one = [...document.querySelectorAll("button")].find((one) => is.test((one.getAttribute("aria-label") || one.innerText).trim()))
+        if (one) return one.click(), true
+      }
+      return false
+    })()`)
+    if (!pressed) throw new Error(`no button is called ${name}. The page says: ${(await this.text()).slice(0, 700)}`)
+  }
+
   async type(text: string) {
     for (const one of text) {
       await this.send("Input.dispatchKeyEvent", { type: "keyDown", text: one, unmodifiedText: one, key: one })
