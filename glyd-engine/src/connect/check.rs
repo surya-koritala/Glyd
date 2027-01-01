@@ -2,7 +2,9 @@
 //! tool's own file names this server, that the context has room for an agent, and one tool call, sent the way the tool sends its own (streamed, to the route it uses).
 //! Each is one line, and one that is not right ends with what mends it. Nothing is written, and the key goes to a server that refused to answer without it, where `find_with` would send it, and nowhere else.
 
-use super::{ask, files, find_keyed, get, is_loopback, one_line, plain_name, Found, TlsClient, AGENT_WINDOW, DEFAULT_PORT, KEY_REFUSAL, OLLAMA_PORT};
+use super::tools::{self, Stands, TOOLS};
+use super::{ask, at_port, files, get, is_loopback, one_line, ports, Found, TlsClient, AGENT_WINDOW, DEFAULT_PORT, KEY_REFUSAL, OLLAMA_PORT};
+use crate::term::grouped;
 use serde_json::{json, Value};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
@@ -32,6 +34,23 @@ impl Line {
         Line { what, good: Some(false), says: says.into(), mend: mend.into() }
     }
 
+    /// The line for a person at a screen, who types no command.
+    fn plain(&self, title: &str) -> String {
+        match self.what {
+            "server" => format!("Glyd isn't answering, so {title} has no model to talk to."),
+            "key" => format!("Glyd asks for a key that this window doesn't have, so {title} can't be tested here."),
+            "model" => "Glyd doesn't name a model that an app's file can hold.".into(),
+            "file" => format!("{title} isn't set up for this Glyd and this model as they are now. Update it first."),
+            "context" => format!(
+                "The chat length of this model is too short for {title}, which needs {} tokens or more. Raise it under Chat length.",
+                grouped(AGENT_WINDOW)
+            ),
+            // (the server's own reason: no room for the model, a model that calls no tools)
+            _ if self.says.starts_with("the server ") => format!("Glyd couldn't answer {title}: {}.", one_line(&self.says).trim_end_matches('.')),
+            _ => format!("The model didn't use the tool that {title} gave it: {}. Another model may be better at this.", one_line(&self.says)),
+        }
+    }
+
     /// The line as it is printed. What is said may be the server's own words: they are made one line here (`one_line`), whoever wrote them.
     fn text(&self) -> String {
         let mark = match self.good {
@@ -59,22 +78,33 @@ pub fn say(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Op
     wrong.min(1)
 }
 
+/// What `say` would print, as the one line a screen has for it (`words`): the first thing that is wrong, for a person who types no command, or that nothing is.
+pub fn one(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, home: &Path) -> Value {
+    let title = TOOLS.iter().find(|t| t.name == tool).map_or(tool, |t| t.title);
+    let mut all = Vec::new();
+    run(tool, host, port, key, tls, home, &mut |l| all.push(l));
+    let wrong = all.iter().find(|l| l.good == Some(false));
+    let words = wrong.map_or(format!("{title} works with this model. Asked the way {title} asks, it used the tool it was given."), |l| l.plain(title));
+    json!({"object": "glyd.connect.check", "tool": tool, "good": wrong.is_none(), "words": words, "lines": all.iter().map(Line::text).collect::<Vec<_>>()})
+}
+
 fn run(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, home: &Path, tell: &mut dyn FnMut(Line)) {
     let mut withheld = Vec::new();
-    let Some((mut f, has_key)) = find_keyed(host, port, key, tls, &mut withheld) else { return not_found(host, port, key, tls, &withheld, tell) };
-    tell(Line::good("server", format!("{} answers", f.base())));
+    let Some(mut there) = ports(port).into_iter().find_map(|p| at_port(host, p, key, tls, &mut withheld)) else {
+        return not_found(host, port, key, tls, &withheld, tell);
+    };
+    let has_key = there.keyed;
+    tell(Line::good("server", format!("{} answers", there.found.base())));
     tell(Line::good("key", if has_key { "the server takes the one in GLYD_API_KEY" } else { "the server asks for none" }));
-    let server = Server { f: &f, key: key.filter(|_| has_key), tls: tls.map(|t| t.1) };
-    let names = server.names();
-    // (the model that the tool's file names, of the several that the service has)
+    there.ask_windows(key, tls);
     let old = files::path_of(tool, home).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    if let Some(n) = names.iter().filter(|n| old.contains(n.as_str())).max_by_key(|n| n.len()) {
-        f.model = n.clone();
-    }
+    let (stands, named) = tools::stands(tool, &old, std::slice::from_ref(&there));
+    // (the model that the tool's file names, of the several that the service has)
+    let f = named.map_or(there.found, |(_, f)| f);
     if f.model.is_empty() {
         return tell(Line::wrong("model", "the server names no model that a tool's file can hold", "glyd serve MODEL --served-model-name NAME"));
     }
-    tell(file_line(tool, &f, has_key, &old, home));
+    tell(file_line(tool, &f, has_key, &old, stands, home));
     tell(match f.window {
         Some(w) if w >= AGENT_WINDOW => Line::good("context", format!("{w} tokens, of the {AGENT_WINDOW} an agent needs at least")),
         Some(w) => Line::wrong(
@@ -91,9 +121,16 @@ fn run(tool: &str, host: &str, port: Option<u16>, key: Option<&str>, tls: Option
     });
     let server = Server { f: &f, key: key.filter(|_| has_key), tls: tls.map(|t| t.1) };
     let (path, body) = request(tool, &f.model);
-    tell(match server.post(path, &body) {
+    let mut tries = 1;
+    let said = loop {
+        match server.post(path, &body) {
+            Ok((200, text)) if tries < TRIES && slipped(&reply(&text)) => tries += 1,
+            said => break said,
+        }
+    };
+    tell(match said {
         Err(why) => Line::wrong("tool call", why, "look at what the server printed"),
-        Ok((200, text)) => judge(&reply(&text)),
+        Ok((200, text)) => after(tries, judge(&reply(&text))),
         Ok((401, _)) if !has_key => Line::wrong(
             "tool call",
             "the server asks for a key now, and asked for none before: none was sent to it",
@@ -138,10 +175,10 @@ fn at(f: &Found) -> Option<SocketAddr> {
 }
 
 /// The server that was found, with the key where it refused to answer without it (`find_keyed`).
-struct Server<'a> {
-    f: &'a Found,
-    key: Option<&'a str>,
-    tls: Option<&'a TlsClient>,
+pub(super) struct Server<'a> {
+    pub(super) f: &'a Found,
+    pub(super) key: Option<&'a str>,
+    pub(super) tls: Option<&'a TlsClient>,
 }
 
 impl Server<'_> {
@@ -165,12 +202,11 @@ impl Server<'_> {
         self.send(path, Some(&body.to_string()), REPLY)
     }
 
-    /// The models the server lists, by names that a tool's file can hold.
-    fn names(&self) -> Vec<String> {
-        let Ok((200, text)) = self.send("/v1/models", None, Duration::from_secs(5)) else { return Vec::new() };
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let ids = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str());
-        ids.filter(|n| plain_name(n)).map(str::to_string).collect()
+    /// The context of `model`, which the server has loaded, as it describes itself.
+    pub(super) fn window(&self, model: &str) -> Option<usize> {
+        let (status, text) = self.send(&format!("/v1/glyd/info?model={}", crate::code::in_a_query(model)), None, Duration::from_secs(5)).ok()?;
+        let v: Value = serde_json::from_str(&text).ok().filter(|_| status == 200)?;
+        v["limits"]["context_tokens"].as_u64().map(|n| n as usize).filter(|n| *n > 0)
     }
 }
 
@@ -191,21 +227,18 @@ fn unchunked(text: &str) -> String {
 }
 
 /// The tool's own file: that it names this server, its model and its context as they are now.
-fn file_line(tool: &str, f: &Found, key: bool, old: &str, home: &Path) -> Line {
-    let write = format!("glyd connect {tool} --write");
+fn file_line(tool: &str, f: &Found, key: bool, old: &str, stands: Stands, home: &Path) -> Line {
     let Some(path) = files::path_of(tool, home).map(|p| crate::os::tilde(&p)) else { return Line::wrong("file", "no home folder is known here", "set HOME") };
-    if old.is_empty() {
-        return Line::wrong("file", format!("{path} is not there"), write);
-    }
-    let names_it = old.contains(&f.base()) && old.contains(&f.model);
-    let bare = |s: &str| s.split_whitespace().collect::<String>();
-    match files::plan(tool, f, key, home) {
-        Ok(p) if bare(&p.text) == bare(old) => Line::good("file", format!("{path} names this server and {}", f.model)),
-        Ok(_) if names_it => Line::wrong("file", format!("{path} names this server, with settings that are not the server's now"), write),
-        Ok(_) => Line::wrong("file", format!("{path} does not name this server with {}", f.model), write),
-        // (a file that is the person's to write)
-        Err(_) if names_it => Line::good("file", format!("{path} names this server and {}", f.model)),
-        Err(_) => Line::wrong("file", format!("{path} does not name this server with {}", f.model), format!("add the lines that glyd connect {tool} prints")),
+    // (a file that is the person's to write gets the lines from them)
+    let mend = match files::plan(tool, f, key, home) {
+        Ok(_) => format!("glyd connect {tool} --write"),
+        Err(_) => format!("add the lines that glyd connect {tool} prints"),
+    };
+    match stands {
+        _ if old.is_empty() => Line::wrong("file", format!("{path} is not there"), mend),
+        Stands::Connected => Line::good("file", format!("{path} names this server and {}", f.model)),
+        Stands::Update(why) => Line::wrong("file", format!("{path}: {why}"), mend),
+        Stands::Not | Stands::Untold => Line::wrong("file", format!("{path} does not name this server with {}", f.model), mend),
     }
 }
 
@@ -276,6 +309,26 @@ fn reply(text: &str) -> Reply {
     r
 }
 
+/// How often a model is asked: one that calls tools well slips now and then, for its replies are drawn, and one slip says nothing of it.
+const TRIES: usize = 3;
+
+/// The reply is not the call that was asked for, and asking again may bring it. (Not one that ran to the most tokens: that took long, and the next would too.)
+fn slipped(r: &Reply) -> bool {
+    judge(r).good == Some(false) && r.error.is_none() && !r.cut
+}
+
+/// `line` with how often the model was asked, where that was more than once.
+fn after(tries: usize, line: Line) -> Line {
+    let says = match (tries, line.good) {
+        (1, _) => return line,
+        (2, Some(true)) => format!("{}, at the second try", line.says),
+        (_, Some(true)) => format!("{}, at the third try", line.says),
+        (TRIES, _) => format!("three times in a row, {}", line.says),
+        _ => return line,
+    };
+    Line { says, ..line }
+}
+
 /// Whether the reply is the one call that was asked for.
 fn judge(r: &Reply) -> Line {
     const OTHER: &str = "a model that calls tools better, or this one at a higher level";
@@ -315,7 +368,8 @@ mod tests {
                         data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"heron\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
                         data: [DONE]\n\n";
 
-    /// A server of the test's own: its list says one model with `window`, and every POST gets `status` and `body`, in two chunks. What it was sent is kept.
+    /// A server of the test's own: its list says one model with `window`, and every POST gets `status` and `body`, in two chunks. Of several
+    /// bodies, with a zero between them, each POST gets the next, and the last goes on. What it was sent is kept.
     fn server(window: Option<usize>, status: u16, body: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -336,6 +390,8 @@ mod tests {
                     }
                 }
                 let answer = if got.starts_with("POST") {
+                    let before = keep.lock().unwrap().iter().filter(|g: &&String| g.starts_with("POST")).count();
+                    let body = body.split('\0').take(before + 1).last().unwrap();
                     let (a, b) = body.split_at(body.len() / 2);
                     format!(
                         "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
@@ -383,12 +439,15 @@ mod tests {
         assert_eq!(goods(&l), [("server", yes), ("key", yes), ("file", Some(false)), ("context", yes), ("tool call", yes)], "{l:?}");
         assert!(l[2].text().ends_with("Mend: glyd connect qwen-code --write"), "{}", l[2].text());
         let f = Found { host: "127.0.0.1".into(), port, tls_ca: None, model: "org/m".into(), window: Some(65_536) };
-        files::write(&files::plan("qwen-code", &f, false, &home).unwrap()).unwrap();
+        files::write(&files::plan("qwen-code", &f, false, &home).unwrap(), "qwen-code", &home.join("state")).unwrap();
         let l = lines("qwen-code", port, &home);
         assert!(l.iter().all(|l| l.good == yes && l.mend.is_empty()), "{l:?}");
+        assert!(one("qwen-code", "127.0.0.1", Some(port), None, None, &home)["words"].as_str().unwrap().starts_with("Qwen Code works with this model"));
         // (another context than the one that was written)
         let (other, _) = server(Some(40_000), 200, CALL);
         assert_eq!(lines("qwen-code", other, &home)[2].good, Some(false));
+        let v = one("qwen-code", "127.0.0.1", Some(other), None, None, &home);
+        assert!(v["good"] == false && v["words"].as_str().unwrap().contains("isn't set up for this Glyd") && v["lines"].as_array().unwrap().len() == 5, "{v}");
         let sent = sent.lock().unwrap();
         let post = sent.iter().find(|s| s.starts_with("POST ")).unwrap();
         assert!(post.starts_with("POST /v1/chat/completions ") && post.contains("\"stream\":true") && post.contains("\"tool_choice\":\"auto\""), "{post}");
@@ -406,7 +465,7 @@ mod tests {
         let (port, _) = server(None, 200, "data: {\"choices\":[{\"delta\":{\"content\":\"Sure.\"},\"finish_reason\":\"stop\"}]}\n\n");
         let l = lines("pi", port, &home);
         assert_eq!((l[3].good, l[4].good), (None, Some(false)));
-        assert!(l[4].says.contains("in words"), "{}", l[4].says);
+        assert_eq!(l[4].says, "three times in a row, the model answered in words and called no tool");
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let free = silent.local_addr().unwrap().port();
         std::thread::spawn(move || silent.incoming().for_each(drop));
@@ -526,6 +585,26 @@ mod tests {
         let call = json!({"type": "function_call", "namespace": "glyd", "name": "check", "arguments": "{\"word\":\"Heron\"}"});
         assert_eq!(judge(&reply(&done(call))).good, Some(true));
         assert_eq!(judge(&reply(&done(json!({"type": "function_call", "name": "check", "arguments": "{\"word\":\"heron\"}"})))).good, Some(false));
+    }
+
+    /// A model that calls tools slips now and then: it is asked again, and the line says so. A reply that ran to the most tokens is not asked for again.
+    #[test]
+    fn one_slip_is_not_the_verdict() {
+        let home = home();
+        let words = "data: {\"choices\":[{\"delta\":{\"content\":\"Sure.\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for (bodies, asked, says) in [
+            (format!("{words}\0{CALL}"), 2, "with the word it was asked for, at the second try"),
+            (format!("{words}\0{words}\0{CALL}"), 3, "with the word it was asked for, at the third try"),
+        ] {
+            let (port, sent) = server(Some(65_536), 200, &bodies);
+            let l = lines("pi", port, &home);
+            assert!(l[4].good == Some(true) && l[4].says.ends_with(says), "{l:?}");
+            assert_eq!(sent.lock().unwrap().iter().filter(|g| g.starts_with("POST")).count(), asked);
+        }
+        let (port, sent) = server(Some(65_536), 200, &words.replace("stop", "length"));
+        assert!(lines("pi", port, &home)[4].says.starts_with("the model wrote 4,096 tokens"));
+        assert_eq!(sent.lock().unwrap().iter().filter(|g| g.starts_with("POST")).count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

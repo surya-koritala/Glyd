@@ -1,5 +1,6 @@
 //! The background service has the same models by their names, whatever folder it was started in.
 
+mod ends;
 mod two_models;
 
 use std::io::{Read, Write};
@@ -36,6 +37,7 @@ fn started(home: &Path, from: &str, set: &dyn Fn(&mut Command)) -> (Child, PathB
 fn a_model_is_the_downloaded_one_in_a_folder_that_has_its_name() {
     let home = std::env::temp_dir().join(format!("glyd-service-folder-{}", std::process::id()));
     std::fs::create_dir_all(home.join("project")).unwrap();
+    let _ends = ends::Ends::with(&home);
     two_models::both(&home);
     // (the model's cache is said from the folder it is started in, and is the same one from its own)
     let (child, said) = started(&home, "project", &|c| {
@@ -66,6 +68,7 @@ fn an_account_with_no_home_has_no_service() {
     let home = std::env::temp_dir().join(format!("glyd-service-no-home-{}", std::process::id()));
     let secret = home.join("project/.local/state/glyd/service.secret");
     std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    let _ends = ends::Ends::with(&home);
     std::fs::write(&secret, "5e".repeat(32)).unwrap();
     let (child, said) = started(&home, "project", &|c| {
         c.env("HF_HUB_CACHE", home.join("hub"));

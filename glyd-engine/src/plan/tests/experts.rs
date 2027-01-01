@@ -745,7 +745,8 @@ fn the_host_need_is_the_experts_the_servers_own_and_the_margin() {
     };
     let total = 63_906_604.0 * 1024.0 / GIB;
     let (idle, busy) = (machine(56.9, total), machine(46.0, total));
-    // (the margin: a tenth of 60.9 GiB, over the 6 GiB floor; a tenth of 128; the floor on a small machine; what is asked)
+    // (the margin: a tenth of 60.9 GiB, over the 6 GiB; a tenth of 128; the 6 GiB on one of 32 and where the machine does not say; a quarter of a smaller one; what is asked)
+    assert_eq!([7u64, 8, 16, 24].map(|gib| margin_of(Some(gib << 30), None)), [7 << 28, 2 << 30, 4 << 30, HOST_MARGIN]);
     assert_eq!(margin_of(Some(63_906_604 * 1024), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
     assert_eq!((margin_of(Some(128 << 30), None), margin_of(Some(32 << 30), None), margin_of(None, None)), ((128u64 << 30) / 10, HOST_MARGIN, HOST_MARGIN));
     // (and at most 16 GiB by the machine's size, 4 GiB the server's own: a 2 TiB machine, 1,794 GiB of experts; what is asked is over either)

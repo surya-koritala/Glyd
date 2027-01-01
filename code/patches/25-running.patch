@@ -1,0 +1,62 @@
+The command that the agent waits for, its time and a key that stops it, at the foot of a conversation in the terminal (component/glyd-running.tsx). One that is stopped ends as a command does, and the agent reads who stopped it.
+
+diff --git a/packages/core/src/shell.ts b/packages/core/src/shell.ts
+index d934b0e..697999b 100644
+--- a/packages/core/src/shell.ts
++++ b/packages/core/src/shell.ts
+@@ -83,6 +83,8 @@ const NON_INTERACTIVE_ENV = {
+ 
+ type Info = Shell.Info
+ export type StopReason = "timeout" | "killed"
++/** What the agent reads of a command that the person stopped while it waited for it. */
++export const STOPPED = "The user stopped this command while it was running. Do not start it again unless they ask for it."
+ export type ResultOptions = {
+   readonly wait?: Duration.Input
+   // Acts as a floor against config.tool_output.max_bytes (clamped to ShellCapture.MAX_RESULT_BYTES).
+@@ -363,7 +365,13 @@ const makeRunPool = <E, Extra = {}>(options: {
+     yield* options.bus.publish(Shell.Event.Deleted, { id }, publishOptions)
+   })
+ 
+-  const remove = (id: Shell.ID) => forget(id, true)
++  // A call of the agent waits for this one: it ends as a command does, so that the call has what it said until then, and is told who stopped it.
++  const remove = (id: Shell.ID) => {
++    const run = runs.get(id)
++    if (!run || !run.toolCall || run.info.status !== "running" || run.info.metadata.background === true) return forget(id, true)
++    run.killed = STOPPED
++    return stop(run, "killed")
++  }
+ 
+   const evict = Effect.fnUntraced(function* () {
+     const evictable = exitOrder.filter((id) => runs.get(id)?.retain !== true)
+diff --git a/packages/tui/src/config/keybind.ts b/packages/tui/src/config/keybind.ts
+index cd4267f..175192e 100644
+--- a/packages/tui/src/config/keybind.ts
++++ b/packages/tui/src/config/keybind.ts
+@@ -129,6 +129,7 @@ export const Definitions = {
+   "session.unshare": keybind("none", "Deprecated: session sharing was removed"),
+   "session.interrupt": keybind("escape", "Interrupt current session"),
+   "session.background": keybind("ctrl+b", "Background blocking session tools"),
++  "session.command.stop": keybind("<leader>k", "Stop the command that the agent waits for"),
+   "session.compact": keybind("<leader>c", "Compact the session"),
+   "session.aside": keybind("none", "Ask a side question"),
+   "session.cd": keybind("none", "Change working directory"),
+diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
+index f175fcb..cbf3a2b 100644
+--- a/packages/tui/src/routes/session/index.tsx
++++ b/packages/tui/src/routes/session/index.tsx
+@@ -137,6 +137,7 @@ import { TextBoundary } from "@opencode/util/text-boundary"
+ import { useSessionTabs, type ScrollAnchor } from "../../context/session-tabs"
+ import { createSingleFlight } from "../../util/single-flight"
+ import { createDelayedPresence } from "../../util/delayed-presence"
++import { GlydRunning } from "../../component/glyd-running"
+ import { SessionLocationMissing } from "./location-missing"
+ import { isRecord } from "../../util/record"
+ import { parseTodos } from "../../util/todo"
+@@ -2126,6 +2127,7 @@ export function Session(props: {
+                     />
+                   )}
+                 </For>
++                <GlydRunning sessionID={currentSessionID()} />
+                 <BackgroundToolHint messages={messages()} />
+                 <Show when={session()?.revert?.messageID}>
+                   <RevertMessage

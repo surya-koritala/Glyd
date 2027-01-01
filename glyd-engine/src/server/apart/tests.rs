@@ -139,7 +139,7 @@ impl KvSource for Sent {
 fn right(o: &Order) -> Sent {
     let root = crate::kv::block_root(o.scope);
     let tokens = o.tokens[o.from * PAGE..].to_vec();
-    let names = crate::kv::block_names(root, &o.tokens);
+    let names = crate::kv::block_names(root, &o.tokens, &[]);
     let blocks = tokens
         .chunks_exact(PAGE)
         .zip(&names[o.from..])
@@ -354,7 +354,7 @@ fn order() -> Order {
 #[test]
 fn an_order_reads_back_as_written_and_refuses_damage() {
     let at: SocketAddr = "127.0.0.1:8100".parse().unwrap();
-    let p = Proofs::new([7; 32], at, &[1; 32], &[2; 32]);
+    let p = proofs([7; 32], at, &[1; 32], &[2; 32]);
     let o = order();
     let b = o.bytes(&p);
     assert_eq!(Order::read(&mut Cursor::new(&b), &p, 48), Ok(o.clone()));
@@ -371,9 +371,9 @@ fn an_order_reads_back_as_written_and_refuses_damage() {
     assert!(refused(&Order { from: 3, ..o.clone() }, 48).contains("make 3"));
     assert!(Order::read(&mut Cursor::new(u32::MAX.to_le_bytes()), &p, 48).unwrap_err().contains("past"));
     for other in [
-        Proofs::new([8; 32], at, &[1; 32], &[2; 32]),
-        Proofs::new([7; 32], "127.0.0.1:8101".parse().unwrap(), &[1; 32], &[2; 32]),
-        Proofs::new([7; 32], at, &[1; 32], &[3; 32]),
+        proofs([8; 32], at, &[1; 32], &[2; 32]),
+        proofs([7; 32], "127.0.0.1:8101".parse().unwrap(), &[1; 32], &[2; 32]),
+        proofs([7; 32], at, &[1; 32], &[3; 32]),
     ] {
         assert!(Order::read(&mut Cursor::new(&b), &other, 48).unwrap_err().contains("not those that were sent"));
     }
@@ -395,8 +395,8 @@ fn the_two_sides_prove_themselves_for_the_address_dialled() {
     let greet = |theirs: [u8; 32], dialled: Option<SocketAddr>| {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
-        let other = std::thread::spawn(move || greet_answers(&mut l.accept().unwrap().0, theirs, at).map(|p| p.over));
-        let mine = greet_prompts(&mut TcpStream::connect(at).unwrap(), [5; 32], dialled.unwrap_or(at)).map(|p| p.over);
+        let other = std::thread::spawn(move || greet_answers(&mut l.accept().unwrap().0, theirs, at).map(|p| p.mac("order", b"x")));
+        let mine = greet_prompts(&mut TcpStream::connect(at).unwrap(), [5; 32], dialled.unwrap_or(at)).map(|p| p.mac("order", b"x"));
         (mine, other.join().unwrap())
     };
     let (a, b) = greet([5; 32], None);

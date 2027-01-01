@@ -393,6 +393,11 @@ impl Images {
         Ok(())
     }
 
+    /// Where a prompt's images lie, for the names of its blocks.
+    pub fn places(&self) -> crate::vision::Places {
+        crate::vision::Places { prep: self.prep.clone(), heard: self.audio.as_ref().map(|a| a.hearing.token), by_all: self.paged.is_some() }
+    }
+
     /// `tokens` of the sequence in `slot` about to run from position `at` on: a sequence of pages reads them, each marker the reply writes turning its page.
     pub(super) fn told(&mut self, slot: usize, at: usize, tokens: &[u32]) -> Result<()> {
         match self.seqs.get_mut(&slot).and_then(|s| s.walk.as_mut()) {

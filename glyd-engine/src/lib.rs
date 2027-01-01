@@ -142,6 +142,7 @@ pub mod heldcheck;
 pub mod hub;
 #[cfg(feature = "dev")]
 pub mod intake;
+mod jsonc;
 #[cfg(feature = "dev")]
 pub mod kcheck;
 #[cfg(feature = "dev")]
@@ -232,6 +233,7 @@ pub mod plan;
 pub mod plancheck;
 #[cfg(feature = "dev")]
 pub mod promptbench;
+pub(crate) mod proofs;
 /// The quality bar of the lossy levels: the suite, the cards, publish or refuse (R14, docs/quality.md).
 pub mod quality;
 pub mod quantized;
@@ -263,6 +265,8 @@ pub mod sizes;
 pub mod skinny;
 #[cfg(feature = "dev")]
 pub mod stacked;
+#[cfg(all(test, unix))]
+mod stand_in;
 pub mod start;
 pub mod status;
 pub mod store;
@@ -283,6 +287,7 @@ pub mod tower_check;
 pub mod trace;
 pub mod tune;
 pub mod ui;
+pub mod unfinished;
 pub mod update_check;
 pub mod variant;
 pub mod vendor;
@@ -290,5 +295,6 @@ pub mod vision;
 #[cfg(feature = "dev")]
 pub mod vision_check;
 pub mod weights;
+pub(crate) mod weights_key;
 pub mod wire;
 pub mod xtml;

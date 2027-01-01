@@ -2060,7 +2060,7 @@ mod tests {
         let root = crate::kv::block_root(0);
         // the conversation: 160 tokens in passes of 32, its full blocks named after each pass (as the scheduler does)
         let conv = toks(1, 160);
-        let keys = crate::kv::block_names(root, &conv);
+        let keys = crate::kv::block_names(root, &conv, &[]);
         p.prompt_ends(0, prompt * BLOCK, BLOCK, slack);
         for to in (32..=160).step_by(32) {
             assert!(p.grow(0, to));
@@ -2173,7 +2173,7 @@ mod tests {
         };
         // the conversation: 320 tokens, its 20 blocks named, then given up (they wait by name: 20 of each group's 23 blocks)
         let conv = toks(1, 320);
-        let keys = crate::kv::block_names(crate::kv::block_root(0), &conv);
+        let keys = crate::kv::block_names(crate::kv::block_root(0), &conv, &[]);
         assert!(p.grow(0, 320));
         write(&mut gpu, &p, 0, 0, &conv);
         (0..20).for_each(|b| p.name(0, b, keys[b]));

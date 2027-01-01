@@ -579,7 +579,7 @@ pub(crate) mod testing {
                 let Ok(mut c) = c else { continue };
                 let kept = kept.clone();
                 std::thread::spawn(move || {
-                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut r = BufReader::new(crate::os::another(&c).unwrap());
                     let (mut len, mut head) = (0usize, Vec::new());
                     let mut line = String::new();
                     while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {

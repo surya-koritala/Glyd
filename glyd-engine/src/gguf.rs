@@ -1614,7 +1614,7 @@ pub(crate) fn split_quant(model: &str) -> (&str, Option<&str>) {
 }
 
 /// The `.gguf` files of `dir` and of its folders (as their paths from `dir`).
-fn ggufs_in(dir: &Path) -> Vec<String> {
+pub(crate) fn ggufs_in(dir: &Path) -> Vec<String> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = e.file_name().into_string() else { continue };
@@ -1870,6 +1870,9 @@ fn resolve_in(
     }
     // not downloaded: the Hub's listing says whether it is GGUF files (a Hub that does not answer is the usual path's to report, or where files are here, what
     // is here is what is read)
+    if plan && hub::look::has_no_gguf(path) {
+        return Ok(None);
+    }
     let hub = hub();
     let Ok(remote) = hub.list(path, "main") else { return if names.is_empty() { Ok(None) } else { from_here() } };
     let has = |ext: &str| remote.files.iter().any(|e| e.path.ends_with(ext));
@@ -1930,7 +1933,7 @@ fn resolve_in(
         })?;
     // (the snapshot is the repo's by name from here on: `Hub::pin`, which a lookup with no network finds it by)
     hub.pin(&remote).map_err(Refusal::from)?;
-    log(&crate::license::line(path, &remote.license, hub.endpoint()));
+    log(&crate::license::line(path, &remote.license, &hub.address()));
     made(&snap.join(pick), Some(path))
 }
 

@@ -1,0 +1,73 @@
+The same on the page: a question that is sent before the draft has its folder or a model waits for them, half a minute at most, and a line says so. (OpenCode's page waits two seconds, once it has the folder, and refused an earlier one.)
+
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/send.rs b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+index 0a95682b..0fa14a44 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/send.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+@@ -321,6 +321,10 @@ impl App {
+             }
+             let resolved = self.picked_choice().1.unwrap_or_else(|| self.selection().model);
+             let loaded = self.composer_ext.pickers.models_loaded();
++            // (Glyd: in the page's first moments the draft has no folder yet, or a folder and no model: the question waits for them)
++            if resolved.id.is_empty() && clear_draft && matches!(*self.route, Route::Draft(_)) {
++                return self.hold_for_catalog(mode, tx);
++            }
+             if resolved.id.is_empty() || (loaded && !self.composer_ext.pickers.is_model_available(&resolved)) {
+                 crate::status_toast::say(
+                     self,
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/submit.rs b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
+index 6a54f2ea..75de7fef 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/submit.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/submit.rs
+@@ -167,7 +167,11 @@ impl Submit {
+ impl App {
+     pub(crate) fn hold_for_catalog(&mut self, mode: SubmitMode, tx: &mut Tx) {
+         // Network retries can run indefinitely. Never send an old draft on a later reconnect.
+-        const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
++        // (Glyd: a computer that has just read a model into memory takes longer than a server that is up. The line says that the question waits)
++        const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
++        if rune::Tracked::untracked(&self.queue.submit).state == State::Idle {
++            crate::status_toast::say(self, "The model is still loading", "Your question is sent as soon as it's ready.");
++        }
+         let event = Event::WaitingForCatalog {
+             mode,
+             deadline: *self.clock + LIMIT.as_secs_f64(),
+@@ -197,6 +201,12 @@ impl App {
+     }
+ }
+ 
++/// Whether the composer has a model to send with.
++fn has_model(s: &App) -> bool {
++    use crate::pickers::PickerHost as _;
++    !s.picked_choice().1.unwrap_or_else(|| s.selection().model).id.is_empty()
++}
++
+ pub(crate) fn choices_failed(s: &mut App) {
+     crate::status_toast::say(s, opencode_i18n::t!("rune.send.failed"), opencode_i18n::t!("rune.send.choicesFailed"));
+ }
+@@ -228,7 +238,7 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+         }
+         State::Catalog { server, directory, route, draft, deadline, stamp, .. } => {
+             if !crate::servers::runtime::same_peer_key(server, crate::servers::runtime::active(s))
+-                || directory != s.draft_dir()
++                || (!directory.is_empty() && directory != s.draft_dir())
+                 || route != rune::Tracked::untracked(&s.route)
+                 || draft != &rune::Tracked::untracked(&s.composer).text
+                 || *stamp != current_stamp
+@@ -237,7 +247,15 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
+                 cancel_wake(s, tx);
+                 return false;
+             }
+-            let choices = s.picker_reads().draft_choices(directory);
++            // (Glyd: one that was held before the draft had its folder goes through `submit_mode_from` again once it has: that asks for the folder's models)
++            let choices = match (directory.is_empty(), s.draft_dir().is_empty()) {
++                (true, true) => DraftChoices::Loading,
++                (true, false) => DraftChoices::Ready,
++                _ => match s.picker_reads().draft_choices(directory) {
++                    DraftChoices::Ready if !has_model(s) => DraftChoices::Loading,
++                    choices => choices,
++                },
++            };
+             if *s.clock >= *deadline || !s.server_connected() || choices == DraftChoices::Unavailable {
+                 s.queue.submit.step(Event::Cancel);
+                 cancel_wake(s, tx);

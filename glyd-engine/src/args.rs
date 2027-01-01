@@ -464,7 +464,8 @@ mod tests {
             ("cli.rs", "gate_by", &["run", "serve", "prepare"], &["machine"]),
             ("cli.rs", "load_at", &["run", "serve"], &[]),
             ("cli.rs", "open_lossy", &["run", "serve"], &[]),
-            ("cli.rs", "load_cpu", &["run", "serve"], &[]),
+            // (`--share-weights` is `serve`'s, which loads here too and is refused with it)
+            ("cli.rs", "load_cpu", &["run", "serve"], &["share-weights"]),
             ("cli.rs", "draft_dir", &["run", "serve", "fit", "prepare", "preflight"], &[]),
             ("cli.rs", "sampling_defaults", &["run", "serve", "service"], &[]),
             ("cli.rs", "template_file", &["run", "serve", "service"], &[]),

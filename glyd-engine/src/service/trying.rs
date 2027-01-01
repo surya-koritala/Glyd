@@ -42,7 +42,7 @@ fn all(lines: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 /// The words that name the settings file `place` to `glyd tune`. None where it is not there yet: a file that is named has to be, and the usual one is made by the first who writes to it.
-fn file_named(place: Option<&Path>) -> Vec<std::ffi::OsString> {
+pub(super) fn file_named(place: Option<&Path>) -> Vec<std::ffi::OsString> {
     place.filter(|p| p.exists()).map(|p| vec!["--config".into(), p.into()]).unwrap_or_default()
 }
 
@@ -71,7 +71,8 @@ impl Trying {
             // (it ended with nothing to choose: its words say why)
             let words = match all(&self.said) {
                 said if over && !said.is_empty() => said,
-                _ if over && told.is_empty() => vec!["glyd tune ended and did not say why.".into()],
+                _ if over && told.is_empty() => vec!["It ended without saying why.".into()],
+                _ if over => told.iter().map(|l| sentence(l)).collect(),
                 _ => told,
             };
             return json!({"object": "glyd.settings.try", "model": self.model, "running": !over, "found": false, "words": words, "choices": []});
@@ -80,7 +81,7 @@ impl Trying {
             found["choices"].as_array().into_iter().flatten().map(|c| json!({"when": c["n"].to_string(), "label": c["label"]})).collect();
         // (a screen has its first answer selected: where nothing is better at no cost, that is to keep what there is)
         if found["changes"] == false && !choices.is_empty() {
-            choices.insert(0, json!({"when": "stop", "label": "Keep them"}));
+            choices.insert(0, json!({"when": "stop", "label": "Keep my settings"}));
         }
         json!({"object": "glyd.settings.try", "model": self.model, "running": false, "found": true, "words": [found["text"]], "choices": choices})
     }
@@ -88,7 +89,7 @@ impl Trying {
     /// The text of the settings file at `place` once the choice `n` is written into `text`.
     fn would_write(&self, n: u64, place: &Path, text: String) -> Result<String, String> {
         let found = self.found().unwrap_or_default();
-        let none = || "there is no such choice".to_string();
+        let none = || "that isn't one of the choices".to_string();
         let choice = found["choices"].as_array().into_iter().flatten().find(|c| c["n"] == n).ok_or_else(none)?;
         let sets: Option<Vec<(&str, Option<&str>)>> =
             choice["sets"].as_array().map(Vec::as_slice).unwrap_or_default().iter().map(|s| Some((s[0].as_str()?, Some(s[1].as_str()?)))).collect();
@@ -99,14 +100,14 @@ impl Trying {
     /// The person's choice `n`: written by `glyd tune`, whose words come back. Err: why nothing was.
     fn take(&mut self, n: u64) -> Result<String, String> {
         let there = self.found().is_some_and(|f| f["choices"].as_array().into_iter().flatten().any(|c| c["n"] == n));
-        let to = self.answers.take().filter(|_| there).ok_or("there is no such choice")?;
+        let to = self.answers.take().filter(|_| there).ok_or("that isn't one of the choices")?;
         let sent = { to }.write_all(format!("{n}\n").as_bytes());
-        sent.map_err(|e| format!("glyd tune does not take the answer: {e}"))?;
+        sent.map_err(|e| format!("glyd tune didn't take the answer: {e}"))?;
         // (it has only the file to write; the request that brought the answer waits longer than this)
         let until = Instant::now() + Duration::from_secs(600);
         while !self.over() {
             if Instant::now() > until {
-                return Err("glyd tune took the answer and did not end".into());
+                return Err("glyd tune took the answer but didn't finish".into());
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -114,7 +115,7 @@ impl Trying {
         std::thread::sleep(Duration::from_millis(100));
         match (self.child.wait().is_ok_and(|s| s.success()), all(&self.said).into_iter().nth(1)) {
             (true, Some(words)) => Ok(words),
-            _ => Err(all(&self.told).last().map_or("nothing was written".into(), |l| l.trim().trim_start_matches("glyd: ").to_string())),
+            _ => Err(all(&self.told).last().map_or("nothing was saved".into(), |l| l.trim().trim_start_matches("glyd: ").to_string())),
         }
     }
 }
@@ -126,7 +127,7 @@ impl Server {
         let name = v["model"].as_str().unwrap_or("");
         let mut held = self.trying.lock().unwrap_or_else(|e| e.into_inner());
         if held.as_ref().is_some_and(|t| t.model != name) {
-            return Err(no(409, "Glyd tries settings for another model now"));
+            return Err(no(409, "Glyd is trying settings for another model right now."));
         }
         // (one that is done and that no screen answered is begun anew)
         if v["begin"] == true && held.as_mut().is_none_or(|t| t.state()["running"] != true) {
@@ -144,7 +145,7 @@ impl Server {
             (Value::String(s), _) if s == "stop" => {
                 let was = held.take().is_some();
                 Ok(
-                    json!({"object": "glyd.settings.try", "model": name, "running": false, "found": false, "words": "Your settings stay as they are.", "choices": [], "stopped": was}),
+                    json!({"object": "glyd.settings.try", "model": name, "running": false, "found": false, "words": "Your settings didn't change.", "choices": [], "stopped": was}),
                 )
             }
             (Value::String(s), Some(t)) => {
@@ -157,7 +158,7 @@ impl Server {
                 *held = None;
                 self.read_again(v, &words?, &wrote, kept)
             }
-            _ => Err(no(409, "nothing is being tried")),
+            _ => Err(no(409, "Nothing is being tried.")),
         }
     }
 
@@ -166,10 +167,10 @@ impl Server {
         let models = self.models();
         let spec = self.spec_now(&models, name)?;
         if models.place.is_none() {
-            return Err(No::new(409, "Glyd was started without a settings file (--config none): nothing can be kept."));
+            return Err(No::new(409, "Glyd was started without a settings file (--config none), so nothing can be saved."));
         }
         if self.pool.in_flight(&spec.arg) > 0 || self.pool.status(&spec.arg) == "loading" {
-            return Err(No::new(409, "The model is at work: try it once its reply is written."));
+            return Err(No::new(409, "The model is busy. Try again when it's done answering."));
         }
         let usual = self.usual(&spec);
         let exe = std::env::current_exe().map_err(|e| No::new(500, &format!("glyd: {e}")))?;
@@ -178,6 +179,17 @@ impl Server {
         // (the person asks for it on their screen: this is not the agent's shell, whose key the service may have in its environment)
         c.env_remove(crate::code::WAY_KEY).env(crate::tune::ASKED, usual.to_string()).env("GLYD_SERVICE_PORT", self.port.to_string());
         Ok(c)
+    }
+}
+
+/// A line that a command says of itself (`glyd: it is busy`), as a screen says it.
+fn sentence(l: &str) -> String {
+    let mut all = l.chars();
+    let begun: String = all.next().into_iter().flat_map(char::to_uppercase).chain(all).collect();
+    if begun.ends_with(char::is_alphanumeric) {
+        begun + "."
+    } else {
+        begun
     }
 }
 
@@ -230,7 +242,7 @@ mod tests {
         let same = found.replace("{\"text\"", "{\"changes\": false, \"text\"");
         let mut kept = Trying::start("a/x", stand_in(&format!("echo '{same}'; read n"))).unwrap();
         let v = until(&mut kept, |v| v["found"] == true);
-        assert_eq!(v["choices"], json!([{"when": "stop", "label": "Keep them"}, {"when": "1", "label": "drafting on"}]));
+        assert_eq!(v["choices"], json!([{"when": "stop", "label": "Keep my settings"}, {"when": "1", "label": "drafting on"}]));
         // (once)
         assert!(t.take(1).is_err());
     }
@@ -240,10 +252,10 @@ mod tests {
     fn what_is_not_there_is_not_written_and_a_refusal_is_said() {
         let mut t = Trying::start("a/x", stand_in("echo '{\"choices\": []}'; read n; echo wrote")).unwrap();
         until(&mut t, |v| v["found"] == true);
-        assert!(t.take(1).unwrap_err().contains("no such choice"));
+        assert!(t.take(1).unwrap_err().contains("isn't one of the choices"));
         let mut t = Trying::start("a/x", stand_in("echo 'glyd: something else keeps the graphics card busy' >&2; exit 1")).unwrap();
-        let v = until(&mut t, |v| v["running"] == false && v["words"][0] != "glyd tune ended and did not say why.");
-        assert_eq!((v["words"][0].as_str(), &v["found"]), (Some("something else keeps the graphics card busy"), &json!(false)));
+        let v = until(&mut t, |v| v["running"] == false && v["words"][0] != "It ended without saying why.");
+        assert_eq!((v["words"][0].as_str(), &v["found"]), (Some("Something else keeps the graphics card busy."), &json!(false)));
         let mut t = Trying::start("a/x", stand_in("echo '{\"choices\": [{\"n\": 1}]}'; read n; echo 'glyd: Your settings file changed meanwhile' >&2; exit 1"))
             .unwrap();
         until(&mut t, |v| v["found"] == true);

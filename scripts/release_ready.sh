@@ -8,11 +8,12 @@
 # Rust, the recorded plans, the release build, HIP and the kernels' compile), which a pull request's and a merge queue's runs do not (release.yml refuses
 # a tag whose commit CI has not passed so; .github/scripts/ci-passed.sh), whether its version files say the version (the check of `cargo xtask bump-version
 # --check`, xtask/src/bump_version.rs, read here in shell from COMMIT's own files so that nothing is built: release.yml's first job and ci.yml still run
-# the tool itself), whether the tag exists already elsewhere, and says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the
-# glyd program on the tag; no other package is published, and nothing goes to crates.io). scripts/release.sh tag runs it before it tags.
+# the tool itself), whether every commit since the last release is signed off (.github/scripts/signed-off.sh), whether the tag exists already elsewhere, and
+# says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the glyd program on the tag; no other package is published, and nothing
+# goes to crates.io). scripts/release.sh tag runs it before it tags.
 # Exit 0: ready to tag.
 set -euo pipefail
-[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,12p' "$0"; exit 2; }
+[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,14p' "$0"; exit 2; }
 cd "$(dirname "$0")/.."
 sha=$(git rev-parse --verify "${2:-HEAD}^{commit}")
 here=surya-koritala/Glyd
@@ -88,6 +89,12 @@ spell "$1"
 echo "$here at ${sha:0:12} ($(git log -1 --format=%s "$sha")), release v$py:"
 c=$(ci "$sha"); echo "  CI: $c"
 [ "$c" = success ] || no "CI with its slow tier has not succeeded on this commit (a newer push to main stops an older run's slow jobs): run it in full by hand, which no push stops (gh workflow run ci.yml --ref main -f commit=$sha), and check again when it has passed"
+# A tag is never moved, so a commit without its sign-off is found before it: CI asks a pull request's commits alone, not those of a release branch
+last=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$sha^" 2> /dev/null || true)
+if [ -z "$last" ]; then no "no release's tag before this commit: git fetch --tags"
+elif said=$(bash .github/scripts/signed-off.sh "$last" "$sha" 2>&1); then echo "  signed off: every commit since $last"
+else echo "$said" | sed 's/^/    /'; no "not every commit since $last is signed off"
+fi
 # Glyd Code's page: the sum a release holds it to stands in code/page.sum by the key of what the page is made of (release.yml's job glyd-code-page stops without it)
 # (the key is said by the commit's own script, so it is run for a commit of main or of a release branch of this repository alone, and with none of the caller's environment)
 ours() { local b; for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/main 'refs/remotes/origin/release-*'); do git merge-base --is-ancestor "$sha" "$b" && return 0; done; return 1; }

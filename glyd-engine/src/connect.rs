@@ -3,14 +3,16 @@
 //! to paste; nothing is written or changed, but with `--write`, which puts them into the tool's file (`files`). `--check` asks the server what the tool will ask it (`check`). The key is never printed or written: where the server has one (`GLYD_API_KEY` is set here), the lines
 //! say `$GLYD_API_KEY`.
 
-mod check;
+pub(crate) mod check;
 pub mod files;
+pub mod tools;
 
 use crate::args::Args;
 use crate::service::{read_answer_from, Held};
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+use tools::{Model, There, TOOLS};
 
 /// The client side of TLS that `--tls-ca` makes (none on WebAssembly, where nothing connects).
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,25 +26,6 @@ pub const DEFAULT_PORT: u16 = 8000;
 /// Ollama's own port, where the background service listens (and `glyd serve --ollama-port` can): looked at after the ports `serve` moves through.
 pub const OLLAMA_PORT: u16 = 11434;
 
-/// The tools that have lines here, with what each is.
-const TOOLS: &[(&str, &str)] = &[
-    ("openai", "the OpenAI SDKs, LangChain's ChatOpenAI, and any program with an OpenAI base URL"),
-    ("anthropic", "the Anthropic SDKs and Claude Code"),
-    ("ollama", "programs that talk to Ollama: the ollama libraries, LangChain's ChatOllama"),
-    ("open-webui", "Open WebUI in a container"),
-    ("continue", "Continue (VS Code and JetBrains): chat and autocomplete"),
-    ("opencode", "OpenCode, a coding agent (glyd code opens it with nothing to set up)"),
-    ("codex", "Codex CLI, a coding agent (the Responses API)"),
-    ("qwen-code", "Qwen Code, a coding agent"),
-    ("kilo", "Kilo Code's command line, a coding agent"),
-    ("cline", "Cline's command line, a coding agent"),
-    ("goose", "Goose, an agent"),
-    ("pi", "Pi, a coding agent"),
-    ("hermes", "Hermes Agent"),
-    ("aider", "aider, which edits the files you name"),
-    ("curl", "a request by hand"),
-];
-
 /// The server that was found: where it listens, and the model it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
@@ -51,7 +34,7 @@ pub struct Found {
     /// Found over TLS (`--tls-ca`): the file of the authority that signed the server's certificate, which the lines name for the programs to trust.
     pub tls_ca: Option<String>,
     pub model: String,
-    /// The model's context window, where the server's list says it (the background service's does not).
+    /// The model's context window, where the server says it: the background service does of a model that is loaded.
     pub window: Option<usize>,
 }
 
@@ -72,7 +55,7 @@ impl Found {
 }
 
 /// The context below which a coding agent forgets its task: its instructions and tools alone are thousands of tokens.
-const AGENT_WINDOW: usize = 32_768;
+pub(crate) const AGENT_WINDOW: usize = 32_768;
 
 /// The tools that send an agent's instructions and tools with each request.
 const AGENTS: &[&str] = &["anthropic", "continue", "opencode", "codex", "qwen-code", "kilo", "cline", "goose", "pi", "hermes"];
@@ -228,44 +211,78 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
 /// `find_with`, and whether the server refused to answer without its key and took this one: nothing else counts as asking for it.
 /// `withheld`: why the key was not sent to a server that asked for it, each in a line's words.
 fn find_keyed(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>, withheld: &mut Vec<String>) -> Option<(Found, bool)> {
+    let mut t = ports(port).into_iter().find_map(|p| at_port(host, p, key, tls, withheld))?;
+    t.ask_windows(key, tls);
+    Some((t.found, t.keyed))
+}
+
+/// The ports a server is looked for at: the one that is named, else those `glyd serve` moves through, then Ollama's and the one that the background service was given.
+fn ports(named: Option<u16>) -> Vec<u16> {
+    let given = || crate::service::port_of(&Args::from(vec!["service".to_string()])).ok();
+    named.map_or_else(|| with_the_services(given()), |p| vec![p])
+}
+
+fn with_the_services(given: Option<u16>) -> Vec<u16> {
+    let mut all: Vec<u16> = (DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect();
+    all.extend(given.filter(|p| *p != 0 && !all.contains(p)).into_iter().collect::<Vec<_>>());
+    all
+}
+
+/// The model of a server's list that a tool is given where nobody names one: the one that is loaded, or being loaded, else the default, else the one that the person worked on last in Glyd
+/// Code (`last`), else the first.
+fn the_one<'a>(list: &'a [serde_json::Value], last: Option<&str>) -> Option<&'a serde_json::Value> {
+    let with = |status: &str| list.iter().find(|m| m["status"] == status);
+    let worked_on = || list.iter().find(|m| last.is_some_and(|l| m["id"].as_str().is_some_and(|id| crate::code::same_model(l, id, None))));
+    with("loaded").or_else(|| with("loading")).or_else(|| list.iter().find(|m| m["default"] == true)).or_else(worked_on).or(list.first())
+}
+
+/// The Glyd server at `port` of `host`, by its list of models.
+fn at_port(host: &str, port: u16, key: Option<&str>, tls: Option<(&str, &TlsClient)>, withheld: &mut Vec<String>) -> Option<There> {
     let cfg = tls.map(|t| t.1);
-    let ports: Vec<u16> = port.map_or((DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect(), |p| vec![p]);
-    for p in ports {
-        let Some(addr) = (host, p).to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
-        let at = format!("{host}:{p}");
-        let (body, keyed) = match get(addr, &at, "/v1/models", None, cfg) {
-            Some((200, body)) => (body, false),
-            // (a refusal's words prove nothing, any program can say them: the key goes over plain HTTP only to a Glyd of this account that proves its
-            // secret for this address and port (#1295); over TLS, to the server whose certificate the authority given signed)
-            // (a refusal's words prove nothing, any program can say them: over plain HTTP the key goes only on a connection on which a Glyd of this
-            // account proved its secret for this address and port (#1295); over TLS on a connection whose certificate the authority given signed)
-            Some((401, refusal)) if refusal.contains(KEY_REFUSAL) && is_loopback(host) && key.is_some() => {
-                let k = key.unwrap_or_default();
-                let answer = match cfg {
-                    Some(_) => get(addr, &at, "/v1/models", Some(k), cfg).ok_or_else(|| "no answer".to_string()),
-                    None => crate::service::get_proved(addr, "/v1/models", k, Duration::from_secs(3)).map_err(|e| e.words("a Glyd of this account", p)),
-                };
-                match answer {
-                    Ok((200, body)) => (body, true),
-                    Ok(_) => continue,
-                    Err(why) => {
-                        withheld.push(one_line(&why));
-                        continue;
-                    }
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let at = format!("{host}:{port}");
+    let (body, keyed) = match get(addr, &at, "/v1/models", None, cfg)? {
+        (200, body) => (body, false),
+        // (a refusal's words prove nothing, any program can say them: over plain HTTP the key goes only on a connection on which a Glyd of this
+        // account proved its secret for this address and port (#1295); over TLS on a connection whose certificate the authority given signed)
+        (401, refusal) if refusal.contains(KEY_REFUSAL) && is_loopback(host) && key.is_some() => {
+            let k = key.unwrap_or_default();
+            let answer = match cfg {
+                Some(_) => get(addr, &at, "/v1/models", Some(k), cfg).ok_or_else(|| "no answer".to_string()),
+                None => crate::service::get_proved(addr, "/v1/models", k, Duration::from_secs(3)).map_err(|e| e.words("a Glyd of this account", port)),
+            };
+            match answer {
+                Ok((200, body)) => (body, true),
+                Ok(_) => return None,
+                Err(why) => {
+                    withheld.push(one_line(&why));
+                    return None;
                 }
             }
-            _ => continue,
-        };
-        let Ok(v) = glyd_gpu::json::parse(&body) else { continue };
-        let first = v.get("data").and_then(|d| d.as_array()).and_then(|d| d.first());
-        if let Some(m) = first.filter(|m| m.get("owned_by").and_then(|o| o.as_str()) == Some("glyd")) {
-            // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
-            let model = m.get("id").and_then(|i| i.as_str()).filter(|n| plain_name(n)).unwrap_or("").to_string();
-            let window = m.get("max_model_len").and_then(|n| n.as_u64()).map(|n| n as usize).filter(|n| *n > 0);
-            return Some((Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model, window }, keyed));
         }
-    }
-    None
+        _ => return None,
+    };
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let list = v["data"].as_array().filter(|l| l.first().is_some_and(|m| m["owned_by"] == "glyd"))?;
+    // (the background service has a model's state beside its name, and several models)
+    let service = list[0].get("status").is_some();
+    let first = the_one(list, crate::code::worked_on_last().filter(|_| service).as_deref())?;
+    let window = |m: &serde_json::Value| m["max_model_len"].as_u64().map(|n| n as usize).filter(|n| *n > 0);
+    // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
+    let named = |m: &serde_json::Value| m["id"].as_str().filter(|n| plain_name(n)).map(str::to_string);
+    let found = Found { host: host.to_string(), port, tls_ca: tls.map(|t| t.0.to_string()), model: named(first).unwrap_or_default(), window: window(first) };
+    let models = list.iter().filter_map(|m| Some(Model { name: named(m)?, window: window(m), loaded: !service || m["status"] == "loaded" })).collect();
+    Some(There { found, keyed, service, models })
+}
+
+/// The context that the background service gives a tool with `f`'s model, as it says itself. `connected`: the tool's file names it since just now. None: `f` is no such service, or an
+/// older one.
+fn given_by(f: &Found, key: Option<&str>, connected: bool) -> Option<usize> {
+    let secret = crate::service::account_secret().filter(|_| is_loopback(&f.host) && f.tls_ca.is_none())?;
+    let body = serde_json::json!({"do": "context", "model": f.model, "connected": connected}).to_string();
+    let a = crate::code::Asker { secret, key: key.map(str::to_string), least: 0 };
+    let v = a.ask(crate::service::Role::Service, f.port, crate::service::SETTINGS, Some(&body), Duration::from_secs(60)).ok()?;
+    v["context"].as_u64().map(|n| n as usize)
 }
 
 /// The lines for `tool` against `f` (the server found, or the default address where none runs). `key`: the server has a key (the lines name the variable, never the key); `linux`: Docker on Linux, whose containers
@@ -344,7 +361,7 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
     })
 }
 
-/// `glyd connect [TOOL] [--port N] [--host H]`: where a server runs on this computer and what each tool is given; the lines of TOOL alone where one is named.
+/// `glyd connect [TOOL] [--port N] [--host H]`: how each tool stands with the servers that run on this computer (`tools`), or the lines of TOOL where one is named.
 pub fn connect(a: &Args) -> i32 {
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
     if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)) {
@@ -361,10 +378,10 @@ pub fn connect(a: &Args) -> i32 {
     };
     let key = std::env::var("GLYD_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| std::env::var("VLLM_API_KEY").ok().filter(|k| !k.is_empty()));
     let tool = a.pos.get(1).map(String::as_str);
-    if let Some(t) = tool.filter(|t| !TOOLS.iter().any(|(n, _)| n == t) && !["claude", "claude-code", "langchain", "openwebui", "qwen"].contains(t)) {
+    if let Some(t) = tool.filter(|t| !TOOLS.iter().any(|k| k.name == *t) && !["claude", "claude-code", "langchain", "openwebui", "qwen"].contains(t)) {
         eprintln!("glyd: connect {t}: not a tool it knows. The ones it does:");
-        for (n, what) in TOOLS {
-            eprintln!("  {n:<11} {what}");
+        for t in TOOLS {
+            eprintln!("  {:<11} {}: {}", t.name, t.title, t.what);
         }
         return 1;
     }
@@ -375,10 +392,23 @@ pub fn connect(a: &Args) -> i32 {
         "openwebui" => "open-webui",
         t => t,
     });
-    let to_file = a.has("write");
-    if to_file && tool.is_none() {
-        eprintln!("glyd: connect --write: name the tool whose file it is: {}", files::WRITES.join(", "));
+    let (to_file, out) = (a.has("write"), a.has("disconnect"));
+    let word = if out { "--disconnect" } else { "--write" };
+    // (a tool's file is the person's, as Glyd's settings are)
+    if let Some(why) = agents(word, std::env::var_os(crate::code::WAY_KEY)).filter(|_| to_file || out) {
+        eprintln!("{why}");
         return 1;
+    }
+    if (to_file || out) && tool.is_none() {
+        eprintln!("glyd: connect {word}: name the tool whose file it is: {}", files::WRITES.join(", "));
+        return 1;
+    }
+    if to_file && out {
+        eprintln!("glyd: connect: --write puts Glyd into the file and --disconnect takes it out: give one of them");
+        return 1;
+    }
+    if let Some(t) = tool.filter(|_| out) {
+        return disconnect(t);
     }
     let tls = match a.flag("tls-ca").map(|f| (f, tls_client(f))) {
         None => None,
@@ -394,8 +424,17 @@ pub fn connect(a: &Args) -> i32 {
             eprintln!("glyd: connect --check: name the tool to check for: {}", files::WRITES.join(", "));
             return 1;
         };
+        if a.has("json") {
+            let v = check::one(t, &host, port, key.as_deref(), trust, std::path::Path::new(&crate::os::home()));
+            println!("{v:#}");
+            return (v["good"] != true) as i32;
+        }
         return check::say(t, &host, port, key.as_deref(), trust);
     }
+    // (every tool, or as data the one that is named)
+    let Some(tool) = tool.filter(|_| to_file || !a.has("json")) else {
+        return tools::say(&tools::Around::here(), &tools::servers(&host, port, key.as_deref(), trust), tool, a.has("json"));
+    };
     let found = find_with(&host, port, key.as_deref(), trust);
     let f = match &found {
         Some(f) => f.clone(),
@@ -416,23 +455,59 @@ pub fn connect(a: &Args) -> i32 {
     if found.is_some() {
         eprintln!("glyd: the server at {}://{}:{} serves {}", if f.tls_ca.is_some() { "https" } else { "http" }, f.host, f.port, f.model);
     }
-    if let Some(t) = tool.filter(|_| to_file) {
-        if found.as_ref().is_none_or(|f| f.model.is_empty()) {
+    if to_file {
+        if f.model.is_empty() {
             eprintln!("glyd: nothing is written: the tool's file needs the model's name, which a running server says");
             return 1;
         }
-        let wrote = write_file(t, &f, key.is_some());
-        return if wrote == 0 && a.has("check") { check::say(t, &f.host, Some(f.port), key.as_deref(), trust) } else { wrote };
-    }
-    let linux = cfg!(target_os = "linux");
-    let tools: Vec<&str> = tool.map_or(TOOLS.iter().map(|(n, _)| *n).collect(), |t| vec![t]);
-    for t in tools {
-        if let Some(text) = settings(t, &f, key.is_some(), linux) {
-            println!("{text}");
+        let f = Found { window: given_by(&f, key.as_deref(), false).or(f.window), ..f };
+        let wrote = write_file(tool, &f, key.is_some());
+        if wrote == 0 {
+            // (it loads the model for the tool from now on)
+            given_by(&f, key.as_deref(), true);
         }
+        return if wrote == 0 && a.has("check") { check::say(tool, &f.host, Some(f.port), key.as_deref(), trust) } else { wrote };
     }
-    if let Some(say) = tool.and_then(|t| short_window(t, &f)) {
+    if let Some(text) = settings(tool, &f, key.is_some(), cfg!(target_os = "linux")) {
+        println!("{text}");
+    }
+    if let Some(say) = short_window(tool, &f) {
         eprintln!("glyd: {say}");
+    }
+    0
+}
+
+/// Why `glyd connect WORD` does not change a tool's file in a shell of Glyd Code's agent, where `key` is what the environment has for it.
+fn agents(word: &str, key: Option<std::ffi::OsString>) -> Option<String> {
+    key.filter(|k| !k.is_empty()).map(|_| {
+        format!(
+            "glyd connect {word}: this is a shell of Glyd Code's agent, and the settings of a person's tools are theirs to change, in a terminal of their own"
+        )
+    })
+}
+
+/// `--disconnect`: Glyd out of the tool's file again. What changes is shown, then done.
+fn disconnect(tool: &str) -> i32 {
+    let (home, state) = (std::path::PathBuf::from(crate::os::home()), crate::service::state_dir());
+    let b = match files::back(tool, &home, &state) {
+        Ok(b) => b,
+        Err(why) => {
+            eprintln!("glyd: connect {tool} --disconnect: {why}");
+            return 1;
+        }
+    };
+    let name = crate::os::tilde(&b.path);
+    println!("{name}:\n{}", files::change(&b.old, b.new.as_deref().unwrap_or("")));
+    match (files::take_back(&b, tool, &state), b.whole, b.new.is_some()) {
+        (Err(e), ..) => {
+            eprintln!("glyd: {name} could not be written: {e}");
+            return 1;
+        }
+        (Ok(_), true, true) => println!("The file is as it was before Glyd changed it."),
+        (Ok(_), true, false) => println!("The file is gone: Glyd made it."),
+        (Ok(kept), false, _) => {
+            println!("Glyd is out of it. The file as it was until now: {}", kept.map_or(String::new(), |k| crate::os::tilde(&k)));
+        }
     }
     0
 }
@@ -448,12 +523,12 @@ fn write_file(tool: &str, f: &Found, key: bool) -> i32 {
         }
     };
     let name = crate::os::tilde(&p.path);
-    let change = files::change(&std::fs::read_to_string(&p.path).unwrap_or_default(), &p.text);
+    let change = files::change(p.old.as_deref().unwrap_or(""), &p.text);
     if change.is_empty() {
         println!("{name} has this server already.");
     } else {
         println!("{name}:\n{change}");
-        match files::write(&p) {
+        match files::write(&p, tool, &crate::service::state_dir()) {
             Ok(Some(kept)) => println!("Written. The file as it was: {}", crate::os::tilde(&kept)),
             Ok(None) => println!("Written."),
             Err(e) => {
@@ -527,13 +602,42 @@ mod tests {
         // aider: as much of the history as the window has room for, the window as the server says it
         assert!(s("aider", false, true).contains("aider --model openai/Qwen/Qwen3-8B --max-chat-history-tokens 5120\n"), "{}", s("aider", false, true));
         // the key itself is in none of them
-        for (t, _) in TOOLS {
+        for t in TOOLS.iter().map(|t| t.name) {
             assert!(!settings(t, &f, true, true).unwrap().contains("sk-"), "{t}");
         }
         assert!(settings("vim", &f, false, true).is_none());
         // no model known: a placeholder
         let none = Found { model: String::new(), ..found() };
         assert!(settings("continue", &none, false, true).unwrap().contains("model: MODEL"));
+    }
+
+    #[test]
+    fn a_tool_is_given_the_model_that_the_person_works_with() {
+        let m = |id: &str, status: &str, default: bool| serde_json::json!({"id": id, "status": status, "default": default});
+        let of = |list: &[serde_json::Value], last: Option<&str>| the_one(list, last).unwrap()["id"].as_str().unwrap().to_string();
+        let all = [m("a/first", "unloaded", false), m("a/usual", "unloaded", true), m("a/last:wren", "unloaded", false), m("a/here", "loaded", false)];
+        assert_eq!(of(&all, Some("a/last")), "a/here");
+        assert_eq!(of(&all[..3], Some("a/last")), "a/usual");
+        let none = [all[0].clone(), all[2].clone()];
+        assert_eq!((of(&none, Some("a/last")), of(&none, Some("a/gone")), of(&none, None)), ("a/last:wren".into(), "a/first".into(), "a/first".into()));
+        assert!(the_one(&[], None).is_none());
+    }
+
+    #[test]
+    fn the_background_services_own_port_is_looked_at_too() {
+        let usual = with_the_services(Some(OLLAMA_PORT));
+        assert!(usual.len() == 22 && usual == with_the_services(None) && usual == with_the_services(Some(8003)) && usual == with_the_services(Some(0)));
+        assert_eq!(with_the_services(Some(11_600)).last(), Some(&11_600));
+    }
+
+    /// In a shell of the agent's the files of a person's tools are looked at and not changed.
+    #[test]
+    fn the_agents_shell_changes_no_tools_file() {
+        for word in ["--write", "--disconnect"] {
+            let why = agents(word, Some("sk-way".into())).unwrap();
+            assert!(why.starts_with(&format!("glyd connect {word}: ")) && !why.contains("sk-way"), "{why}");
+            assert_eq!((agents(word, None), agents(word, Some("".into()))), (None, None));
+        }
     }
 
     #[test]

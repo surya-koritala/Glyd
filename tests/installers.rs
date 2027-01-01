@@ -80,6 +80,38 @@ fn braces_pair(text: &str) -> Result<(), String> {
     }
 }
 
+/// The endings under which one of the installer's files may lie beside itself in the install folder, and who puts it there.
+const BESIDE_ITSELF: [(&str, &str); 2] = [
+    (".old", "the program that runs, moved aside by install.ps1 and by glyd update"),
+    (".new", "the next one, copied beside it first by install.ps1 and by glyd update"),
+];
+
+/// The endings with which the uninstall removes each file `$f` of the installer's: "" for its own name. They are read from its one `foreach ($p in ...) {` with lines of its own
+/// (one that is a line by itself may say something of `$p`, and removes nothing). Err: a name there that is not made of the install folder and `$f`, or an ending that nothing of
+/// Glyd's writes.
+fn endings_removed(body: &str) -> Result<Vec<String>, String> {
+    let (says, lines): (Vec<&str>, Vec<&str>) = body.lines().filter(|l| l.contains("foreach ($p in")).partition(|l| l.trim_end().ends_with('}'));
+    if let Some(l) = says.iter().find(|l| l.contains("Remove-")) {
+        return Err(format!("a removal in a loop of one line: {l}"));
+    }
+    let [line] = lines[..] else { return Err(format!("{} lists of names to remove: {lines:?}", lines.len())) };
+    let list = line.trim().strip_prefix("foreach ($p in ").and_then(|l| l.strip_suffix(") {")).ok_or_else(|| format!("not a list of names: {line}"))?;
+    let mut all = Vec::new();
+    for name in list.split(", ") {
+        let of_f = name.strip_prefix("(Join-Path $Home_ ").and_then(|n| n.strip_suffix(')'));
+        let ending = match of_f {
+            Some("$f") => "",
+            Some(n) => n.strip_prefix("\"$f").and_then(|n| n.strip_suffix('"')).filter(|e| BESIDE_ITSELF.iter().any(|(is, _)| is == e)).unwrap_or("?"),
+            None => "?",
+        };
+        if ending == "?" {
+            return Err(format!("{name} is not one of the installer's files in its folder, nor what Glyd puts beside one: {line}"));
+        }
+        all.push(ending.to_string());
+    }
+    Ok(all)
+}
+
 /// What `install.ps1 -Uninstall` may remove: the files the installer itself writes in its folder, the folder's entry on the PATH and the folder when it is empty;
 /// never a model, the cache or the config file, and nothing by wildcard or recursively. Read as text (this was not run: there is no PowerShell here).
 #[test]
@@ -146,8 +178,37 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
     for other in ["Remove-ItemProperty", "rmdir", "[IO.", "[System.IO", "Clear-Content", "Set-Content", "Out-File", "Move-Item", "Rename-Item"] {
         assert!(!body.contains(other), "{other} in the uninstall");
     }
-    let p_from = body.lines().find(|l| l.contains("foreach ($p in")).expect("the names removed");
-    assert!(p_from.matches("Join-Path $Home_ ").count() == 2 && !p_from.contains("$env:"), "each name is in the install folder: {p_from}");
+    // (each of those names is one of the installer's files in its folder, as it is or with an ending that Glyd itself gives it there, and none of these is left behind)
+    let mut endings = endings_removed(&body).unwrap();
+    endings.sort();
+    assert_eq!(endings, ["", ".new", ".old"], "{BESIDE_ITSELF:?}");
+    // (and who gives them does: the install part of this script, and glyd update, which gives no other)
+    let update = include_str!("../src/bin/glyd/update.rs");
+    assert!(update.contains("let beside = |n: &str, what: &str| dir.join(format!(\"{n}.{what}\"));"), "how glyd update names a file beside another");
+    let mut by_update: Vec<String> = update.split("beside(n, \"").skip(1).map(|r| format!(".{}", r.split('"').next().unwrap())).collect();
+    by_update.sort();
+    by_update.dedup();
+    assert_eq!(by_update, endings[1..], "what glyd update puts beside a file");
+    for (ending, who) in BESIDE_ITSELF {
+        let puts = |l: &str| l.contains(&format!("\"$f{ending}\"")) || l.contains(&format!("\"$dest{ending}\""));
+        assert!(install.lines().any(|l| puts(l) && (l.contains("Copy-Item") || l.contains("Move-Item"))), "{ending}: {who}");
+    }
+    // (and the reading sees what would not be: a name from elsewhere, one that leads out of the folder, an ending that nobody writes, a pattern, a second list)
+    let planted = |by: &str| endings_removed(&body.replacen("(Join-Path $Home_ \"$f.new\")) {", &format!("(Join-Path $Home_ \"$f.new\"), {by}) {{"), 1));
+    for by in [
+        "(Join-Path $env:USERPROFILE $f)",
+        "(Join-Path $env:TEMP \"$f.new\")",
+        "(Join-Path $Home_ \"..\\$f\")",
+        "(Join-Path $Home_ \"$f.bak\")",
+        "(Join-Path $Home_ \"$f*\")",
+        "(Join-Path $Home_ 'config.toml')",
+        "$Home_",
+    ] {
+        assert!(planted(by).is_err_and(|e| e.contains(by)), "{by}: {:?}", planted(by));
+    }
+    assert!(endings_removed(&format!("{body}\n    foreach ($p in (Join-Path $Home_ $f)) {{")).is_err_and(|e| e.starts_with("2 lists")));
+    let in_a_line = format!("{body}\n    foreach ($p in $hub, $cache) {{ Remove-Item -LiteralPath $p }}");
+    assert!(endings_removed(&in_a_line).is_err_and(|e| e.starts_with("a removal in a loop of one line")));
     let empty_first = body.lines().find(|l| l.contains("Get-ChildItem")).expect("the folder is removed only when it is empty");
     assert!(empty_first.contains("-not (Get-ChildItem") && empty_first.contains("-LiteralPath $Home_"), "{empty_first}");
 

@@ -1,0 +1,6 @@
+# What the engine does by a function of its own, and nowhere by the call itself (by type: the same method of a file is another one).
+disallowed-methods = [
+    { path = "std::net::TcpStream::try_clone", reason = "on Windows every program that is started meanwhile gets the handle: crate::os::another" },
+    { path = "std::net::TcpListener::try_clone", reason = "on Windows every program that is started meanwhile gets the handle: crate::os::another" },
+    { path = "std::net::UdpSocket::try_clone", reason = "on Windows every program that is started meanwhile gets the handle: crate::os::another, which has none of these yet" },
+]

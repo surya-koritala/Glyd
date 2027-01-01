@@ -21,6 +21,7 @@ run them.
 | `check_tree.sh` | Fails where a tracked file is over 1 MiB, or a data file under `benchmarks/`, `research/` or `ibis/results/` is over 64 KB, unless `large-files.allow` lists it. | git | `tree.yml`, `ci.yml` |
 | `large-files.allow` | The list `check_tree.sh` reads: the files that may be over its limits, each with its reason. Not a script. | | |
 | `test_ignored.sh` | Runs the `#[ignore]`d tests that `glyd-engine/tests/ignored-in-gate.txt` names, each once. | cargo | `ci.yml` |
+| `test_after_merge.sh` | Runs the engine's integration tests that `glyd-engine/tests/after-merge-programs.txt` names, each once: the ones that start whole programs and take minutes. | cargo | `ci.yml` |
 | `build_site.sh` | Builds the user guide: the models page from the code, then mdBook. | cargo, mdbook 0.4.x | `ci.yml` |
 | `build_pages.sh` | Builds the whole Pages site: the root pages of `docs/`, the guide at main, and the guide of each release tag. | git with tags, cargo, python3, mdbook 0.4.x | `ci.yml` |
 | `term_svg.py` | Makes one SVG image from terminal captures, the text as captured. | python3 | |

@@ -20,6 +20,8 @@ This folder is no copy of their source. It says which version of it is taken, wh
 | `released.txt` | whether Glyd's releases have the program: yes, or no, with the day it was decided |
 | `test.sh`, `offline.ts`, `packets.ts`, `calls.ts` | a whole task with every call out refused and seen: one call, or one file outside its own folders, fails it |
 | `first.ts` | the first use as a person has it, with a Glyd of the same version: asked, downloaded, broken off and gone on with, checked, opened, taken away |
+| `walk.ts` | the way of somebody who has just put Glyd on a computer, at the terminal and on the page in a real Chrome: a download stopped, closed and cut off, a setting that holds, the page reloaded, a project whose files name another provider, an update from an earlier release cut off anywhere, nothing left running. Each check says what a person would see were it not so, and keeps the screen |
+| `person.ts`, `screen.ts`, `chrome.ts`, `hub.ts` | what it walks with: a home and a terminal of its own, what stands on that terminal's screen, a Chrome, and a stand-in for the Hugging Face Hub |
 | `tests.sh`, `tests-differ.txt` | OpenCode's own tests and ours on the patched source, and those of theirs that hold what Glyd Code does otherwise |
 
 ```sh

@@ -58,7 +58,8 @@ server:
   hostMarginGiB: 1
   # More `glyd serve` flags, as written: ["--max-queued-requests", "256", "--kv-free-floor", "0.05"]
   extraArgs: []
-  # More environment variables (a list of EnvVar objects, valueFrom included)
+  # More environment variables (a list of EnvVar objects, valueFrom included). The chart sets GLYD_WEIGHTS_ADDRESS to the Service's names, by which a server
+  # with --share-weights above is asked for its model's files; one given here is taken in its place.
   extraEnv: []
 
 # HTTPS on the server's own port (glyd serve --tls-cert/--tls-key): a Secret of type kubernetes.io/tls (tls.crt, tls.key), as cert-manager writes one.

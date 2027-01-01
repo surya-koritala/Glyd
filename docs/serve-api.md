@@ -150,7 +150,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 - `--share-weights` (`glyd serve`) gives the model's files to other computers that load the same model, so that ten new servers read them from one that runs and not
   from the Hub or a bucket ten times. `GET /v1/glyd/weights/FILE` answers ranges of the model's own files and of nothing else on the computer: what the GPU
   holds as the file has it (a pack's matrices) is read back from the GPU's memory, the rest (headers, small tensors, whatever this server holds elsewhere or
-  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. A new server
+  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. Only a server
+  on an NVIDIA GPU shares: one on the processor or a Mac's GPU refuses the flag at its start (one on the processor can read from a server that shares). A new server
   reads them two ways, both with `--load-mode stream`:
   - by a broker: `glyd broker` keeps which servers have which model and no weights. The servers say it with `--share-weights --weights-broker
     http://HOST:11435`, and say it again every 30 seconds (one that is silent for 90 is forgotten); where a server listens on every address, `--weights-address
@@ -161,10 +162,21 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   - by the address of one server, with no broker: `glyd serve http://HOST:PORT/v1/glyd/weights --load-mode stream`. That server is then the model's own place, its
     word is taken for the files, and with it gone the load stops.
 
-  All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment: the route takes that key and not the server's API key, a server or a broker on an
-  address that other computers reach is refused without it, and it is sent to the broker and to the servers it names, and to no other host (a broker that
-  asks for no key may have been told of any server, so those it names are sent none). Over plain `http` the key and the
-  weights can be read on the way: use a private network, or TLS on the servers (`--tls-cert`). The bytes go from the GPU through the two computers' memory
+  All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment, of 16 characters or more, made once by `openssl rand -hex 32`: a shorter one could be found by trying, and is
+  refused at the start. The route takes that key and not the server's API key, and a server or a broker on an address that other computers reach is refused without it. The key itself
+  is sent to nobody. Who asks proves it for that one request and that one address, and the server or the broker proves it back in its answer, with the SHA-256 of the answer's bytes: what
+  comes is held to that before anything is made of it, and nothing is taken from one that does not prove the key. (The pieces of more than 1 MiB of a model that has a list of them are
+  held to the list, which came so itself.) That is the same with and without TLS.
+
+  A server gives its files to one that asks for it at an address of its own, and a broker answers so: the address its connection has, or those of `--weights-address`, with commas between
+  them. Where others reach it through a mapped port, a load balancer or a name that stands for another address, say that address there; it is refused otherwise (421), in words that say
+  the flag and its value. (The Helm chart says the Service's names. Several servers may stand behind one address.) Over plain `http` the weights can still be read on the way: use a
+  private network, or TLS on the servers (`--tls-cert`). `glyd broker` has no TLS of its own: where it is to be reached so, it stands behind a front that ends it, with that
+  front's address in the broker's `--weights-address`.
+
+  Glyd before 0.50.0 sent the key itself. Update the broker and the servers first, and the computers that read last: a server and a broker of 0.50.0 serve an older reader and
+  name it once in their log, and the version after 0.50.0 refuses it; a new reader sends nothing to an older server or broker, says that it is older, and reads the model from its own
+  place. An older server that was given by its address is that place, and the load stops. The bytes go from the GPU through the two computers' memory
   and the network between them. Not with `--with` (two models).
 - `--keep-weights MINUTES` (`glyd serve`, 1 to 1440) keeps the model's packed weights on the GPU when the server ends, so that one started again with the same
   model and level uses them where they are and reads only the rest. A small process of this program holds them, one a GPU and an account, started by the first
@@ -407,6 +419,10 @@ Each client address has a share of what the server holds, so that one cannot tak
 
 Through `glyd service`, each caller has its own share at the model's server, not one for all: the service sends each request on from this computer's own address with a line `X-Glyd-Caller: ADDRESS KEY TIME MAC`, the caller's address as the service saw it (an IPv6 one by its prefix, as above), the key it matched (a digest, `-` for none), and the MAC of this account's service secret over them, the model's port and the request's id. The model's server reads that line only from this computer's own address and only with a good MAC from the last minute whose key is the request's own; then the request's connection, its body's bytes, its media decoding, a platform request's bytes and a background response's places count in that caller's share, and the access line says that caller's address. Any other such line (from another address, without the secret, for another request or port, stale, or sent twice) is not read and the request counts as its own address's, as before: a program on this computer that reaches the model's server directly is one client, 127.0.0.1. The MAC's key is derived from the secret (an HMAC of a fixed label), not the secret itself. Both the service and the model's server refuse (400) a request whose request line or a header holds a CR, LF or NUL, or whose header line is folded onto the last; the model's server also refuses a head line that does not end in CRLF, so no header can be slipped past the service inside another's value. The service drops any `X-Glyd-Caller` line its own clients send before adding its own, and its own listener holds each address to its share of its connections first. The secret is never sent, and no log line or metric label holds the line.
 
+What Glyd Code asks is in a cache scope of its own: its door sends each request on with a line `X-Glyd-Scope: SCOPE.TIME.MAC`, the scope made of this account's secret, and the MAC of that secret (under a
+key of its own) over the scope, the server's port, the method, the path, the body's length and the time, good for a minute. The body goes on as it was sent. The service reads the line and signs again for
+the model's port; such a line from anywhere else is dropped there, and one that proves nothing, or that came twice, makes a request as any other. A `cache_salt` in the body is a part of that scope.
+
 Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A body comes with a `Content-Length` or in chunks (`Transfer-Encoding: chunked`, as Envoy and the inference gateways built on it send one); a request with a repeated or non-numeric `Content-Length`, with both, with another `Transfer-Encoding`, or whose chunks are not as RFC 9112 writes them is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
 
 What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
@@ -566,7 +582,7 @@ starts the sampling and it stops a minute after the last, so a server no page wa
 ## Connecting tools
 
 The default address is `http://127.0.0.1:8000` (`--port N` for another; if 8000 is busy and no port was asked for, the server takes the next free one up to 8020 and says which at its start).
-`glyd connect` finds the server that runs here (8000 to 8020, then Ollama's 11434, or `--port N`) and prints the lines each tool needs, with its real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
+`glyd connect` finds the servers that run here (8000 to 8020, then Ollama's 11434, or `--port N`) and lists the tools it knows, with those that are connected to one. `glyd connect TOOL` prints the lines that a tool needs, with the real port and model; it changes nothing, and never prints a key (it says `$GLYD_API_KEY`).
 
 | tool | what it is given | `glyd connect` |
 | :--- | :--- | :--- |
@@ -1476,8 +1492,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 
 `n_ctx` is the context, `total_slots` the requests at once, `model_alias` and `model_path` the model's id as `/v1/models` has it, `chat_template` empty where the model has none. Through `glyd service`, `GET /v1/glyd/info?model=NAME` and `GET /props?model=NAME` are the named
 model's (it is loaded if it is not), and without a name a loaded model's. `POST /api/show` through the service is the answer of the model its body names, as
-`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too), loaded if it is not: each model's capabilities, defaults and template
-are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
+`model` or as `name` (the field Ollama's earlier clients send; `glyd serve` reads both too): each model's capabilities, defaults and template
+are its own server's (`a_models_info_and_properties_are_read_by_its_name`). A model that is not loaded is not loaded for it: the answer is made from its files, with what its chat
+template can do and the context it was made for, without the defaults (`parameters` is empty). A model that has no chat template is loaded to be asked, as before.
 
 ### Memory
 
@@ -1722,6 +1739,10 @@ minimal, low, medium, high, xhigh, max, the higher of two as near, so a client a
 `--reasoning-effort-map` goes over this table effort by effort (`'{"medium": "low"}'` sends `medium` to `low`; `none` and `minimal` stay thinking off). vLLM
 and SGLang pass every effort to the template as it is (a template that refuses one answers 400 unless the operator gives vLLM a map); llama.cpp turns `none`
 into thinking off and refuses the others the template does not take.
+
+A chat that goes on with one request without thinking keeps the effort that stands in its first line where the template writes only that word differently (Qwen4's): the
+prompt stays the chat's, so what the cache holds of it is found, and the thinking is closed at the reply. The same messages asked again, or a new chat, are given `off`.
+A template that writes a whole sentence where it thinks and nothing where it does not (Qwen3.8's) is given what the request asks for, and that request reads its chat again.
 
 `reasoning_effort` as a string (the request's, or the one the table names) also turns thinking on, or off for `none`, where neither the request's
 `chat_template_kwargs` nor the table's arguments name `enable_thinking`: so a request that asks for an effort thinks on a server started with `--no-think`. The
@@ -2419,6 +2440,10 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   ids (the earlier block's 16 digest bytes as they came, then each id as 4 bytes, little-endian), the 16 bytes read as a little-endian 128-bit number and written
   as 32 digits, so the digits are the digest's bytes in reverse (`kv::block_hash`). A request's chain begins at its scope's root (`cache_salt`):
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
+- A block that holds an image's (or a clip's) tokens has more in its hash, after its ids, for each run of them: the text `shown`, the 32 bytes of the image's key (SHA-256 of its bytes and of how
+  they are read), the run's number in its image as 4 bytes and where it begins, from the block's first token on, as 8 bytes (signed), little-endian (`kv::block_hash_at`). The blocks before a
+  prompt's first image are named as a text's, so they are found by any prompt that begins with them; those from it on are found by a prompt with the same image in the same place. (A model that
+  reads its images as pages has all of a prompt's images in its first block: there a token's place turns on the pages after it.)
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
   says some after `after` are not. The first batch of that answer then has the number of the last one let go and says all that the cache held after it:
   `cleared`, then every block, each after the one before it in its sequence. So a reader that applies what it is given holds what the cache holds, from
@@ -2432,9 +2457,9 @@ three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM
 `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
 indexer that reads vLLM's KV events (llm-d's, Dynamo's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
-vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block of a request with images, a `cache_salt` or an adapter is told by its
-hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of such a request, and one that
-matches by `token_ids` must not take its blocks for a plain request's.
+vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block from a request's first image on, and every block of one with a `cache_salt` or an adapter, is told by its
+hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of those, and one that
+matches by `token_ids` must not take them for a plain request's.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
 with a msgspec decoder of vLLM's shapes.
@@ -2475,14 +2500,14 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   before, or of a start that several share (a system prompt), are never lost so: a step that needs their place waits for the copy
   (`a_block_that_leaves_says_whether_its_conversation_came_back`). A sleep and a conversation saved to a file (below) copy what they are asked to.
 - `--kv-host-memory GIB` (`GLYD_KV_HOST_MEMORY`, `kv_host_memory` in the config file; `glyd service` passes it to each model) bounds it: 8 GiB where it is not
-  set, and never more than the computer has free after the experts' memory less 6 GiB for the system; 0 turns it off. The store never holds more than that.
+  set, and never more than the computer has free after the experts' memory less what is kept for the system (`--host-margin`); 0 turns it off. The store never holds more than that.
 - Eviction is by bytes: a block goes only where no block after it is held, so a system prompt several conversations share stays while any of them is held, and
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
   A server whose conversations take turns and hold more than the tier in all finds little of them there, and runs their tokens again: give it more.
 - On a model with sliding-window layers whole conversations go: the one asked for longest ago first, wherever its last request found it (on the GPU or in the
   tier). Where conversations take turns, more of them than the tier has room for, those it holds stay and are found at every turn: one that comes back after
   longer than any of them was away gets a place only once in 32 requests, and nothing is copied for one without a place.
-- A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
+- A block is found only in its scope (`cache_salt`): its name hashes the scope's root. One that shows part of an image is found only under that image, and so is every block after it.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
   "declined":...,"stored_bytes":...,"unread":...,"owed":...,"waited":...,"uncopied":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"measured_again":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
   price; `stored_bytes`: the bytes copied to the host; `unread`: blocks let go for room that no prompt had back, the copies made for nothing; `owed`: blocks

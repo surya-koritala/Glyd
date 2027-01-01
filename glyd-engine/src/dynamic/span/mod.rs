@@ -446,7 +446,7 @@ fn gather_on(l: TcpListener, secret: &Secret, me: &Hello, (within, silent): (Dur
             Ok((sock, from)) => {
                 // (the ones that did say it are heard between two that come)
                 wait = Duration::ZERO;
-                if let Some(held) = sock.try_clone().ok().filter(|_| looked.len() < LOOKED_AT) {
+                if let Some(held) = crate::os::another(&sock).ok().filter(|_| looked.len() < LOOKED_AT) {
                     let said = Arc::new(AtomicBool::new(false));
                     looked.push((Instant::now(), held, said.clone()));
                     let (tx, secret) = (tx.clone(), secret.clone());

@@ -25,7 +25,7 @@ duplicates of a key and caches of merged pull requests first) before evictions s
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
   (left to main's next full run, which has them whole; on the push itself where no timer's run of main began in the last three hours, or a run of main
   failed in them), the engine's tests of minutes (its ignored tests that hold
-  a rule and `glyd-engine/tests/after-merge.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
+  a rule, `glyd-engine/tests/after-merge.txt` and `glyd-engine/tests/after-merge-programs.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
   GitHub's runners), the recorded plans, the kernels' compile for every architecture and for AMD (HIP), the Metal backend on GitHub's
   macOS and the fuzz targets' build. Each push to main starts its run at once, beside an earlier push's run still going; it reads its changes against the newest earlier
   push whose run passed or is still going, so every commit is in one run's range. The GPU

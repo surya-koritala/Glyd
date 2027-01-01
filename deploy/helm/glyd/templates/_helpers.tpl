@@ -96,6 +96,16 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 
 {{/* A probe's handler: HTTP GET of PATH (HTTPS with TLS on), or a TCP check where client certificates are required. */}}
+{{- define "glyd.weightsAddress" -}}
+{{- $scheme := ternary "https" "http" (not (empty .Values.tls.secretName)) -}}
+{{- $name := include "glyd.fullname" . -}}
+{{- $all := list -}}
+{{- range $after := list (printf ".%s.svc" .Release.Namespace) (printf ".%s" .Release.Namespace) (printf ".%s.svc.cluster.local" .Release.Namespace) "" -}}
+{{- $all = append $all (printf "%s://%s%s:%d" $scheme $name $after (int $.Values.service.port)) -}}
+{{- end -}}
+{{- join "," $all -}}
+{{- end -}}
+
 {{- define "glyd.probe" -}}
 {{- $v := .root.Values -}}
 {{- if and $v.tls.secretName $v.tls.clientCA.secretName (eq $v.tls.clientAuth "required") -}}
@@ -204,8 +214,10 @@ spec:
         {{- range $v.server.extraArgs }}
         - {{ . | quote }}
         {{- end }}
-      {{- if or $v.apiKey.secretName $v.hubToken.secretName $v.server.extraEnv $v.llmd.enabled }}
       env:
+        # (the Service's names: a server that shares its model's files, --share-weights in server.extraArgs, gives them to one that asks for it by a name of its own alone)
+        - name: GLYD_WEIGHTS_ADDRESS
+          value: {{ include "glyd.weightsAddress" . | quote }}
         {{- if $v.llmd.enabled }}
         # (the cache's events on, under the topic kv@POD_IP@MODEL)
         - name: GLYD_ENGINE_KV_EVENTS
@@ -232,7 +244,6 @@ spec:
         {{- with $v.server.extraEnv }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- end }}
       ports:
         - name: http
           containerPort: {{ $v.server.port }}

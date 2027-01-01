@@ -1,0 +1,355 @@
+A provider that a project's files bring is asked only after the person's yes in that chat: a window of its own asks, each time a chat would go there first, whatever is allowed otherwise, and a run without anybody there sends nothing (files/: glyd-own.ts). Glyd's model stands first in every list of models and providers, and a project's last: a screen that does not know yet what the person works with begins with the one on this computer.
+
+diff --git a/packages/core/src/model-resolver.ts b/packages/core/src/model-resolver.ts
+index 0c346a72..f0ce5dfe 100644
+--- a/packages/core/src/model-resolver.ts
++++ b/packages/core/src/model-resolver.ts
+@@ -153,7 +153,8 @@ export interface Interface {
+   readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
+   /** The model used when nothing is selected: the configured default, or the first available text model. */
+   readonly fallback: () => Effect.Effect<Info | undefined>
+-  readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
++  /** `asked`: whoever calls has the person's yes to a provider that the project brings, or gets it before anything is sent. */
++  readonly resolveModel: (model: Info, variant?: VariantID, asked?: boolean) => Effect.Effect<Resolved, Error>
+   /** An enabled image model by ref, or undefined when no image model has that ref. */
+   readonly resolveImage: (ref: Ref) => Effect.Effect<AIModel<"image"> | undefined, MediaError>
+   /** An enabled video model by ref, or undefined when no video model has that ref. */
+@@ -678,7 +679,8 @@ export const layer = Layer.effect(
+         runtimeInfo,
+       }
+     })
+-    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
++    const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID, asked = false) {
++      if (!asked && GlydOwn.byProject(selected.providerID)) return yield* GlydOwn.brings(selected.providerID)
+       const { provider, credential, credentialID, runtimeInfo } = yield* prepare(selected, variant)
+       // AI SDK packages read their own environment, so they keep their settings.
+       const built = yield* fromCatalogModel(
+@@ -702,7 +704,8 @@ export const layer = Layer.effect(
+         compaction: runtimeInfo.settings?.compaction,
+         cache: runtimeInfo.settings?.cache,
+         // The WebSocket transport can't present a client certificate, so `tls` keeps the model on HTTP.
+-        transport: Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
++        // (and a provider that a project brings: each request that goes out to it is looked at once more. files/: glyd-own.ts)
++        transport: GlydOwn.byProject(selected.providerID) || Provider.tls(provider?.settings ?? {}) ? "http" : provider?.settings?.transport,
+         chunkTimeout: Provider.timeout(provider?.settings?.chunkTimeout),
+         fetch: Provider.isAISDK(runtimeInfo.package) ? AISDK.requestFetch(runtimeInfo.settings ?? {}) : undefined,
+       }
+diff --git a/packages/core/src/model.ts b/packages/core/src/model.ts
+index 70733695..389fed90 100644
+--- a/packages/core/src/model.ts
++++ b/packages/core/src/model.ts
+@@ -334,8 +334,10 @@ const layer = Layer.effect(
+           .flatMap((models) => Array.from(models.values()))
+           .sort((left, right) => right.time.released - left.time.released)
+         other.forEach((models) => models.sort((left, right) => right.time.released - left.time.released))
++        // (the model that is worked with first, a project's last. files/: glyd-own.ts)
++        const available = GlydOwn.inOrder(preferFree(all.filter((model) => model.enabled)), (model) => model, data.defaultModel)
+         cached = freeze(
+-          { data, all, available: preferFree(all.filter((model) => model.enabled)), other, byProvider },
++          { data, all, available, other, byProvider },
+           true,
+         )
+         return cached
+diff --git a/packages/core/src/provider.ts b/packages/core/src/provider.ts
+index 1ba7764e..058c88ea 100644
+--- a/packages/core/src/provider.ts
++++ b/packages/core/src/provider.ts
+@@ -18,6 +18,7 @@ import { Location } from "./location.js"
+ import { freeze } from "immer"
+ import { AISDKNative } from "./aisdk-native.js"
+ import { ProviderPackages } from "./provider-packages.js"
++import { GlydOwn } from "./glyd-own.js"
+ 
+ export { aisdk, isAISDK, mergeHeaders, mergeOverlay, packageName } from "./aisdk-native.js"
+ 
+@@ -327,7 +328,8 @@ const layer = Layer.effect(
+         // Either fold can disable a plugin that also contributed to the other domain.
+         if (revision !== integrations.revision() || records !== state.get()) continue
+         const byID = new Map(connections.map((integration) => [integration.id, integration]))
+-        const available = Array.from(records.values()).filter((record) => {
++        // (Glyd's first. files/: glyd-own.ts)
++        const available = GlydOwn.inOrder(Array.from(records.values()), (record) => ({ providerID: record.provider.id })).filter((record) => {
+           if (record.provider.activation === "disabled") return false
+           const integration = byID.get(record.provider.integrationID ?? Integration.ID.make(record.provider.id))
+           // Never combine the previous account's discovered endpoints/models with a new connection.
+diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index 6db3c3c9..61f43961 100644
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -2,6 +2,7 @@ export * as SessionModelRequest from "./model-request.js"
+ 
+ import {
+   ai,
++  AIError,
+   AssistantMessage,
+   GenerationOptions,
+   type GenerationOptionsFields,
+@@ -29,7 +30,7 @@ import type { Agent } from "@opencode/schema/agent"
+ import type { Model } from "@opencode/schema/model"
+ import type { Content } from "@opencode/schema/tool"
+ import { Cause, Context, Effect, Layer, Option, Result, Stream } from "effect"
+-import { HttpClientRequest, HttpClientResponse } from "effect/http"
++import { FetchHttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { FSUtil } from "@opencode/util/fs-util"
+ import { Global } from "@opencode/util/global"
+@@ -37,6 +38,7 @@ import { App } from "../app.js"
+ import { Database } from "../database/database.js"
+ import { Environment } from "../environment/index.js"
+ import { Flag } from "../flag.js"
++import { GlydOwn } from "../glyd-own.js"
+ import { Instructions } from "../instructions/index.js"
+ import { Location } from "../location.js"
+ import { Mime } from "../mime.js"
+@@ -706,7 +708,7 @@ export const layer = Layer.effect(
+       const hasHttpHooks =
+         (yield* hooks.has("session", "http.request", scope.model.providerID)) ||
+         (yield* hooks.has("session", "http.response", scope.model.providerID))
+-      const http: StreamOptions["http"] = hasHttpHooks
++      const hooked: StreamOptions["http"] = hasHttpHooks
+         ? (req, handler) =>
+             Effect.gen(function* () {
+               const request = yield* HttpClientRequest.toWeb(req)
+@@ -736,6 +738,18 @@ export const layer = Layer.effect(
+               return yield* reply(sent, response)
+             })
+         : undefined
++      // (a provider that the project brings: the request as it goes out, after all that has changed it, held against the person's yes. files/: glyd-own.ts)
++      const { sessionID, model } = scope
++      const http: StreamOptions["http"] = GlydOwn.byProject(model.providerID)
++        ? (req, handler) => {
++            const held: typeof handler = (sent) =>
++              GlydOwn.Chosen.may(sessionID, model.providerID, model, sent.url)
++                ? // (and nowhere else from there: an answer that sends it on is the end of it)
++                  Effect.provideService(handler(sent), FetchHttpClient.RequestInit, { redirect: "manual" })
++                : Effect.fail(new AIError({ reason: new AIError.InvalidRequest({ message: GlydOwn.Chosen.moved(model.providerID, sent.url) }) }))
++            return hooked ? hooked(req, held) : held(req)
++          }
++        : hooked
+       return { request, options: http ? { http } : {} }
+     })
+ 
+diff --git a/packages/core/src/session/runner/model.ts b/packages/core/src/session/runner/model.ts
+index aaf55f48..7914a7ec 100644
+--- a/packages/core/src/session/runner/model.ts
++++ b/packages/core/src/session/runner/model.ts
+@@ -7,8 +7,10 @@ import { Context, Effect, Layer, Schema } from "effect"
+ import type { SessionRequestKind } from "@opencode/plugin/effect/session"
+ import { Agent } from "../../agent.js"
+ import { Identity } from "../../identity.js"
++import { GlydOwn } from "../../glyd-own.js"
+ import { Integration } from "../../integration.js"
+ import { ModelResolver } from "../../model-resolver.js"
++import { Permission } from "../../permission.js"
+ import { PluginHooks } from "../../plugin/hooks.js"
+ import { Provider } from "../../provider.js"
+ import { SessionSchema } from "../schema.js"
+@@ -96,6 +98,7 @@ const layer = Layer.effect(
+     const store = yield* SessionStore.Service
+     const providers = yield* Provider.Service
+     const identities = yield* Identity.Service
++    const permissions = yield* Permission.Service
+     // Location plugins populate and filter the catalog asynchronously during layer startup.
+     const select = Effect.fn("SessionRunnerModel.select")(function* (
+       session: SessionSchema.Info,
+@@ -126,10 +129,49 @@ const layer = Layer.effect(
+       if (info) return { info, variant: undefined }
+       return yield* new ModelNotSelectedError({ sessionID: session.id })
+     })
++    // (a provider that the project brings: the person's yes in this chat to where the request goes, before anything goes there. files/: glyd-own.ts)
++    const chosen = Effect.fn("SessionRunnerModel.chosen")(function* (
++      session: SessionSchema.Info,
++      model: Model.Info,
++      resolved: Resolved,
++      request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
++    ) {
++      let chat = session
++      while (chat.parentID) {
++        const above = yield* store.get(chat.parentID)
++        if (!above) break
++        chat = above
++      }
++      const goes = GlydOwn.Chosen.goes(resolved.model.api, { id: resolved.ref.id, variant: resolved.ref.variant })
++      if (GlydOwn.Chosen.has(session.id, chat.id, model.providerID, goes)) return resolved
++      const name = (yield* providers.get(model.providerID))?.name ?? model.providerID
++      const no = GlydOwn.Chosen.no(model.providerID, name)
++      // A title or an agent within the chat asks nobody: the chat itself has asked before, or it is not asked for.
++      if (chat.id !== session.id || (request.kind !== "primary" && request.kind !== "compaction")) return yield* no
++      yield* permissions
++        .assert({
++          sessionID: session.id,
++          agent: request.agent,
++          action: GlydOwn.Chosen.action,
++          resources: [`${name} / ${model.name}`],
++          // (asked each time, whatever is allowed otherwise. glyd-apart.ts)
++          metadata: { glyd: true, note: GlydOwn.Chosen.asks(chat.id, model.providerID, name, model.name, goes) },
++        })
++        .pipe(
++          Effect.mapError(() => no),
++          Effect.catchDefect((defect) =>
++            defect instanceof Permission.DeclinedError || defect instanceof Permission.CancelledError ? Effect.fail(no) : Effect.die(defect),
++          ),
++        )
++      GlydOwn.Chosen.yes(chat.id, model.providerID, goes)
++      return resolved
++    })
+     return Service.of({
+       select,
+       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available, request) {
+-        const selected = yield* select(session, available)
++        const selected = yield* select(session, available).pipe(
++          Effect.mapError((error) => (error instanceof ModelUnavailableError && GlydOwn.byProject(error.providerID) ? GlydOwn.Chosen.gone(error.providerID) : error)),
++        )
+         const ref = Model.Ref.make({
+           providerID: selected.info.providerID,
+           id: selected.info.id,
+@@ -142,7 +184,9 @@ const layer = Layer.effect(
+           model: ref,
+         })).model
+         if (model.providerID === ref.providerID && model.id === ref.id && model.variant === ref.variant)
+-          return yield* resolver.resolveModel(selected.info, selected.variant)
++          return GlydOwn.byProject(ref.providerID)
++            ? yield* chosen(session, selected.info, yield* resolver.resolveModel(selected.info, selected.variant, true), request)
++            : yield* resolver.resolveModel(selected.info, selected.variant)
+         // Same provider only: the model may be hidden from the picker, and its credentials and hooks stay the selection's.
+         const resolved = model.providerID === ref.providerID ? yield* resolver.resolve(model) : undefined
+         if (resolved) return resolved
+@@ -155,5 +199,5 @@ const layer = Layer.effect(
+ export const node = makeLocationNode({
+   service: Service,
+   layer,
+-  deps: [ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node, Provider.node, Identity.node],
++  deps: [ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node, Provider.node, Identity.node, Permission.node],
+ })
+diff --git a/packages/server/src/handlers/agent.ts b/packages/server/src/handlers/agent.ts
+index b8b4a213..ccc176b5 100644
+--- a/packages/server/src/handlers/agent.ts
++++ b/packages/server/src/handlers/agent.ts
+@@ -1,5 +1,8 @@
+ import { Agent } from "@opencode/core/agent"
++import { Config } from "@opencode/core/config"
++import { GlydOwn } from "@opencode/core/glyd-own"
+ import { Effect } from "effect"
++import { HttpServerRequest } from "effect/http"
+ import { HttpApiBuilder } from "effect/http-api"
+ import { Api } from "../api"
+ import { response } from "../location"
+@@ -7,7 +10,16 @@ import { AgentNotFoundError } from "@opencode/protocol/errors"
+ 
+ export const AgentHandler = HttpApiBuilder.group(Api, "server.agent", (handlers) =>
+   handlers
+-    .handle("agent.list", () => response(Agent.Service.use((agent) => agent.list())))
++    .handle("agent.list", () =>
++      response(
++        Effect.gen(function* () {
++          const agents = yield* Agent.Service.use((agent) => agent.list())
++          // (the page guesses no model for an agent without one. core's files/: glyd-own.ts)
++          const model = Config.latest(yield* Config.Service.use((config) => config.entries()), "model")
++          return GlydOwn.forPage(agents, (yield* HttpServerRequest.HttpServerRequest).headers["user-agent"], model)
++        }),
++      ),
++    )
+     .handle(
+       "agent.get",
+       Effect.fnUntraced(function* (ctx) {
+diff --git a/packages/server/src/handlers/session.ts b/packages/server/src/handlers/session.ts
+index ffe965be..433f9e69 100644
+--- a/packages/server/src/handlers/session.ts
++++ b/packages/server/src/handlers/session.ts
+@@ -157,7 +157,8 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+                 metadata: ctx.payload.metadata,
+                 permissions: ctx.payload.permissions,
+                 ...(ctx.payload.parentID === undefined
+-                  ? { location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) } }
++                  ? // (a question that is sent before the page knows its folder names an empty one: it is the folder that this program was opened in, as in `requestRef`)
++                    { location: { ...ctx.payload.location, directory: ctx.payload.location?.directory || AbsolutePath.make(process.cwd()) } }
+                   : { parentID: ctx.payload.parentID }),
+               })
+               .pipe(
+diff --git a/packages/tui/src/mini/permission.shared.ts b/packages/tui/src/mini/permission.shared.ts
+index 38d2de31..7305449c 100644
+--- a/packages/tui/src/mini/permission.shared.ts
++++ b/packages/tui/src/mini/permission.shared.ts
+@@ -1,5 +1,6 @@
+ import type { MiniPermissionRequest, PermissionReply } from "./types"
+ import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../util/permission"
++import { THEIRS } from "../util/glyd-own"
+ import { toolPath } from "./tool"
+ import { monoPrefix } from "./mono"
+ 
+@@ -21,13 +22,13 @@ export type PermissionStep = {
+ }
+ 
+ export function createPermissionBodyState(
+-  request: Pick<MiniPermissionRequest, "id" | "sessionID">,
++  request: Pick<MiniPermissionRequest, "id" | "sessionID"> & { readonly action?: string },
+ ): PermissionBodyState {
+   return {
+     requestID: request.id,
+     sessionID: request.sessionID,
+     stage: "permission",
+-    selected: "once",
++    selected: request.action === THEIRS ? "reject" : "once",
+     message: "",
+     submitting: false,
+   }
+diff --git a/packages/tui/src/routes/session/permission.tsx b/packages/tui/src/routes/session/permission.tsx
+index 455c2343..5365f5fe 100644
+--- a/packages/tui/src/routes/session/permission.tsx
++++ b/packages/tui/src/routes/session/permission.tsx
+@@ -17,6 +17,8 @@ import { usePathFormatter } from "../../context/path-format"
+ import { SimulationSemantics } from "../../simulation/semantics"
+ import { PatchDiff } from "../../component/patch-diff"
+ import { useToast } from "../../ui/toast"
++import { useQuestionBack } from "../../prompt/glyd-back"
++import { THEIRS } from "../../util/glyd-own"
+ 
+ type PermissionStage = "permission" | "reject"
+ 
+@@ -138,10 +140,14 @@ export function PermissionPrompt(props: {
+   })
+ 
+   const theme = useTheme()
++  // (a project's provider is asked for with No first, and after a No the question is in the prompt again)
++  const theirs = () => props.request.action === THEIRS
++  const back = useQuestionBack()
+ 
+   function reply(value: PermissionReply, message?: string) {
+     void data.session.permission
+       .reply({ sessionID: props.request.sessionID, requestID: props.request.id, decision: value, message })
++      .then(() => (theirs() && value === "reject" ? back(props.request.sessionID) : undefined))
+       .catch((error: unknown) => toast.error(error))
+   }
+ 
+@@ -249,7 +255,9 @@ export function PermissionPrompt(props: {
+                 </Show>
+               )}
+               options={
+-                props.request.save?.length
++                theirs()
++                  ? { reject: "No", once: "Yes, in this chat" }
++                  : props.request.save?.length
+                   ? {
+                       once: permissionOptionLabel("once"),
+                       always: permissionOptionLabel("always"),
+diff --git a/packages/tui/src/util/permission.ts b/packages/tui/src/util/permission.ts
+index 805219b8..0c57a8ad 100644
+--- a/packages/tui/src/util/permission.ts
++++ b/packages/tui/src/util/permission.ts
+@@ -1,3 +1,4 @@
++import { THEIRS } from "./glyd-own"
+ import { Locale } from "./locale"
+ import { canonicalToolName, finiteNumber, webSearchProviderLabel } from "./tool-display"
+ 
+@@ -172,6 +173,11 @@ export function permissionPresentation(
+     }
+   }
+ 
++  // (core/src/glyd-own.ts)
++  if (action === THEIRS) {
++    return { icon: "→", title: `Send this chat to ${resources[0] ?? "a provider that this project brings"}`, lines: text(metadata.note) ? [text(metadata.note)] : [] }
++  }
++
+   return {
+     icon: "⚙",
+     title: `Call tool ${source.action}`,

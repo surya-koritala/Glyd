@@ -2,6 +2,8 @@
 // needs. The page has no list, no limit and no default of its own, and asks the server it came from, which has the key of this screen.
 
 const ui = require("@opencode/ui");
+const health = require("./health");
+const tools = require("./tools");
 
 const RPC = "glyd-settings";
 /** Seconds between two looks at the file. */
@@ -39,15 +41,22 @@ exports.add = (ctx, current, moved, plain) => {
         return out != null ? out : { trouble: I18n.T("settings.silent") };
     }
 
+    const stands = health.part(ctx, ask, changed, plain);
+
     const name = () => {
         const model = current();
         return model == null ? "" : model.id;
     };
+    const others = tools.part(ctx, ask, changed, name);
 
     async function read() {
         const [model, mine] = [name(), ++turn];
         asked = model;
         const answer = await ask("show", { model });
+        // (the models of this computer are there with the first that is drawn: after it, they would push the row that a search shows out of sight. A slow disk is not waited for)
+        if (held == null) {
+            await Promise.race([holds(), task.wait(2)]);
+        }
         if (mine !== turn) {
             return;
         }
@@ -58,6 +67,9 @@ exports.add = (ctx, current, moved, plain) => {
                 { id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text"), keywords: "glyd choose model" },
                 { id: "glyd-speed", title: I18n.T("first.speed"), description: I18n.T("first.speed.text"), keywords: "glyd tokens per second tok/s" },
                 { id: "glyd-held", title: I18n.T("held.search"), description: I18n.T("held.search.text"), keywords: "glyd remove delete disk size load unload keep find hugging face own variant adapter lora" },
+                { id: "glyd-health", title: I18n.T("health.title"), description: I18n.T("health.text"), keywords: "glyd doctor check problem broken driver update upgrade version login autostart records log" },
+                { id: "glyd-apps", title: I18n.T("apps.title"), description: I18n.T("apps.text"), keywords: "glyd connect codex continue cline kilo qwen goose claude aider webui ollama openai api tool" },
+                { id: "glyd-servers", title: I18n.T("servers.title"), description: I18n.T("servers.text"), keywords: "glyd mcp model context protocol tool server add connect" },
                 { id: "glyd-get", title: I18n.T("more.title"), description: I18n.T("more.text"), keywords: "glyd download get add more model" }], now.parts.flatMap((part) => part.rows.map((row) => ({ id: anchor(part, row), title: row.title, description: row.text, keywords: `glyd ${row.key} ${row.flag || ""} ${part.title}` })))));
         }
         changed.Fire();
@@ -259,13 +271,18 @@ exports.add = (ctx, current, moved, plain) => {
     // The models that are not here: the list as Glyd finds them, and the one that is on its way.
     let offered = null;
     let looking = false;
+    // (the model whose download is waited for: once it is here the person is asked whether to use it. `pulls`: how many were asked for, by which an answer that is older is told)
+    let waited = null;
+    let pulls = 0;
     async function offers() {
         if (looking) {
             return;
         }
         looking = true;
-        let waited = null;
+        // (how much of a stopped download is kept is known some seconds after)
+        let settles = 20;
         while (!ended) {
+            const at = pulls;
             const answer = await ask("more", {});
             const said = answer.said || { models: [], why: answer.trouble };
             if (JSON.stringify(said) !== JSON.stringify(offered)) {
@@ -275,14 +292,16 @@ exports.add = (ctx, current, moved, plain) => {
             const one = said.download;
             if (one != null && one.state === "running") {
                 waited = one.model;
-            } else if (waited != null) {
-                if (one != null && one.model === waited && one.state === "done") {
-                    task.spawn(holds);
-                    task.spawn(() => use(waited));
-                }
+            } else if (waited != null && at === pulls) {
+                const model = waited;
                 waited = null;
+                if (one != null && one.model === model && one.state === "done") {
+                    task.spawn(holds);
+                    task.spawn(() => use(model));
+                }
             }
-            if (!said.looking && waited == null) {
+            const settled = one == null || one.state !== "stopped" || one.kept != null || settles-- <= 0;
+            if (!said.looking && waited == null && settled) {
                 break;
             }
             await task.wait(1);
@@ -298,6 +317,10 @@ exports.add = (ctx, current, moved, plain) => {
         const answer = await ask("pull", { model: one.id });
         if (answer.trouble) {
             await Dialog.AlertAsync({ title: one.title || one.id, body: answer.trouble });
+        } else {
+            // (the last piece may come before anybody has seen it run)
+            waited = one.id;
+            pulls++;
         }
         task.spawn(offers);
     }
@@ -452,7 +475,10 @@ exports.add = (ctx, current, moved, plain) => {
     function way(mine) {
         const words = {
             running: () => (mine.all ? I18n.T("more.come", { here: amount(mine.here), all: amount(mine.all), part: Math.floor((100 * mine.here) / mine.all) }) : I18n.T("more.begins")),
-            stopped: () => I18n.T("more.stopped"),
+            stopped: () => {
+                if (mine.kept == null) return I18n.T("more.stopped");
+                return mine.kept < 1e6 ? I18n.T("more.nothing") : I18n.T("more.kept", { kept: amount(mine.kept), all: amount(mine.all) });
+            },
             failed: () => mine.trouble,
             done: () => I18n.T("more.done"),
         };
@@ -467,7 +493,9 @@ exports.add = (ctx, current, moved, plain) => {
             return [none(I18n.T("more.looking"), ui.loader({ size: 14 }))];
         }
         const now = offered.download;
-        const rows = offered.models.map((one) => {
+        // (one that was found by its name is on its way too, and is none of those that are offered: it has its row for as long as it comes)
+        const found = now != null && now.state !== "done" && !offered.models.some((one) => one.id === now.model) ? [{ id: now.model, title: called(now.model) }] : [];
+        const rows = [...found, ...offered.models].map((one) => {
             const mine = now != null && now.model === one.id ? now : null;
             const about = `${one.id} \u00b7 ${I18n.T("more.facts", { size: one.size, takes: one.takes, runs: one.runs })}`;
             const control =
@@ -507,8 +535,9 @@ exports.add = (ctx, current, moved, plain) => {
         const model = current();
         return [
             ui.settingsRow(
-                { key: "first-model", id: "glyd-model", title: I18n.T("first.model"), description: I18n.T("first.model.text") },
-                ui.button({ key: "first-model-choose", text: model == null ? I18n.T("first.none") : plain(model), variant: "neutral", size: "small", onPress: () => task.spawn(choose) }),
+                // (its name is among the words: a long one in the button would leave them no room)
+                { key: "first-model", id: "glyd-model", title: I18n.T("first.model"), description: model == null ? I18n.T("first.model.text") : I18n.T("first.model.now", { model: plain(model), text: I18n.T("first.model.text") }) },
+                ui.button({ key: "first-model-choose", text: I18n.T(model == null ? "first.none" : "first.model.change"), label: `${I18n.T("first.model")}: ${I18n.T(model == null ? "first.none" : "first.model.change")}`, variant: "neutral", size: "small", onPress: () => task.spawn(choose) }),
             ),
         ];
     };
@@ -561,6 +590,7 @@ exports.add = (ctx, current, moved, plain) => {
             } else {
                 opened.add(one.id);
                 closed = "";
+                others.again(one.id);
             }
             changed.Fire();
         };
@@ -595,10 +625,14 @@ exports.add = (ctx, current, moved, plain) => {
         }
         const few = now.parts.find((part) => part.first) || { id: "first", title: undefined, rows: [] };
         rows.push(ui.settingsList({ key: "glyd-first", title: few.title }, first().concat(lines(few), [speed()])));
+        stands.first();
+        rows.push(group({ id: "health", anchor: "glyd-health", title: I18n.T("health.title"), text: stands.text(), rows: stands.rows }, target || "glyd-health", target === "glyd-health" || (!target && stands.asks())));
         rows.push(mine());
         const coming = offered != null && offered.download != null && offered.download.state !== "done" ? offered.download : null;
         const more = { id: "get", anchor: "glyd-get", title: I18n.T("more.title"), text: coming != null ? `${called(coming.model)}: ${way(coming)}` : I18n.T("more.text"), rows: downloads };
         rows.push(group(more, target, target === "glyd-get"));
+        rows.push(group({ id: "apps", anchor: "glyd-apps", title: I18n.T("apps.title"), text: others.text(), rows: others.apps }, target, target === "glyd-apps"));
+        rows.push(group({ id: "servers", anchor: "glyd-servers", title: I18n.T("servers.title"), text: I18n.T("servers.text"), rows: others.servers }, target, target === "glyd-servers"));
         rows.push(ui.text(now.all || I18n.T("settings.all"), { key: "glyd-all", size: 15, lineHeight: 22, weight: "medium", color: "text-base" }));
         const groups = now.parts
             .filter((part) => !part.first && part.rows.length > 0)
@@ -627,9 +661,18 @@ exports.add = (ctx, current, moved, plain) => {
     // Another program changed Glyd's settings file (a tool of the agent's, a script that it ran): the person is told, and asked whether to keep it, once for each
     // state of the file. Until they answer, no setting can be changed.
     let shown = "";
+    const partly = () => (held == null ? 0 : held.data.filter((one) => one.part).length);
     async function look() {
         while (!ended) {
             await task.wait(LOOK);
+            // (a model that was here in part may be whole by now: a download that another window or a terminal has gone on with says nothing here)
+            const coming = partly();
+            if (coming > 0) {
+                await holds();
+                if (partly() < coming) {
+                    stands.again();
+                }
+            }
             const change = Dialog.AnyOpen() ? null : (await ask("file", {})).said;
             if (ended || !change || !change.changed || change.sum === shown || Dialog.AnyOpen()) {
                 continue;
@@ -680,7 +723,7 @@ exports.add = (ctx, current, moved, plain) => {
 
     ctx.AddCommand({
         id: "models",
-        title: I18n.T("more.command"),
+        title: I18n.T("more.do"),
         slash: { name: "download" },
         run: () => {
             offered = null;

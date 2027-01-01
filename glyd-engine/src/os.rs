@@ -1,6 +1,33 @@
 //! What differs by system, in one place: positioned reads and writes of a file, /proc/meminfo's text, and Windows' own calls (kernel32) for the
 //! engine's Windows paths (src/mapped.rs, src/ffi.rs). Linux and macOS take what they took before; only Windows takes the rest.
 
+/// How many columns the terminal of the standard error has. None: it is none, or does not say.
+#[cfg(unix)]
+pub(crate) fn columns() -> Option<usize> {
+    // SAFETY: a winsize is four numbers, of which nought is one.
+    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ on the standard error's descriptor, with a winsize to fill.
+    (unsafe { libc::ioctl(2, libc::TIOCGWINSZ, &mut w as *mut libc::winsize) } == 0).then_some(usize::from(w.ws_col))
+}
+
+#[cfg(windows)]
+pub(crate) fn columns() -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    // (CONSOLE_SCREEN_BUFFER_INFO, eleven numbers of 16 bits: the buffer's size, the cursor, the colours, then the window's left, top, right and bottom)
+    extern "system" {
+        fn GetConsoleScreenBufferInfo(console: *mut std::ffi::c_void, info: *mut [i16; 11]) -> i32;
+    }
+    let mut info = [0i16; 11];
+    // SAFETY: the standard error's handle, and room for the whole of the structure.
+    let there = unsafe { GetConsoleScreenBufferInfo(std::io::stderr().as_raw_handle().cast(), &mut info) } != 0;
+    there.then(|| usize::try_from(i32::from(info[7]) - i32::from(info[5]) + 1).ok()).flatten()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn columns() -> Option<usize> {
+    None
+}
+
 /// Positioned reads and writes: pread and pwrite on Unix (std's), ReadFile and WriteFile at an offset on Windows (`seek_read`, `seek_write`: these
 /// also move the file's cursor, and no file of the engine's is read through its cursor while it is read at offsets).
 #[cfg(unix)]
@@ -384,6 +411,45 @@ pub fn spawn_holding(c: &mut std::process::Command, l: &std::net::TcpListener) -
     win::inherited(l, || c.spawn())
 }
 
+/// A socket that a second handle is made of (`another`).
+pub trait Socket: Sized {
+    #[doc(hidden)]
+    fn doubled(&self) -> std::io::Result<Self>;
+    #[cfg(windows)]
+    #[doc(hidden)]
+    fn number(&self) -> std::os::windows::io::RawSocket;
+}
+
+macro_rules! sockets {
+    ($($s:ty),*) => {$(
+        impl Socket for $s {
+            // (the one place that may: what it gives is made this process's own by `another`)
+            #[allow(clippy::disallowed_methods)]
+            fn doubled(&self) -> std::io::Result<Self> {
+                self.try_clone()
+            }
+            #[cfg(windows)]
+            fn number(&self) -> std::os::windows::io::RawSocket {
+                std::os::windows::io::AsRawSocket::as_raw_socket(self)
+            }
+        }
+    )*};
+}
+sockets!(std::net::TcpStream, std::net::TcpListener);
+
+/// A second handle of the connection or the listener `s`, this process's alone as the first is: what it starts is not given it, and a connection ends as it is closed here. std's `try_clone`
+/// asks Windows for the same, and Windows gives one that every program gets which is started while it is open; clippy.toml keeps that call out of the engine.
+pub fn another<S: Socket>(s: &S) -> std::io::Result<S> {
+    let own = s.doubled()?;
+    // (a program that another thread starts in the moment between the two calls gets it all the same: Windows has no call that does both)
+    #[cfg(windows)]
+    win::not_inherited(own.number())?;
+    Ok(own)
+}
+
+#[cfg(windows)]
+pub use win::Job;
+
 /// The number `l` has in a program that `spawn_holding` started with it.
 pub fn number_of(l: &std::net::TcpListener) -> u64 {
     #[cfg(unix)]
@@ -398,16 +464,25 @@ pub fn number_of(l: &std::net::TcpListener) -> u64 {
     n
 }
 
-/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`).
+/// The listener of the number `n` that this process was started with (`spawn_holding`, `number_of`), from here on this process's alone: what it starts is not given it.
 #[cfg(any(unix, windows))]
 pub fn listener_of(n: u64) -> std::net::TcpListener {
-    // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it.
     #[cfg(unix)]
-    return unsafe { std::os::fd::FromRawFd::from_raw_fd(n as i32) };
+    {
+        extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        // SAFETY: the number is of a listener this process was given for this one use; nothing else here has it. F_SETFD (2) with FD_CLOEXEC (1) closes it in what is started from here.
+        unsafe {
+            fcntl(n as i32, 2, 1i32);
+            std::os::fd::FromRawFd::from_raw_fd(n as i32)
+        }
+    }
     #[cfg(windows)]
     {
         // (Windows' sockets are started for a process by the first one std makes)
         let _ = std::net::TcpListener::bind("127.0.0.1:0");
+        let _ = win::not_inherited(n);
         // SAFETY: as above.
         unsafe { std::os::windows::io::FromRawSocket::from_raw_socket(n) }
     }
@@ -784,6 +859,16 @@ pub mod win {
         out
     }
 
+    /// The socket `n` of this process kept from the processes it starts.
+    pub fn not_inherited(n: std::os::windows::io::RawSocket) -> std::io::Result<()> {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // SAFETY: a handle of this process's own, open here; the call changes a flag of it.
+        match unsafe { SetHandleInformation(n as *mut c_void, HANDLE_FLAG_INHERIT, 0) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+
     /// `spawn` run while `socket` is one that a process started now gets too.
     pub fn inherited<T>(socket: &impl std::os::windows::io::AsRawSocket, spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         const HANDLE_FLAG_INHERIT: u32 = 1;
@@ -796,6 +881,145 @@ pub mod win {
         // SAFETY: as above.
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         out
+    }
+
+    /// A program and all that come from it, held together (a job object of Windows; it may be inside of another).
+    pub struct Job(*mut c_void);
+
+    /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobLimits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        least_working_set: usize,
+        most_working_set: usize,
+        most_processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+
+    /// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobCounts {
+        times: [i64; 4],
+        page_faults: u32,
+        all: u32,
+        running: u32,
+        ended_by_a_limit: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, bytes: u32) -> i32;
+        fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, bytes: u32, wrote: *mut u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn DuplicateHandle(from: *mut c_void, handle: *mut c_void, to: *mut c_void, made: *mut *mut c_void, access: u32, inherit: i32, options: u32) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process: *mut c_void) -> i32;
+    }
+
+    impl Job {
+        /// An empty one. What is in it ends with the last process that has it (`give`), until `let_go`. A program that asks for it at its start leaves it.
+        pub fn new() -> std::io::Result<Job> {
+            const ENDS_WITH_ITS_LAST_HANDLE: u32 = 0x2000;
+            // SAFETY: no name and no attributes; a handle of this process's own, or none.
+            let job = Job(unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) });
+            match job.0.is_null() {
+                true => Err(std::io::Error::last_os_error()),
+                false => job.limit(ENDS_WITH_ITS_LAST_HANDLE).map(|()| job),
+            }
+        }
+
+        fn limit(&self, flags: u32) -> std::io::Result<()> {
+            const MAY_BE_LEFT: u32 = 0x800;
+            const EXTENDED_LIMITS: i32 = 9;
+            let l = JobLimits { flags: flags | MAY_BE_LEFT, ..Default::default() };
+            // SAFETY: a handle of this process's own, and a struct of the size said, which is read.
+            match unsafe { SetInformationJobObject(self.0, EXTENDED_LIMITS, (&raw const l).cast(), std::mem::size_of_val(&l) as u32) } {
+                0 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        }
+
+        /// What is in it outlives the processes that have it.
+        pub fn let_go(&self) {
+            let _ = self.limit(0);
+        }
+
+        /// The one that this process was given by the number `n`.
+        pub fn given(n: u64) -> Job {
+            Job(n as usize as *mut c_void)
+        }
+
+        /// It is `process`'s too: its number there.
+        pub fn give(&self, process: &std::process::Child) -> std::io::Result<u64> {
+            use std::os::windows::io::AsRawHandle;
+            const AS_THIS_ONE: u32 = 2;
+            let mut there = std::ptr::null_mut();
+            // SAFETY: handles of this process's own, open here; the number that is written is of the other process.
+            let r = unsafe { DuplicateHandle(GetCurrentProcess(), self.0, process.as_raw_handle().cast(), &mut there, 0, 0, AS_THIS_ONE) };
+            if r == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(there as usize as u64)
+            }
+        }
+
+        /// `c` started in it. (One that cannot be held so runs all the same.)
+        pub fn start(&self, c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+            use std::os::windows::{io::AsRawHandle, process::CommandExt};
+            const SUSPENDED: u32 = 4;
+            let mut child = c.creation_flags(SUSPENDED).spawn()?;
+            let process = child.as_raw_handle().cast();
+            // (nothing of it has run until it is in the job, so nothing that it starts is outside)
+            // SAFETY: handles of this process's own, open here.
+            let r = unsafe {
+                AssignProcessToJobObject(self.0, process);
+                NtResumeProcess(process)
+            };
+            if r < 0 {
+                let _ = child.kill();
+                return Err(std::io::Error::other(format!("Windows did not let it run: {r:#x}")));
+            }
+            Ok(child)
+        }
+
+        /// How many run in it.
+        pub fn running(&self) -> u32 {
+            const COUNTS: i32 = 1;
+            let mut c = JobCounts::default();
+            // SAFETY: a handle of this process's own, and a struct of the size said, which is written.
+            let r = unsafe { QueryInformationJobObject(self.0, COUNTS, (&raw mut c).cast(), std::mem::size_of_val(&c) as u32, std::ptr::null_mut()) };
+            if r == 0 {
+                0
+            } else {
+                c.running
+            }
+        }
+
+        /// All of them ended, at once.
+        pub fn end(&self) {
+            // SAFETY: a handle of this process's own.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: a handle of this process's own, which nothing else closes.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 
     /// The file marked sparse (FSCTL_SET_SPARSE); a refusal leaves it as it was, only slower to fill out of order.
@@ -926,6 +1150,39 @@ pub mod win {
         };
         let said = &text[..(bytes as usize / 2).min(text.len())];
         (r == 0).then(|| said.split(|&c| c == 0).map(|l| String::from_utf16_lossy(l).trim().to_string()).filter(|l| !l.is_empty()).collect())
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A program that is started while a connection has a second handle does not get it: the connection ends as it is closed here, and not as that program ends; and a listener's port is
+    /// nobody's once it is closed.
+    #[test]
+    fn a_started_program_has_no_handle_of_a_connection_or_a_listener() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let mut c = TcpStream::connect(at).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (second, listener) = (super::another(&s).unwrap(), super::another(&l).unwrap());
+        assert_eq!((second.peer_addr().unwrap(), listener.local_addr().unwrap()), (c.local_addr().unwrap(), at));
+        let mut waits = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+        waits.args(if cfg!(windows) { &["-n", "8", "127.0.0.1"][..] } else { &["7"] });
+        let mut program = waits.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        drop((s, second));
+        let since = Instant::now();
+        assert_eq!(c.read(&mut [0; 1]).unwrap(), 0, "the connection's end");
+        assert!(since.elapsed() < Duration::from_secs(3), "it ends as it is closed: {:?}", since.elapsed());
+        drop((l, listener));
+        assert!(TcpStream::connect_timeout(&at, Duration::from_secs(3)).is_err(), "nobody listens there any more");
+        assert!(program.try_wait().unwrap().is_none(), "the program ran all the while");
+        let _ = program.kill();
+        let _ = program.wait();
     }
 }
 

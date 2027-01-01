@@ -105,9 +105,9 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
   const speed = createMemo(() => {
     if (!config.data.session.tps) return
     const live = now()
-    if (live !== undefined) return `Writes ${GlydSpeed.words(live)}`
+    if (live !== undefined) return `Writing at ${GlydSpeed.words(live)}`
     const last = lastSpeed(props.context, props.sessionID)
-    return last === undefined ? undefined : `Last answer ${GlydSpeed.words(last)}`
+    return last === undefined ? undefined : `Last answer: ${GlydSpeed.words(last)}`
   })
 
   return (
@@ -118,25 +118,25 @@ export function SidebarGlyd(props: { context: Plugin.Context; sessionID: string 
             <b>Model</b>
           </text>
           <text fg={theme.text.muted}>{short(to().model, level(said()))}</text>
-          <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>{[GlydName.quality(name()), `level ${name()}`].filter(Boolean).join(", ")}</text>}</Show>
+          <Show when={level(said())}>{(name) => <text fg={theme.text.muted}>{GlydName.quality(name()) ? `${GlydName.quality(name())} (${name()})` : `Quality level: ${name()}`}</text>}</Show>
           <text fg={theme.text.muted}>{here(to()) ? "On this computer" : `On ${new URL(to().base).hostname}`}</text>
           <Show when={memory(said() ?? { state: "silent" })}>{(held) => <text fg={theme.text.muted}>{held()}</text>}</Show>
           <Show when={speed()}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
           <Show when={shortens(said())}>{(words) => <text fg={theme.text.muted}>{words()}</text>}</Show>
           <Show when={said()?.state === "unloaded"}>
-            <text fg={theme.text.muted}>Not in memory: the next message loads it</text>
+            <text fg={theme.text.muted}>Not loaded. It loads with your next message.</text>
           </Show>
           <Show when={said()?.state === "loading"}>
-            <text fg={theme.text.muted}>Glyd is loading it</text>
+            <text fg={theme.text.muted}>Loading</text>
           </Show>
           <Show when={said()?.state === "stopped"}>
-            <text fg={theme.text.muted}>Its engine has stopped: the next message loads it again</text>
+            <text fg={theme.text.muted}>It stopped. It loads again with your next message.</text>
           </Show>
           <Show when={said()?.state === "failed"}>
-            <text fg={theme.text.feedback.error.base}>Its engine has stopped: start glyd code again</text>
+            <text fg={theme.text.feedback.error.base}>It stopped. Start glyd code again.</text>
           </Show>
           <Show when={said()?.state === "silent"}>
-            <text fg={theme.text.feedback.error.base}>Glyd does not answer</text>
+            <text fg={theme.text.feedback.error.base}>Glyd isn't responding</text>
           </Show>
         </box>
       )}
@@ -174,7 +174,7 @@ function HomeGlyd(props: { context: Plugin.Context }) {
   const line = createMemo(() => {
     const [to, answer] = [at(), said()]
     if (!to || !answer) return
-    if (answer.state === "silent") return "Glyd does not answer"
+    if (answer.state === "silent") return "Glyd isn't responding"
     const name = level(answer)
     return [GlydName.quality(name), here(to) && "on this computer", memory(answer)].filter(Boolean).join(" · ")
   })
@@ -187,9 +187,24 @@ function HomeGlyd(props: { context: Plugin.Context }) {
   )
 }
 
+/** What `glyd code` has to tell of this start (a longer chat for a project's instructions, a saved setting that is left out): its own lines in the terminal are covered by now. */
+function told() {
+  const text = process.env.GLYD_CODE_SAYS
+  delete process.env.GLYD_CODE_SAYS
+  if (!text) return []
+  try {
+    const lines: unknown = JSON.parse(text)
+    return Array.isArray(lines) ? lines.filter((line) => typeof line === "string") : []
+  } catch {
+    return []
+  }
+}
+
 export default Plugin.define({
   id: "glyd.model",
   setup(context) {
+    const lines = told()
+    if (lines.length > 0) context.ui.toast.show({ variant: "info", message: lines.join("\n"), duration: 12_000 })
     context.ui.slot({
       append: "sidebar.content",
       render: (props) => <SidebarGlyd context={context} sessionID={props.sessionID} />,

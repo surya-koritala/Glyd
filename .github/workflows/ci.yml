@@ -20,7 +20,7 @@ name: CI
 # AFTER THE MERGE, on main (the push a merge makes; `slow` in the job `changes`): the slow checks, by the paths main got since its last push whose run
 # passed: the real-GPU tests (in main's next full run, every two hours; on the push itself where no timer's run began in the last three hours or a run of
 # main failed in them), the engine's tests
-# of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
+# of minutes (its #[ignore]d tests that hold a rule, and those of glyd-engine/tests/after-merge.txt and after-merge-programs.txt: job engine-slow, which then saves main's incremental build
 # state of the engine for the gate's parts), the recorded plans,
 # the kernels' compile for every architecture and for AMD (17 to 19 minutes of GitHub's machines, which every batch with a kernel in it waited for until
 # 2026-12-24), the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
@@ -649,27 +649,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/check_tree.sh
       # Every commit of a pull request (or of a queue entry) carries a Signed-off-by trailer, certifying the Developer Certificate of Origin (DCO).
+      # (.github/scripts/signed-off.sh: also what its author adds afterwards to a commit that a release holds)
       - name: Every commit signed off
         id: signoff
         if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-        run: |
-          missing=$(git log --format='%H %s%n%b' --no-merges "$BASE..$HEAD" \
-            | awk '/^[0-9a-f]{40} /{if(h!="" && !ok) print h; h=$1; ok=0} /^Signed-off-by: /{ok=1} END{if(h!="" && !ok) print h}')
-          if [ -n "$missing" ]; then
-            echo "::error::commits without Signed-off-by (git commit -s; see DCO and CONTRIBUTING.md):"
-            echo "$missing"
-            exit 1
-          fi
-          echo "every commit of $BASE..$HEAD is signed off"
+        run: bash .github/scripts/signed-off.sh "$BASE" "$HEAD"
       # The workflow files: one workflow for pull requests, pushes and timers, and no other file but the allowed ones and the pieces they call
       # (.github/scripts/check-one-ci.sh); a job that a pull request can start goes to a self-hosted runner only behind the fork guard
       # (.github/scripts/check-runs-on.sh); the runner scaler's own test; the result jobs' decision on made-up results (.github/scripts/ci-result.sh); the rolling
       # issue's on a made-up GitHub (.github/scripts/main-checks.sh: a job lost with its machine opens nothing); every check of the GPU tests in a part their
       # matrix has (.github/scripts/gpu-parts.sh: a step of a part that is not there would run in none); the check of a release's packages for NOTICE on
-      # made-up packages (.github/scripts/notice-in-packages.sh); their syntax
+      # made-up packages (.github/scripts/notice-in-packages.sh); the sign-off check on made-up commits (.github/scripts/signed-off.sh); their syntax
       # and expressions (actionlint, pinned and checked). A broken file in .github/workflows breaks the workflow that has it, and nothing else notices.
       - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, the rolling issue's test, the GPU tests' parts, actionlint)
         id: workflows
@@ -686,6 +679,7 @@ jobs:
           bash .github/scripts/crates.sh --selftest
           bash .github/scripts/winwords.sh --selftest
           bash .github/scripts/notice-in-packages.sh --selftest
+          bash .github/scripts/signed-off.sh --selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
@@ -801,7 +795,7 @@ jobs:
           key: corpus-${{ hashFiles('scripts/download_corpus.sh') }}
       - run: bash scripts/download_corpus.sh
       # (glyd-gpu's Rust crate here too: seconds of its own, not worth a runner of the four)
-      - run: cargo test --profile ci --all-targets -p glyd -p glyd-store -p glyd-gpu -p glyd-tray
+      - run: cargo test --profile ci --no-fail-fast --all-targets -p glyd -p glyd-store -p glyd-gpu -p glyd-tray
       - run: cargo test --profile ci -p glyd --test regression_floors -- --nocapture
       - name: C ABI
         run: |
@@ -873,9 +867,10 @@ jobs:
       - if: runner.environment == 'github-hosted'
         # (dtolnay/rust-toolchain sets CARGO_INCREMENTAL=0 for the job, which overrides the profile: main's first save, 2026-12-17, held 197 bytes)
         run: printf 'CARGO_INCREMENTAL=1\nCARGO_PROFILE_CI_INCREMENTAL=true\n' >> "$GITHUB_ENV"
-      # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt: each part skips them by name)
+      # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt and after-merge-programs.txt: each part skips them by name)
       - run: |
           { printf 'AFTER_MERGE_SKIP='; grep -v '^#' glyd-engine/tests/after-merge.txt | grep . | sed 's/^/--skip /' | xargs; } >> "$GITHUB_ENV"
+          { printf 'AFTER_MERGE_PROGRAMS_SKIP='; grep -v '^#' glyd-engine/tests/after-merge-programs.txt | awk 'NF { print "--skip", $2 }' | xargs; } >> "$GITHUB_ENV"
       # (as many tests at once as the runner's memory holds, pc-job's `threads`: several of the suite's tests each hold a gibibyte and a half (every family's
       # small model, every recorded release planned), and past the runner's memory the kernel ends the job, which reads "The runner has received a shutdown
       # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores). Where the
@@ -910,7 +905,9 @@ jobs:
         env:
           THREADS: ${{ steps.job.outputs.threads || '4' }}
         run: |
-          cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS"
+          # (unquoted: each word a word of its own)
+          # shellcheck disable=SC2086
+          cargo test --profile ci --no-fail-fast -p glyd-engine --bins --test '*' -- --test-threads="$THREADS" $AFTER_MERGE_PROGRAMS_SKIP
           cargo test --profile ci -p glyd-engine --doc
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
@@ -934,6 +931,13 @@ jobs:
         run: |
           cargo run --profile ci -q -p glyd-engine -- logitsmodel qwen35 "$RUNNER_TEMP/small" --servable
           python3 scripts/first_start.py target/ci/glyd "$RUNNER_TEMP/small" --within 60
+      # (each setting that the screen has for a model, against what its server says of itself after the reload, for a release and for a ready-made download of it, which is loaded by another
+      # name than the settings are kept under)
+      - name: What is set for a model is what it runs with (Glyd's settings screen)
+        if: matrix.linked && needs.changes.outputs.full == 'true'
+        run: |
+          cargo run --profile ci -q -p glyd-engine -- pack "$RUNNER_TEMP/small" "$RUNNER_TEMP/small-wren" --level wren
+          python3 scripts/settings_hold.py target/ci/glyd "$RUNNER_TEMP/small" "$RUNNER_TEMP/small-wren"
       # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
       # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every
       # /v1/glyd/info field of the older in the newer, the same requests answered with the older's keys)
@@ -985,7 +989,8 @@ jobs:
   # The engine's tests of minutes, after the merge (a push to main that reaches the engine) and in every full run, not in a landing batch's gate: the
   # #[ignore]d tests that hold a rule (a random test model's noise floor at most a tenth of the kind's bound, the two references' agreement: the `run` lines
   # of glyd-engine/tests/ignored-in-gate.txt, scripts/test_ignored.sh; check_tree.sh fails on an ignored test on neither list), and the library's tests of
-  # glyd-engine/tests/after-merge.txt, each name exactly one test. On main it then saves the engine's incremental build state for the gate's parts.
+  # glyd-engine/tests/after-merge.txt, each name exactly one test, and the integration tests of glyd-engine/tests/after-merge-programs.txt
+  # (scripts/test_after_merge.sh). On main it then saves the engine's incremental build state for the gate's parts.
   engine-slow:
     name: The Rust engine (the tests of minutes, after the merge)
     needs: changes
@@ -1049,6 +1054,11 @@ jobs:
           cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --exact $names 2>&1 | tee "$log" || true
           ran=$(grep -cE '^test .* \.\.\. ok$' "$log" || true)
           [ "$ran" = "$(wc -w <<< "$names")" ] || { echo "::error::ran $ran of the list's $(wc -w <<< "$names") tests"; exit 1; }
+      - name: The integration tests of glyd-engine/tests/after-merge-programs.txt
+        timeout-minutes: 20
+        env:
+          THREADS: ${{ steps.job.outputs.threads || '4' }}
+        run: bash scripts/test_after_merge.sh
       # (main's incremental build state of the engine's library tests, its programs and its integration tests, for the gate's parts)
       - name: The engine's build for the gate's parts
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'

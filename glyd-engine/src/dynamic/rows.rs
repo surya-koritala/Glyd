@@ -5186,6 +5186,9 @@ impl ModelStep for Dyn {
             None => err("this model reads no images (its description has no vision tower)"),
         }
     }
+    fn shown(&mut self, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<Vec<crate::kv::Shown>> {
+        self.vis.as_ref().map_or(Ok(Vec::new()), |v| v.places().shown(prompt, images))
+    }
     /// The part of its reply the sequence holds, read by the images that are pages (`Images::told`).
     fn replied(&mut self, slot: i32, at: usize, tokens: &[u32]) -> Result<()> {
         usize::try_from(slot).map_or(Ok(()), |slot| self.pages_told(slot, at, tokens))

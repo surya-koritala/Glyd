@@ -1044,7 +1044,7 @@ pub(crate) mod tests {
             for s in l.incoming() {
                 let mut s = s.unwrap();
                 std::thread::spawn(move || {
-                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut r = BufReader::new(crate::os::another(&s).unwrap());
                     let (mut head, mut n) = (String::new(), 0);
                     loop {
                         let mut l = String::new();

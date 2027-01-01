@@ -639,38 +639,40 @@ pub struct Changed {
 
 /// `key` of `[global]`, or of `model`'s own section, in the config file at `path` set to `value`, or taken out (None).
 pub fn changed(path: &Path, model: Option<&str>, key: &str, value: Option<&str>) -> Result<Changed, String> {
-    // (a link to the file stays a link)
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let old = match std::fs::read_to_string(&path) {
+    let old = match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         r => r.map_err(|e| format!("the config file {}: {e}", path.display()))?,
     };
-    changed_from(&path, old, model, &[(key, value)])
+    changed_from(path, old, model, &[(key, value)])
 }
 
-/// The file at `path` with each of `all` changed in its text `old` (`changed`): one change of the file, whatever it has by now.
+/// The file that is written for the one at `path`: a link to it stays a link.
+fn written(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The file at `path` with each of `all` changed in its text `old` (`changed`): one change of the file, whatever it has by now. What it names beside itself is read by the name that
+/// the file was given by, as at a start: a link's own folder is another than that of the file it leads to, and Windows' whole form of a path is another text.
 pub fn changed_from(path: &Path, old: String, model: Option<&str>, all: &[(&str, Option<&str>)]) -> Result<Changed, String> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut new = old.clone();
     for (key, value) in all {
         let key = key.replace('-', "_");
         new = match value {
-            None => with_key(&new, model, &key, None, &path)?,
+            None => with_key(&new, model, &key, None, path)?,
             Some(v) => {
-                let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&new, model, &key, Some(v), &path)).collect();
+                let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_key(&new, model, &key, Some(v), path)).collect();
                 tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
             }
         };
     }
-    let file = File::parse(&new, &path)?;
-    Ok(Changed { path, old, new, file })
+    let file = File::parse(&new, path)?;
+    Ok(Changed { path: written(path), old, new, file })
 }
 
 /// The file at `path` with the text `new` in the place of `old`.
 pub(crate) fn replaced(path: &Path, old: String, new: String) -> Result<Changed, String> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let file = File::parse(&new, &path)?;
-    Ok(Changed { path, old, new, file })
+    let file = File::parse(&new, path)?;
+    Ok(Changed { path: written(path), old, new, file })
 }
 
 impl Changed {
@@ -789,6 +791,27 @@ pub fn cmd(a: &Args) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that the settings name beside themselves is the same one after a change as at the start, where the settings file is a link too, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_beside_the_settings_stays_the_same_one_when_they_change() {
+        let dir = std::env::temp_dir().join(format!("glyd-config-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let (real, link) = (dir.join("kept/config.toml"), dir.join("config.toml"));
+        let text = "[global]\nchat_template = \"mine.jinja\"\n";
+        std::fs::write(&real, text).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let template = |f: &File| f.value(cmdtable::flag("chat-template").unwrap(), None, &|n| (n.to_string(), None)).unwrap().0;
+        let at_the_start = template(&File::parse(text, &link).unwrap());
+        assert_eq!(at_the_start.as_deref(), dir.join("mine.jinja").to_str());
+        let one = changed(&link, None, "top_p", Some("0.8")).unwrap();
+        let all = replaced(&link, text.to_string(), format!("{text}top_p = 0.9\n")).unwrap();
+        assert_eq!((template(&one.file), template(&all.file)), (at_the_start.clone(), at_the_start));
+        assert_eq!((one.path.clone(), all.path), (std::fs::canonicalize(&real).unwrap(), std::fs::canonicalize(&real).unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Whose a model's settings are: a ready-made download is its release at its level, by the catalog or by what the pack says it was made from; any other name is itself.
     #[test]

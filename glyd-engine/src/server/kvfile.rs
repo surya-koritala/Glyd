@@ -460,7 +460,7 @@ pub(super) fn handle(sh: &super::Shared, tx: &std::sync::mpsc::Sender<super::Job
         );
     }
     let root = u128::from_str_radix(&h.scope, 16).ok().filter(|_| h.block_tokens as usize == crate::kv::PAGE);
-    let names = root.map(|r| crate::kv::block_names(r, &f.tokens));
+    let names = root.map(|r| crate::kv::block_names(r, &f.tokens, &[]));
     if names.as_deref() != Some(&f.blocks.iter().map(|b| b.key).collect::<Vec<_>>()[..]) {
         return fail(s, 400, &format!("the KV file {name}'s blocks are not named by its tokens (in blocks of {} in its scope)", crate::kv::PAGE));
     }
@@ -655,7 +655,7 @@ mod tests {
             std::thread::spawn(move || {
                 for c in listener.incoming().flatten() {
                     let Ok(up) = std::net::TcpStream::connect(to) else { continue };
-                    let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                    let (mut c2, mut up2) = (crate::os::another(&c).unwrap(), crate::os::another(&up).unwrap());
                     let answered = answered.clone();
                     std::thread::spawn(move || {
                         use std::io::Read;

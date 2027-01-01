@@ -116,6 +116,8 @@ Every commit carries `Signed-off-by: Your Name <you@example.com>` (`git commit -
 license. Contributions are licensed under the Apache License 2.0 ([LICENSE](LICENSE)), the license the project ships under;
 there is no separate contributor agreement. Contributions made before 2026-11-19 were made under an earlier contributor
 license agreement (in the git history). See [NOTICE](NOTICE) for earlier releases.
+A commit that a release holds can't be written anew: its author adds the line afterwards, in a later commit that is signed off itself and says
+`I, Your Name <you@example.com>, hereby add my Signed-off-by to this commit: THE COMMIT'S WHOLE NAME` on a line of its own.
 
 ## Conduct
 

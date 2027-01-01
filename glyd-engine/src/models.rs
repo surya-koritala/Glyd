@@ -46,12 +46,22 @@ pub struct Entry {
     pub released: Option<String>,
     /// The published packs the model runs from where no level is asked (`"packs"`), where the manifest names them.
     pub packs: Option<Packs>,
+    /// The levels at which there is a ready-made download of it (`"ready"`: `levels::packed_repo`), where the manifest says it.
+    pub ready: Option<Vec<String>>,
     /// The license, where the manifest names it, and whether the Hub gives the files only to an account that has asked for them.
     pub license: Option<String>,
     pub gated: bool,
     /// The bytes of its weights as released, and its parameters, where the manifest says them: what is known of a model before anything is asked of the network.
     pub bytes: Option<u64>,
     pub parameters: Option<u64>,
+}
+
+impl Entry {
+    /// Whether there may be a ready-made download of it at `level`. Asked before one is looked for among the others: a pull asks the Hub itself, which may have one that is newer than this
+    /// manifest.
+    pub fn may_be_ready(&self, level: &str) -> bool {
+        self.ready.as_ref().is_none_or(|r| r.iter().any(|l| l == level))
+    }
 }
 
 /// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
@@ -166,12 +176,21 @@ impl Manifest {
                 };
                 let (bytes, parameters) = (count("bytes")?, count("parameters")?);
                 let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
+                let ready = match m.get("ready") {
+                    None => None,
+                    Some(v) => {
+                        let level = |l: &serde_json::Value| l.as_str().map(levels::current).filter(|l| levels::by_name(l).is_some_and(|l| l.layout.is_some()));
+                        let all = v.as_array().and_then(|a| a.iter().map(level).collect::<Option<Vec<String>>>());
+                        Some(all.ok_or_else(|| format!("{name}:{size}: \"ready\" is a list of levels that a model is packed at"))?)
+                    }
+                };
                 models.push(Entry {
                     size,
                     repo,
                     default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false),
                     released,
                     packs,
+                    ready,
                     license: m.get("license").and_then(|l| l.as_str()).map(str::to_string),
                     gated: m.get("gated").is_some_and(|g| g.as_bool() != Some(false)),
                     bytes,
@@ -200,6 +219,10 @@ impl Manifest {
     /// The manifest this program has: the file `$GLYD_MODELS` names; else the later of the program's own and the one `glyd names update` fetched (`<cache>/models.json`), so a new release's
     /// manifest is not hidden by an old fetched one. A file that is not a manifest is said and left.
     pub fn load() -> Manifest {
+        // (the fit calculator runs in a browser's page, where the standard library has no clock and stops a program that asks for one: the manifest's own marks there)
+        if cfg!(target_arch = "wasm32") {
+            return Manifest::read();
+        }
         Manifest::read().aged(&today())
     }
 
@@ -696,23 +719,10 @@ fn dir_bytes(dir: &Path) -> u64 {
     rd.flatten()
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
-            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| taken(&e.path(), &m)),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| crate::unfinished::taken(&e.path(), &m)),
             _ => 0,
         })
         .sum()
-}
-
-/// The bytes of the disk that the file `at` takes: its length, but for a download of Glyd's that is not whole. That is as long as the whole from its start, with what has not come a
-/// hole in it: where the system does not say what a file takes, the ranges that are noted beside it count.
-fn taken(at: &Path, m: &std::fs::Metadata) -> u64 {
-    if at.extension().is_none_or(|x| x != "incomplete") {
-        return m.len();
-    }
-    #[cfg(unix)]
-    let had = std::os::unix::fs::MetadataExt::blocks(m) * 512;
-    #[cfg(not(unix))]
-    let had = std::fs::metadata(at.with_extension("ranges")).map_or(m.len(), |n| n.len() / 4 * crate::hub::RANGE);
-    had.min(m.len())
 }
 
 /// The repo a Hub cache directory is of (`models--Qwen--Qwen3.5-9B`: Qwen/Qwen3.5-9B); None for a dataset's or a stray.
@@ -852,9 +862,9 @@ fn gguf_level(dir: &Path) -> Option<String> {
         if snap.path().join("config.json").exists() {
             return None;
         }
-        for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
-            let name = f.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".gguf") && !crate::gguf::beside_a_model(&name) {
+        // (those in folders of their own too, as one in parts often is)
+        for name in crate::gguf::ggufs_in(&snap.path()) {
+            if !crate::gguf::beside_a_model(&name) {
                 any = true;
                 quants.extend(crate::gguf::quant_of(&name).filter(|q| !quants.contains(q)));
             }
@@ -1416,8 +1426,8 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path, others: &[crate::o
         Default::default()
     };
     // (the license a downloaded model's card states, #243: its name, null where the card states none; null for the whole where no card is here)
-    let endpoint = crate::hub::endpoint();
-    let license_json = |l: &Local| l.license.as_ref().map_or("null".to_string(), |x| x.json(&l.repo, &endpoint).to_string());
+    let address = crate::hub::Address::of_the_environment();
+    let license_json = |l: &Local| l.license.as_ref().map_or("null".to_string(), |x| x.json(&l.repo, &address).to_string());
     if a.has("json") {
         let mut items: Vec<String> = local
             .iter()
@@ -1631,7 +1641,7 @@ fn pull_decoded(arg: &str, repo: &str, cache: &Path, log: &dyn Fn(&str)) -> Resu
     let name = crate::gguf::split_quant(repo).0;
     if !said.get() {
         if let Some(l) = card_license(&cache.join(dir_of_repo(name))) {
-            log(&crate::license::line(name, &l, &crate::hub::endpoint()));
+            log(&crate::license::line(name, &l, &crate::hub::Address::of_the_environment()));
         }
     }
     Ok(Some(line))
@@ -2029,6 +2039,17 @@ mod tests {
     /// The catalog's rule (docs/guide/src/catalog.md, P15): every entry of the repository's manifest names its license, says whether the Hub gates it, and says where the engine
     /// was measured on it (a record in the repository that exists) or that it was not (null).
     #[test]
+    fn a_ready_made_download_is_looked_for_where_the_catalog_has_one_or_does_not_say() {
+        let of = |field: &str| {
+            let text = format!("{{\"version\":1,\"families\":[{{\"name\":\"x\",\"models\":[{{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true{field}}}]}}]}}");
+            let e = Manifest::parse(&text).unwrap().families[0].models[0].clone();
+            ["kestrel", "linnet", "wren"].map(|l| e.may_be_ready(l))
+        };
+        assert_eq!([of(""), of(",\"ready\":[]"), of(",\"ready\":[\"wren\"]")], [[true; 3], [false; 3], [false, false, true]]);
+    }
+
+    /// Of every entry the catalog says what the first start and the lists go by.
+    #[test]
     fn every_entry_says_its_license_whether_it_is_gated_and_where_it_was_measured() {
         let v: serde_json::Value = serde_json::from_str(EMBEDDED).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -2047,6 +2068,10 @@ mod tests {
                     e["gated"].is_boolean() || matches!(e["gated"].as_str(), Some("auto" | "manual")),
                     "{who}: no \"gated\" (true, false, \"auto\" or \"manual\")"
                 );
+                let ready = e["ready"].as_array().unwrap_or_else(|| panic!("{who}: no \"ready\" (the levels there is a ready-made download at, or none)"));
+                assert!(ready.iter().all(|l| l.as_str().and_then(levels::by_name).is_some_and(|l| l.layout.is_some())), "{who}: {ready:?}");
+                let packs = &e["packs"]["level"];
+                assert!(packs.is_null() || ready.contains(packs), "{who}: its packs are a ready-made download");
                 let measured = e.get("measured").unwrap_or_else(|| panic!("{who}: no \"measured\" (a record in the repository, or null where there is none)"));
                 if let Some(path) = measured.as_str() {
                     assert!(root.join(path).exists(), "{who}: \"measured\" {path} is not in the repository");
@@ -2067,6 +2092,7 @@ mod tests {
         assert!(bad("\"license\":\"\"").contains("license"));
         assert!(bad("\"gated\":\"yes\"").contains("gated"));
         assert!(bad("\"measured\":\"../x\"").contains("measured"));
+        assert!(["\"wren\"", "[\"small\"]", "[\"penguin\"]", "[4]"].iter().all(|v| bad(&format!("\"ready\":{v}")).contains("ready")));
         assert!(bad("\"bytes\":\"7 GB\"").contains("bytes") && bad("\"parameters\":0").contains("parameters"));
         assert!(Manifest::parse("{\"version\":1,\"families\":[{\"name\":\"x\",\"models\":[{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"license\":\"mit\",\"gated\":\"manual\",\"measured\":null}]}]}").is_ok());
     }
@@ -2383,7 +2409,7 @@ mod tests {
         assert_eq!(said("org/other").as_deref(), Some("nvidia-open-model-license"));
         assert_eq!(said("org/none").as_deref(), Some(crate::license::NONE));
         assert_eq!(said("org/old"), None, "no card here: not known, and nothing made up");
-        let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", "https://huggingface.co");
+        let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", &"https://huggingface.co".into());
         assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("apache-2.0"), Some("https://huggingface.co/org/stated")));
         assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);
         assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed"), &[]), 0);

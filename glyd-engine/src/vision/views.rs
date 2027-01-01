@@ -143,8 +143,8 @@ impl Prep {
             square[((top + y) * c.whole + left) * 3..][..fw * 3].copy_from_slice(line);
         }
         cut(&square, c.whole, (0, 0), c.whole);
-        use std::hash::{Hash, Hasher};
-        let mut k = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut k = crate::vision::KeyOf::default();
         (bytes, c.whole, c.side, cropped).hash(&mut k);
         let mut slices = SliceGrid { crops, grid: (rows, cols), text: Vec::new(), numbered: None, cell: DeepStem::CELL, lined: true };
         slices.text = vec![self.image_token; slices.tokens()];
@@ -153,7 +153,7 @@ impl Prep {
             gw: 1,
             patches,
             merge: 1,
-            key: k.finish(),
+            key: k.key(),
             tiles: None,
             slices: Some(slices),
             marks: None,

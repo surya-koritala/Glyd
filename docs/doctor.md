@@ -13,7 +13,9 @@ The last line is the verdict:
 `glyd doctor --short` prints a few lines, as the installers do at their end: the GPU, the memory and the disk with what is free of
 each, then in full only the lines that ask something of you (each line that fails, no GPU found, a disk nearly full, a sample model that
 does not load), and the verdict, with the same exit code.
-`glyd doctor --json` prints the same checks as JSON, each with the `id` in the brackets of the headings below.
+`glyd doctor --json` prints the same checks as JSON, each with the `id` in the brackets of the headings below, a `title` in plain
+words, `asks` (whether you should look at it), `wrong` (what is not fine, in a sentence), `todo` (what you can do) and `mend` (what Glyd can do about it
+itself, or null).
 `glyd doctor --bundle` writes that JSON to a file for a bug report, and `glyd doctor --report` prints a short report that is
 safe to share (the last section of this page). The guide's
 [Troubleshooting](guide/src/troubleshooting.md) page lists the usual failures by the words of the line.
@@ -44,12 +46,15 @@ glyd engine 0.36.1
   cache         /home/u/.cache/glyd (536.9 GB free)
   models        /home/u/.cache/huggingface/hub (536.9 GB free)
   cached        1 models, 25.8 GB in the Hub's cache, 0 models, 0 MB packed here
+  cut off       no download was cut off and left
   Hub token     found
   Hub           https://huggingface.co reachable
   proxy         none: the Hub is asked directly (HTTPS_PROXY names one; NO_PROXY the hosts past it)
   certificates  built in (140), the system's store (150)
+  service       not installed: glyd run and glyd code start what they need; glyd service install keeps one for other programs, from login on
   port          11434 is free for the service (glyd service)
   port          8000 is free for a server (glyd serve; the next free port up to 8020 where this is taken)
+  update        this is glyd 0.36.1; glyd update --check looks for a newer one
 Everything glyd run needs is here.
 ```
 
@@ -244,6 +249,13 @@ The folder the models are downloaded to, which is the Hugging Face cache (`HF_HO
 How many models are in the Hugging Face cache and how many packed copies are in Glyd's cache, with the bytes each takes.
 Never a problem. `glyd ls` lists them and `glyd rm` removes one.
 
+## cut off (`unfinished`)
+
+Downloads of models that were cut off, that nobody has written to for a day and that no program holds: what they take on the disk,
+and the models. A note (not counted) where there are any. The Hub's folder is shared with other programs, and one of these may be
+theirs. Fix: `glyd pull MODEL` goes on with one that Glyd began, from where it stopped; Glyd Code lists each with its size and
+age and takes away those you choose.
+
 ## Hub token (`hub-token`)
 
 Whether a Hugging Face token was found. The token itself is never printed. `none` is a note (not counted): public models need
@@ -267,15 +279,25 @@ Where the certificate authorities come from, each with the number of certificate
 folder named for them cannot be read or holds no certificate. Fix: name a PEM file in `SSL_CERT_FILE` or a folder of them in
 `SSL_CERT_DIR`, or unset the variable that names nothing.
 
+## service (`service`)
+
+The background service of your account: whether it runs, on which port, and whether it starts at login. A note (not counted) where it
+is installed and does not run. Fix: `glyd service start`. Not installed is no problem: `glyd run` and `glyd code` start what they need.
+
 ## port, the service's (`service-port`)
 
 Whether the port of `glyd service` (11434, or `GLYD_SERVICE_PORT`) is free, and the program that holds it where the system
-says. A note (not counted) when it is in use. Fix: stop the program named, or `glyd service --port N`.
+says. A note (not counted) when a program that is not your own service has it. Fix: stop the program named, or `glyd service --port N`.
 
 ## port, a server's (`server-port`)
 
 Whether port 8000, the first a `glyd serve` tries, is free. A note (not counted) when it is in use. Nothing to fix: a server
 takes the next free port up to 8020, and `--port N` chooses one.
+
+## update (`update`)
+
+The version of this Glyd. A note (not counted) where a later release is downloaded already. Fix: `glyd update` puts it in place.
+Nothing is asked of the network for this line: `glyd update --check` looks for a newer release.
 
 ## The report to share
 

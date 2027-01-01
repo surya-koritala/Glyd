@@ -3,5 +3,5 @@ id = "glyd"
 name = "Glyd"
 version = "0.1.0"
 contract = "1.22"
-description = "The model a conversation runs on, as Glyd has it: its level, its context and the memory it holds, under the first screen's box, at the top of the panel beside a conversation and at the sidebar's foot; and a line above the composer while the model loads or has stopped"
-capabilities = ["server-rpc"]
+description = "Shows the model a chat uses, with its quality level, chat length and memory: under the box on the first screen, at the top of the panel beside a chat, and at the bottom of the sidebar. Adds a line above the message box while the model loads, if it stopped, and while the agent waits for a command, with a button that stops that command"
+capabilities = ["server-rpc", "server-write"]

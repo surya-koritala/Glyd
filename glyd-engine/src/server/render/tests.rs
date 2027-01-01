@@ -371,12 +371,18 @@ fn a_front_says_whether_an_engine_is_reached() {
     let metrics = get(here, "/metrics");
     assert!(metrics.contains("glyd_render_engine_up{engine=\"1\"} 0") && metrics.contains("glyd_render_engine_up{engine=\"2\"} 1"), "{metrics}");
 
+    // (the front may have asked the engine again between the two, and has it in use then: another try)
     let f = rt.render.get().unwrap();
-    f.engines.all[1].becomes(State::Refused("a test".into()));
-    let (code, body) = call(here, "/v1/completions", ask);
-    assert!(code == 503 && body.contains("no engine is reached") && !body.contains("127.0.0.1"), "{code} {body}");
-    f.engines.all[1].becomes(State::Refused("a test".into()));
-    assert!(get(here, "/ready").starts_with("HTTP/1.1 503"));
+    let refused = |asked: &dyn Fn() -> (u16, String)| {
+        let mut tries = (0..5).map(|_| {
+            f.engines.all[1].becomes(State::Refused("a test".into()));
+            asked()
+        });
+        tries.find(|(code, _)| *code == 503).expect("a front with no engine says so")
+    };
+    let (_, body) = refused(&|| call(here, "/v1/completions", ask));
+    assert!(body.contains("no engine is reached") && !body.contains("127.0.0.1"), "{body}");
+    refused(&|| (if get(here, "/ready").starts_with("HTTP/1.1 503") { 503 } else { 200 }, String::new()));
 }
 
 /// What is not an engine's address is refused before anything is asked.

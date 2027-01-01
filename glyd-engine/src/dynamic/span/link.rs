@@ -100,7 +100,7 @@ impl Conn {
 
     /// The socket, for another thread to close the connection by.
     pub fn sock(&self) -> Result<TcpStream> {
-        self.sock.try_clone().map_err(|e| Error(format!("a connection of the group: {e}")))
+        crate::os::another(&self.sock).map_err(|e| Error(format!("a connection of the group: {e}")))
     }
 }
 
@@ -301,7 +301,7 @@ mod tls {
             .and_then(|_| sock.set_read_timeout(Some(within)))
             .and_then(|_| sock.set_write_timeout(Some(within)))
             .map_err(io)?;
-        let other = sock.try_clone().map_err(io)?;
+        let other = crate::os::another(&sock).map_err(io)?;
         let both: Box<dyn Both> = match side {
             Side::Leads => {
                 let mut c = leads(s).map_err(made)?;

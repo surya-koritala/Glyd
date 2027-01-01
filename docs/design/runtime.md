@@ -731,8 +731,9 @@ the pool; attention kinds read pages through the pool's decode, as today's `kv_d
   hash becomes public with KV events (D2) and transfer (D1), where a 64-bit collision between tenants is not acceptable, so it is 128
   bits. **As built (`kv::block_hash`, `kv::block_root`):** the first 16 bytes, read little-endian, of SHA-256 over the parent's name
   (16 bytes little-endian) and the block's 16 token ids (4 bytes little-endian each); a scope's chains begin at the hash of the label
-  `glyd-kv-1` and the scope's key (the `cache_salt` as the server keys it; LoRA ids and image hashes go in here, or with the block
-  they are in, when the scheduler serves them). SHA-256 is in the tree already and costs about a microsecond a block; a faster
+  `glyd-kv-1` and the scope's key (the `cache_salt` as the server keys it, with the LoRA id where the request has one). An image's
+  SHA-256 is hashed with each block that holds its tokens, with the run they are of and its place from the block's start
+  (`kv::block_hash_at`), so an image added to a chat changes no name before it. SHA-256 is in the tree already and costs about a microsecond a block; a faster
   function buys nothing at one hash per 16 tokens. Both caches use it: the dense engine's `Pager` (which still compares a page's
   tokens on a hit) and the description executor's pools (`dynamic/pages.rs`).
 - The index maps hash to block and keeps parent and child links, which makes it a radix tree over blocks: a lookup walks a prompt's

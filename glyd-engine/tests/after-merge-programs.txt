@@ -1,0 +1,8 @@
+# The engine's integration tests that run after the merge, on main, and in every full run, not in a landing batch's gate: each starts whole programs, loads a model on the
+# processor and waits for what they do, which the gate's five minutes cannot hold. A program of glyd-engine/tests and one test of it a line. ci.yml's part `targets` skips these
+# names; its job `engine-slow` runs exactly these (scripts/test_after_merge.sh) and fails where a name is no test there.
+code_service a_window_goes_on_where_the_background_service_was_killed
+code_service a_window_goes_on_with_a_background_service_that_was_started_again
+code_service a_window_shares_the_background_services_model_and_leaves_it_running
+code_service the_model_moves_to_the_service_that_the_person_turns_on
+code_service a_model_that_does_not_load_there_stays_with_the_window

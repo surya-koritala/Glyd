@@ -289,7 +289,7 @@ fn run(all: &[Candidate], seconds: f64, bench: &mut dyn Bench, say: &mut dyn FnM
             n = in_time(all, seconds - (started - first), ready - started, visit);
             order.extend(turns(n).into_iter().enumerate().skip(1).map(|(k, i)| (i, k >= n)));
             if n < all.len() {
-                say(format!("There is time for {n} of the {} setups: --minutes N gives it more.", all.len()));
+                say(format!("There's only time for {n} of the {} setups. --minutes N gives it more.", all.len()));
             }
         }
         let told = match &speed {
@@ -418,7 +418,7 @@ fn costs(c: &Held, now: &Held, speeds: (f64, Option<f64>)) -> String {
     let mut of = Vec::new();
     if let (speed, Some(was)) = speeds {
         of.push(match ((speed / was - 1.0) * 100.0).round() as i64 {
-            n if n.abs() as f64 <= LEVEL * 100.0 => "as fast".to_string(),
+            n if n.abs() as f64 <= LEVEL * 100.0 => "same speed".to_string(),
             n if n > 0 => format!("{n}% faster"),
             n => format!("{}% slower", -n),
         });
@@ -430,7 +430,7 @@ fn costs(c: &Held, now: &Held, speeds: (f64, Option<f64>)) -> String {
             22.0..=28.0 => "a quarter of the chat length".to_string(),
             72.0..=78.0 => "three quarters of the chat length".to_string(),
             // (rounded it would be all of it)
-            99.0.. => "a chat a little shorter".to_string(),
+            99.0.. => "a slightly shorter chat".to_string(),
             _ => format!("{:.0}% of the chat length", share.max(1.0)),
         });
     }
@@ -475,7 +475,7 @@ fn named(i: usize, all: &[Candidate]) -> String {
         of.push(people(h.users));
     }
     if h.whole != now.whole {
-        of.push(if h.whole { "all of it on the graphics card" } else { "a part of it in the computer's memory" }.into());
+        of.push(if h.whole { "all of it on the graphics card" } else { "part of it in system memory" }.into());
     }
     if h.compressed != now.compressed || i == 0 && differs(&|h| h.compressed.to_string()) {
         of.push(if h.compressed { "chat memory compressed" } else { "chat memory not compressed" }.into());
@@ -494,7 +494,7 @@ fn named(i: usize, all: &[Candidate]) -> String {
 }
 
 /// How a person at a terminal stops it. (A screen has a way of its own, and leaves this out: service/trying.rs.)
-pub(crate) const STOPS: &str = " Ctrl-C stops and changes nothing.";
+pub(crate) const STOPS: &str = " Press Ctrl-C to stop without changing anything.";
 
 /// What is said before the first server starts. `minutes`: what it is reckoned to take.
 pub fn before(n: usize, card: &str, minutes: f64) -> String {
@@ -503,7 +503,7 @@ pub fn before(n: usize, card: &str, minutes: f64) -> String {
         1 => "about a minute".into(),
         m => format!("about {m} minutes"),
     };
-    format!("Trying {n} setups on your {card}, {time}.{STOPS}")
+    format!("Trying {n} setups on your {card}. This takes {time}.{STOPS}")
 }
 
 /// `costs` of the setup `i` of `all` beside the first, as they ran.
@@ -527,15 +527,15 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
     };
     let mut s = String::new();
     if ran.is_empty() {
-        s += "None of the setups ran.\n";
+        s += "None of the setups worked.\n";
     } else if choice.busy {
-        s += "Something else kept the computer busy meanwhile, so these figures are not a fair answer and nothing is offered. Close it and try again.\n";
+        s += "Something else was keeping the computer busy, so these numbers aren't reliable and there's nothing to suggest. Close it and try again.\n";
     } else if ran.len() == 1 && ran[0].at == 0 && !came.iter().any(|c| matches!(c, Came::Failed(_))) {
-        s += "There is nothing to try against what you have now: this model has nothing to guess ahead by.\n";
+        s += "There's nothing else to try: this model can't draft.\n";
     } else if choice.best == Some(0) {
         // (one that is faster at this length holds fewer people at once)
         let as_long = choice.faster_but.iter().any(|i| all[*i].held.context >= all[0].held.context);
-        s += if as_long { "Nothing is faster that keeps all you have now.\n" } else { "Your settings are already the fastest at this chat length.\n" };
+        s += if as_long { "Nothing is faster without giving something up.\n" } else { "Your settings are already the fastest at this chat length.\n" };
     }
     let ran_at = |i: usize| ran.iter().any(|r| r.at == i);
     let beside = |i: usize| beside(i, all, &ran);
@@ -551,17 +551,19 @@ pub fn text(all: &[Candidate], came: &[Came], to: For, choice: &Choice) -> Strin
     }
     let other: Vec<usize> = ran.iter().map(|r| r.at).filter(|i| !all[*i].same_weights(&all[0])).collect();
     if !other.is_empty() {
-        s += "Another quality (other weights):\n";
+        s += "At a different quality:\n";
         other.iter().for_each(|i| s += &line(*i, ""));
     }
     for (i, x) in came.iter().enumerate() {
         if let Came::Failed(why) = x {
-            s += &format!("Did not run: {}: {why}\n", named(i, all));
+            s += &format!("Didn't work: {}: {why}\n", named(i, all));
         }
     }
     if let (Some(r), false) = (ran.iter().filter(|r| r.spread > UNEVEN).max_by(|a, b| a.spread.total_cmp(&b.spread)), choice.busy) {
         let (low, high) = (r.speed * (1.0 - r.spread), r.speed * (1.0 + r.spread));
-        s += &format!("The timings were uneven: the same setup gave {low:.0} and {high:.0}, so a smaller difference than that is not told. Try again when the computer is quiet.\n");
+        s += &format!(
+            "The timings varied: the same setup gave {low:.0} and {high:.0}, so smaller differences don't count. Try again when the computer isn't busy.\n"
+        );
     }
     s
 }
@@ -573,7 +575,7 @@ pub fn question(choice: &Choice) -> Option<String> {
     match (n, choice.changes()) {
         (0, _) => None,
         (_, true) => Some(format!("Use 1? [Y/n{others}] ")),
-        (_, false) => Some(format!("Use one of them all the same? [N/1{others}] ")),
+        (_, false) => Some(format!("Use one of them anyway? [N/1{others}] ")),
     }
 }
 
@@ -614,11 +616,11 @@ impl Place {
             [("graphics card", &self.gpu, &found.gpu), ("driver", &self.driver, &found.driver), ("version of Glyd", &self.glyd, &found.glyd)]
         {
             if now != was && !now.is_empty() && !was.is_empty() {
-                of.push(format!("another {what} ({}, now {})", short_card(was), short_card(now)));
+                of.push(format!("a different {what} ({}, now {})", short_card(was), short_card(now)));
             }
         }
         if self.files != found.files && !self.files.is_empty() && !found.files.is_empty() {
-            of.push("other files of the model".to_string());
+            of.push("different model files".to_string());
         }
         of
     }
@@ -642,14 +644,30 @@ struct Record {
 }
 
 impl Record {
+    /// Where the one of `model` is.
     fn path(model: &str) -> std::path::PathBuf {
+        Record::path_in(&crate::service::state_dir().join("tuned"), model)
+    }
+
+    /// Under the model's name; or under another name that it was tuned by, where that is the only one there is.
+    fn path_in(dir: &std::path::Path, model: &str) -> std::path::PathBuf {
         let slug: String = model.chars().map(|c| if c.is_ascii_alphanumeric() || ".-".contains(c) { c } else { '_' }).collect();
-        crate::service::state_dir().join("tuned").join(format!("{slug}.json"))
+        let own = dir.join(format!("{slug}.json"));
+        if own.exists() {
+            return own;
+        }
+        let of = crate::config::ident(model);
+        let same = |at: &std::path::PathBuf| Record::read(at).is_some_and(|r| crate::config::ident(&r.model) == of);
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).find(same).unwrap_or(own)
+    }
+
+    fn read(at: &std::path::Path) -> Option<Record> {
+        serde_json::from_str(&std::fs::read_to_string(at).ok()?).ok()
     }
 
     /// Keeps it. What an older one of the same section has from before stays, as that is the file before the first of several.
     fn keep(mut self) -> Result<Record, String> {
-        let older = std::fs::read_to_string(Record::path(&self.model)).ok().and_then(|t| serde_json::from_str::<Record>(&t).ok());
+        let older = Record::read(&Record::path(&self.model));
         if let Some(older) = older.filter(|o| o.file == self.file && o.section == self.section) {
             self.before.retain(|(k, _)| older.before.iter().all(|(o, _)| o != k));
             self.before.extend(older.before);
@@ -670,7 +688,7 @@ impl Record {
         let differs = here.differs(&self.found);
         let theirs = !self.wrote.is_empty() && self.wrote.iter().all(|(k, v)| had(file, &self.model, k).as_ref() == Some(v));
         (theirs && !differs.is_empty() && self.told.as_ref() != Some(here))
-            .then(|| format!("Its settings are those glyd tune found with {}: glyd tune {} looks again.", differs.join(" and "), self.model))
+            .then(|| format!("glyd tune found its settings with {}. To check again: glyd tune {}", differs.join(" and "), self.model))
     }
 }
 
@@ -682,7 +700,7 @@ pub(crate) fn started(a: &crate::args::Args, dir: &std::path::Path, gpu: &str) -
     let model = a.pos.get(1).map(|m| crate::plan::given_for(m).unwrap_or_else(|| m.clone()))?;
     let of = crate::config::ident(&model).0;
     let records = std::fs::read_dir(crate::service::state_dir().join("tuned")).ok()?;
-    let mut records = records.flatten().filter_map(|f| serde_json::from_str::<Record>(&std::fs::read_to_string(f.path()).ok()?).ok());
+    let mut records = records.flatten().filter_map(|f| Record::read(&f.path()));
     let mut r = records.find(|r| crate::config::ident(&r.model).0 == of)?;
     let file = crate::config::File::load(a, &|k| std::env::var(k).ok()).ok().filter(|_| crate::config::path_of(a.flag("config")).as_ref() == Some(&r.file))?;
     let here = Place::here(gpu, &files);
@@ -728,13 +746,13 @@ fn taken_back(text: &str, model: &str, path: &std::path::Path) -> Result<(String
 fn undo(model: &str, path: Option<&std::path::Path>) -> Result<(), String> {
     let path = path.ok_or("the config file is none (--config, GLYD_CONFIG): there is nothing to take back")?;
     let record = Record::path(model);
-    let Ok(text) = std::fs::read_to_string(&record) else { return Err(format!("glyd tune has written nothing for {model}: there is nothing to take back")) };
+    let Ok(text) = std::fs::read_to_string(&record) else { return Err(format!("glyd tune hasn't saved anything for {model}, so there's nothing to undo")) };
     let (section, before) = taken_back(&text, model, path)?;
     for (key, value) in &before {
         crate::config::set_in(path, Some(&section), key, value.as_deref(), By::Asked)?;
     }
     std::fs::remove_file(&record).map_err(|e| format!("{}: {e}", crate::os::tilde(&record)))?;
-    println!("Taken back: {model} starts as it did before glyd tune ({}).", crate::os::tilde(path));
+    println!("Undone: {model} starts the way it did before glyd tune ({}).", crate::os::tilde(path));
     Ok(())
 }
 
@@ -800,11 +818,11 @@ fn passed(merged: &crate::args::Args) -> Vec<(String, Option<String>)> {
 /// Memory that is merely held spoils nothing: the plan reckons with what is left.
 fn disturbs(now: &crate::bench::Others, before: f64) -> Option<String> {
     if now.card > 10.0 {
-        Some(format!("something else works on the graphics card ({:.0}% of its time)", now.card))
+        Some(format!("something else is using the graphics card ({:.0}% of its time)", now.card))
     } else if now.cpu > 50.0 {
-        Some(format!("something else keeps the processor busy ({:.0}% of it)", now.cpu))
+        Some(format!("something else is keeping the processor busy ({:.0}% of it)", now.cpu))
     } else if (now.used_mib - before).abs() > 1024.0 {
-        Some("another program took memory of the graphics card, or let it go".into())
+        Some("another app started or stopped using the graphics card's memory".into())
     } else {
         None
     }
@@ -932,7 +950,7 @@ fn write_down(
     keep: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     if std::fs::read_to_string(path).ok().as_deref() != then {
-        return Err("Your settings file changed meanwhile; nothing was written. Run it again.".into());
+        return Err("Your settings file changed in the meantime, so nothing was saved. Run it again.".into());
     }
     // (one change, made of the text that was read at the start)
     let all: Vec<(&str, Option<&str>)> = mine.iter().map(|(key, value)| (*key, Some(value.as_str()))).collect();
@@ -1017,7 +1035,7 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     let (model, planner) = (at(&word, &first.level), at(&fit.pos[1], &first.level));
     let all = setups(&now, to, &|s| planned(&planner, &base, s)).map_err(|e| Refusal::unsupported(e, "glyd fit MODEL shows each level"))?;
     if all.len() < 2 {
-        println!("{given} has one setup on this computer ({}): there is nothing to try against it.", named(0, &all));
+        println!("{given} has only one setup on this computer ({}), so there's nothing to compare it with.", named(0, &all));
         return Ok(0);
     }
     let mut freed = Freed(crate::service::make_way(a), a);
@@ -1027,11 +1045,11 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     }
     let others = crate::bench::others_now();
     if let Some(why) = disturbs(&others, others.used_mib) {
-        return Err(Refusal::new(format!("{why}, so nothing measured now would be a fair answer"), "Close it, or wait until it is done, then try again"));
+        return Err(Refusal::new(format!("{why}, so nothing measured now would be reliable"), "Close it, or wait until it's done, then try again"));
     }
     if others.used_mib > 1024.0 {
         let gb = others.used_mib * 1048576.0 / 1e9;
-        eprintln!("Other programs hold {gb:.1} GB of the graphics card's memory: what is found is for what they leave.");
+        eprintln!("Other apps are using {gb:.1} GB of the graphics card's memory. The results are for what's left.");
     }
     let card = crate::dev::Dev::probe(0).map_or("this computer".to_string(), |g| g.name);
     // (by what the model's last start here took; a visit is about ten seconds. Where it never started here, what it may take)
@@ -1106,9 +1124,9 @@ fn tune(a: &crate::args::Args, not_here: Option<String>) -> Result<i32, crate::u
     // (a person's word only where they were shown these lines and said yes to them at a terminal)
     let by = if terminal && !a.has("yes") { By::Person } else { By::Asked };
     write_down(&path, text_then.as_deref(), &section, mine, by, &mut || record.clone().keep().map(|_| ())).map_err(|e| Refusal::new(e, ""))?;
-    println!("Written for {given}: {}, in {}. To take it back: glyd tune {given} --undo", named(*i, all), crate::os::tilde(&path));
+    println!("Saved for {given}: {}, in {}. To undo it: glyd tune {given} --undo", named(*i, all), crate::os::tilde(&path));
     if !freed.0.is_empty() {
-        println!("The background service takes it up when it starts again: glyd service restart");
+        println!("The background service uses it once it restarts: glyd service restart");
     }
     Ok(0)
 }
@@ -1237,7 +1255,7 @@ mod tests {
         assert!(j["best"] == 1 && j["longer"] == 2 && j["setups"][0]["in_use"] == true && j["setups"][1]["tokens_per_second"][0].as_f64() > Some(100.0), "{j}");
         // (what is in use is the fastest: nothing to change)
         let slower = choose(&all, &speeds(&[118.0, 96.0, 97.0]), false);
-        assert_eq!((slower.best, question(&slower).as_deref()), (Some(0), Some("Use one of them all the same? [N/1] ")));
+        assert_eq!((slower.best, question(&slower).as_deref()), (Some(0), Some("Use one of them anyway? [N/1] ")));
         assert_eq!(["\n", "y", "1", "n"].map(|l| answer(l, &slower)), [None, Some(2), Some(2), None]);
         let c = choose(&all[..2], &speeds(&[118.0, 96.0]), false);
         assert!(c.best == Some(0) && !c.changes() && question(&c).is_none());
@@ -1255,7 +1273,7 @@ mod tests {
         let c = choose(&all, &came, false);
         assert_eq!((c.best, c.longer), (Some(0), None));
         let t = text(&all, &came, For::Chat, &c);
-        let apart = t.split_once("Another quality (other weights):\n").unwrap().1;
+        let apart = t.split_once("At a different quality:\n").unwrap().1;
         assert!(apart.lines().count() == 2 && apart.contains("hummingbird") && apart.contains("wren (the head at 4 bits)") && question(&c).is_none(), "{t}");
     }
 
@@ -1267,7 +1285,7 @@ mod tests {
         assert_eq!(choose(&all, &came, false).best, Some(0), "a little shorter is shorter");
         // (what is faster and gives something up has a number too, and an empty answer takes none of them)
         let c = choose(&all, &came, false);
-        assert_eq!((c.faster_but.clone(), question(&c).as_deref()), (vec![2, 1], Some("Use one of them all the same? [N/1/2] ")));
+        assert_eq!((c.faster_but.clone(), question(&c).as_deref()), (vec![2, 1], Some("Use one of them anyway? [N/1/2] ")));
         assert_eq!(["", "1", "2"].map(|l| answer(l, &c)), [None, Some(2), Some(1)]);
         let t = text(&all, &came, For::Chat, &c);
         assert_eq!(
@@ -1286,7 +1304,7 @@ mod tests {
         let c = choose(&places, &came, false);
         assert_eq!((c.best, c.changes()), (Some(0), false));
         let t = text(&places, &came, For::Chat, &c);
-        assert!(t.starts_with("Nothing is faster that keeps all you have now.\n") && t.contains("108% faster, 4 people at once instead of 8\n"), "{t}");
+        assert!(t.starts_with("Nothing is faster without giving something up.\n") && t.contains("108% faster, 4 people at once instead of 8\n"), "{t}");
     }
 
     /// The button on a coding agent's settings: half the chat for a little speed is not the one that is selected, nor called the best, and says what it costs. (`changes`: a screen has "Keep
@@ -1311,10 +1329,10 @@ mod tests {
         let share = |context: usize| costs(&held(context, true), &held(65_536, true), (100.0, Some(100.0)));
         assert_eq!(
             [16_384, 49_152, 6_554].map(share),
-            ["as fast, a quarter of the chat length", "as fast, three quarters of the chat length", "as fast, 10% of the chat length"]
+            ["same speed, a quarter of the chat length", "same speed, three quarters of the chat length", "same speed, 10% of the chat length"]
         );
         assert_eq!(costs(&held(65_536, true), &held(65_536, true), (80.0, Some(100.0))), "20% slower");
-        assert_eq!([65_472, 64_000].map(share), ["as fast, a chat a little shorter", "as fast, 98% of the chat length"]);
+        assert_eq!([65_472, 64_000].map(share), ["same speed, a slightly shorter chat", "same speed, 98% of the chat length"]);
         // (also above 16,384 tokens, and where nobody set a length: shorter is shorter)
         let all = [of(40_960, 2), of(32_768, 2)];
         let came = speeds(&[100.0, 300.0]);
@@ -1351,13 +1369,13 @@ mod tests {
         let all = [cand(held(17_280, false)), cand(held(17_280, true)), cand(held(31_040, false))];
         let c = choose(&all, &speeds(&[96.0, 118.0, 97.0]), true);
         assert!(!c.changes() && question(&c).is_none());
-        assert!(text(&all, &speeds(&[96.0, 118.0, 97.0]), For::Chat, &c).contains("nothing is offered"));
+        assert!(text(&all, &speeds(&[96.0, 118.0, 97.0]), For::Chat, &c).contains("there's nothing to suggest"));
         let mut came = speeds(&[96.0, 118.0, 97.0]);
         came[1] = Came::Failed("the graphics card ran out of memory".into());
         let c = choose(&all, &came, false);
         assert_eq!(c.best, Some(2));
         let t = text(&all, &came, For::Chat, &c);
-        assert!(t.contains("Did not run: drafting on: the graphics card ran out of memory"), "{t}");
+        assert!(t.contains("Didn't work: drafting on: the graphics card ran out of memory"), "{t}");
         came[0] = Came::Failed("it stopped".into());
         assert_eq!(choose(&all, &came, false).best, Some(2));
         assert_eq!(choose(&all, &[Came::Failed("a".into()), Came::Speeds(vec![]), Came::Speeds(vec![0.0])], false).best, None);
@@ -1430,7 +1448,7 @@ mod tests {
         run(&[cand(Held { users: 1, ..held(2000, true) }), four], 600.0, &mut fake(), &mut |l| said.push(l));
         assert!(said[0].contains("one person at a time") && !said[0].contains("drafting on"), "{said:?}");
         let c = choose(&both[2..], &came, false);
-        assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There is nothing to try against what you have now"));
+        assert!(text(&both[2..], &came, For::Chat, &c).starts_with("There's nothing else to try"));
         // (one that fails is not started again, and does not end the rest; the one after it starts its own server)
         let mut b = Fake { fails: Some(1), ..fake() };
         let (came, _) = run(&all, 600.0, &mut b, &mut |_| {});
@@ -1505,7 +1523,7 @@ mod tests {
         assert_eq!((b.0.join(", ").as_str(), &came[1]), ("on, off, on again, off again", &Came::Speeds(vec![75.0; 2])));
         let c = choose(&all, &came, false);
         let t = text(&all, &came, For::Chat, &c);
-        assert!(c.best == Some(0) && t.contains("The timings were uneven: the same setup gave 58 and 84, so"), "{t}");
+        assert!(c.best == Some(0) && t.contains("The timings varied: the same setup gave 58 and 84, so"), "{t}");
     }
 
     #[test]
@@ -1524,6 +1542,31 @@ mod tests {
             let r = tune(&crate::args::Args::from(words), Some("the person's to change".into())).unwrap_err();
             assert_eq!(r.what, "the person's to change", "{more:?}");
         }
+    }
+
+    /// What was written under one name of a model is found by another, and what is kept again goes where it was; the other of two is not taken for it.
+    #[test]
+    fn a_record_is_found_by_any_name_of_the_model() {
+        let d = std::env::temp_dir().join(format!("glyd-tuned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (short, repo, pack) =
+            ("nemotron3.5:30b-a3b:wren", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:wren", "glyd/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren");
+        let of = |model: &str| serde_json::json!({"model": model, "file": "/c/config.toml", "section": model, "before": []}).to_string();
+        let own = |model: &str| Record::path_in(&d, model);
+        assert_ne!(own(short), own(repo), "none is there: each would be under its name");
+        let at = own(short);
+        std::fs::write(&at, of(short)).unwrap();
+        std::fs::write(d.join("no-record.json"), "{").unwrap();
+        assert_eq!([own(short), own(repo), own(pack)], [at.clone(), at.clone(), at.clone()]);
+        for other in ["nemotron3.5:30b-a3b", "nemotron3.5:30b-a3b:kestrel", "org/model"] {
+            assert!(!own(other).exists(), "{other}");
+        }
+        // (two that an earlier version kept apart: each by its name)
+        let second = d.join("glyd_NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-wren.json");
+        std::fs::write(&second, of(pack)).unwrap();
+        assert_eq!([own(short), own(pack)], [at, second]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `--undo` puts back the keys that `glyd tune` writes and no other that a record names, in the model's own section of the file that is read.
@@ -1576,11 +1619,14 @@ mod tests {
         assert_eq!(r.elsewhere(&Place { driver: String::new(), ..found.clone() }, &file("8192")), None, "a driver that is not known is not another");
         let here = Place { gpu: "NVIDIA RTX A6000".into(), files: "def".into(), ..found.clone() };
         let said = r.elsewhere(&here, &file("8192")).unwrap();
-        assert_eq!(said, "Its settings are those glyd tune found with another graphics card (RTX 4090, now RTX A6000) and other files of the model: glyd tune a/x looks again.");
+        assert_eq!(
+            said,
+            "glyd tune found its settings with a different graphics card (RTX 4090, now RTX A6000) and different model files. To check again: glyd tune a/x"
+        );
         assert_eq!(r.elsewhere(&here, &file("4096")), None, "the person's own by now");
         r.told = Some(here.clone());
         assert_eq!(r.elsewhere(&here, &file("8192")), None);
-        assert!(r.elsewhere(&Place { glyd: "2".into(), ..here }, &file("8192")).unwrap().contains("another version of Glyd (1, now 2)"));
+        assert!(r.elsewhere(&Place { glyd: "2".into(), ..here }, &file("8192")).unwrap().contains("a different version of Glyd (1, now 2)"));
     }
 
     /// What each choice sets is shown before the question, and that very list is written; where the file changes between the question and the answer, nothing is.
@@ -1616,7 +1662,7 @@ mod tests {
         assert_eq!(["context", "users", "no_draft", "level"].map(|k| had(&f, "a/x", k)), [Some("31040".into()), Some("4".into()), Some("true".into()), None]);
         let changed = "[model.\"a/x\"]\nno_draft = true\nusers = 1\n";
         let (_, done, noted, text) = go("y\n", Some(changed));
-        assert_eq!(done, Err("Your settings file changed meanwhile; nothing was written. Run it again.".into()));
+        assert_eq!(done, Err("Your settings file changed in the meantime, so nothing was saved. Run it again.".into()));
         assert_eq!((noted, text.as_str()), (0, changed));
         // (nor where there was no file and there is one now)
         assert!(write_down(&path, None, "a/x", &lists[0].1, By::Asked, &mut || Ok(())).is_err());
@@ -1640,7 +1686,7 @@ mod tests {
         let mut said = vec![];
         let (came, _) = run(&all, 60.0, &mut fake(), &mut |l| said.push(l));
         assert_eq!(came.len(), 2);
-        assert!(said[0].starts_with("There is time for 2 of the 4 setups") && said.last().unwrap().starts_with("4 of 4"), "{said:?}");
+        assert!(said[0].starts_with("There's only time for 2 of the 4 setups") && said.last().unwrap().starts_with("4 of 4"), "{said:?}");
     }
 
     #[test]
@@ -1652,14 +1698,14 @@ mod tests {
         println!("{}\n{t}{}", before(4, "RTX 4090", 3.4), question(&c).unwrap());
         assert_eq!(
             t,
-            "  1     118 tokens a second   drafting on                                                                 best at the same quality\n\
-             \x20 2      97 tokens a second   drafting off, longer chat (31,040)                                          as fast\n\
+            "  1     118 tokens a second   drafting on                                                       best at the same quality\n\
+             \x20 2      97 tokens a second   drafting off, longer chat (31,040)                                same speed\n\
              \x20 now    96 tokens a second   drafting off, chat length 17,280\n\
              Faster, but:\n\
-             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), a part of it in the computer's memory   35% faster, 71% of the chat length\n"
+             \x20 3     130 tokens a second   drafting on, shorter chat (12,288), part of it in system memory   35% faster, 71% of the chat length\n"
         );
-        assert_eq!(before(4, "RTX 4090", 3.4), "Trying 4 setups on your RTX 4090, about 4 minutes. Ctrl-C stops and changes nothing.");
-        assert!(before(1, "x", 0.3).contains("less than a minute") && before(1, "x", 1.0).contains(", about a minute."));
+        assert_eq!(before(4, "RTX 4090", 3.4), "Trying 4 setups on your RTX 4090. This takes about 4 minutes. Press Ctrl-C to stop without changing anything.");
+        assert!(before(1, "x", 0.3).contains("less than a minute") && before(1, "x", 1.0).contains("This takes about a minute."));
         assert_eq!([thousands(999), thousands(4096), thousands(1_048_576)], ["999", "4,096", "1,048,576"]);
     }
 }

@@ -107,4 +107,5 @@ th ${}, which keeps its own record of the installed version, so OpenCode won
 the copy at ${} with the package manager that installed it, then run opencode upgrade again.
 u2019s Install button to install the OpenCode web app, including when it runs behind
 updated OpenCode
+uses a part of OpenCode that looks for your keys by itself (${}
 your OpenCode Console organization
