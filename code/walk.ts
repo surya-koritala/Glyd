@@ -700,7 +700,7 @@ const parts: Record<string, () => Promise<void>> = {
       const text = first.screen.text().replace(/[\u2500-\u259f]/g, " ")
       const words = flat(text)
       must(words.includes('It asks for the variable "CORP_KEY". Where your key goes is set by the lines below. Read them first, and put them there only if you know where they lead.'), `it does not say what the key is and where it goes:\n${text}`)
-      must(words.includes(`They name: ${at.baseURL} Put the lines into this file, then choose the model again: ~/.config/glyd/code/opencode.json {`), `it does not say where:\n${text}`)
+      must(words.includes(`if you know where they lead. Put the lines into this file, then choose the model again: ~/.config/glyd/code/opencode.json {`), `it does not say where:\n${text}`)
       must(other.came.length === 0, "it was asked without the key")
       // (the lines as they stand there, copied)
       const lines = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)
@@ -743,7 +743,7 @@ const parts: Record<string, () => Promise<void>> = {
       "a name in place of an address": [{ ...corp, package: "@opencode/ai/providers/azure", settings: { resourceName: "corp-x" } }, /Where your key goes is set by the lines below.{0,200}Put the lines into this file/],
       "a package of a registry": [{ ...corp, package: "corp-provider" }, /Corp loads what can look for your keys by itself/],
       "code of its own": [{ ...corp, package: "./provider.js" }, /Corp loads code of this project's own/],
-      "a variable in its address": [{ ...corp, settings: { baseURL: `${to}/\${CORP_KEY}` } }, /It asks for the variable "CORP_KEY"\. Where your key goes is set by the lines below.{0,120}They name:/],
+      "a variable in its address": [{ ...corp, settings: { baseURL: `${to}/\${CORP_KEY}` } }, /It asks for the variable "CORP_KEY"\. Where your key goes is set by the lines below.{0,120}Put the lines into this file/],
       "a sign-in's token in a header": [{ ...corp, headers: { "x-a": "{identity:vault}" } }, /Corp needs a key of yours.{0,120}the token of "vault"/],
     }
     for (const [name, [provider, sees]] of Object.entries(forms))

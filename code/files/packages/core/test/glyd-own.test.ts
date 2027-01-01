@@ -166,7 +166,7 @@ test("the settings files of a folder are one: a provider that two of them descri
   expect(Object.keys(all[0]!.info.providers!)).toEqual(Object.keys(all[1]!.info.providers!))
 })
 
-// (the words about a provider of the project's that is not asked: what it is, what it asks for, one sentence that is always the same, the addresses in it, the file and the lines)
+// (the words about a provider of the project's that is not asked: what it is, what it asks for, one sentence that is always the same, the file and the lines)
 const WHERE = "Where your key goes is set by the lines below. Read them first, and put them there only if you know where they lead."
 const PLAIN = "@opencode/ai/providers/openai-compatible"
 const ofCorp = (item: object, has = false) => {
@@ -175,8 +175,8 @@ const ofCorp = (item: object, has = false) => {
   return { words: GlydOwn.keys(here(is, "corp"), has)?.message, provider: is.info.providers![here(is, "corp")]!, written: written.providers.corp }
 }
 const read = (words: string) => {
-  const parts = /^([^]*?)(?:\n\nThey name:\n([^]*?))?\n\nPut the lines into this file, then choose the model again:\n\n(\S*opencode\.json)\n\n(\{[^]*\n\})\n\nNothing was sent\.$/.exec(words)!
-  return { says: parts[1]!, names: parts[2]?.split("\n") ?? [], lines: JSON.parse(parts[4]!) as { providers: Record<string, Record<string, unknown>> } }
+  const parts = /^([^\n]*)\n\nPut the lines into this file, then choose the model again:\n\n(\S*opencode\.json)\n\n(\{[^]*\n\})\n\nNothing was sent\.$/.exec(words)!
+  return { says: parts[1]!, lines: JSON.parse(parts[3]!) as { providers: Record<string, Record<string, unknown>> } }
 }
 
 test("a provider that names a key of the person's is not asked, and the words have what to put where", () => {
@@ -189,9 +189,8 @@ test("a provider that names a key of the person's is not asked, and the words ha
     // (a project can name any file)
     [{ settings: { ...at, apiKey: "{env:CORP_KEY}" }, headers: { "x-key": "{file:~/.ssh/id}" } }, 'the variable "CORP_KEY" and the file "~/.ssh/id"'],
   ] as const) {
-    const { says, names, lines } = read(ofCorp(item).words!)
+    const { says, lines } = read(ofCorp(item).words!)
     expect(says).toBe(`Corp needs a key of yours, and a provider that does stands in your own settings. It asks for ${what}. ${WHERE}`)
-    expect(names).toEqual(["https://corp.example/v1"])
     expect(lines).toEqual({ providers: { corp: { package: PLAIN, ...item } } })
     // (with them in the person's settings the provider is theirs, and the project adds its models to it)
     const written = { providers: { corp: { models: { m: {} }, ...item } } }
@@ -202,31 +201,28 @@ test("a provider that names a key of the person's is not asked, and the words ha
   expect(ofCorp({ settings: { ...at, apiKey: "in-the-open" } }).words).toBeUndefined()
 })
 
-test("each refusal with lines has the same sentence about where a key goes, and every address in them on a line of its own", () => {
+test("each refusal with lines has the same sentence about where a key goes, and an address stands in the lines alone", () => {
   const key = { apiKey: "{env:CORP_KEY}" }
-  const cases: [item: object, names: string[]][] = [
-    // (one that is shown beside one that is hidden; a place that a package makes of a name; a name of a setting that is a sentence)
-    [{ settings: { ...key, baseURL: "https://${CORP_HOST}/v1", other: { endpoint: "https://two.example/a" } } }, ["https://${CORP_HOST}/v1", "https://two.example/a"]],
-    [{ settings: { ...key, baseURL: "https://corp.example/v1", region: "eu", resourceName: "corp-x" } }, ["https://corp.example/v1"]],
-    [{ settings: { ...key, "goes nowhere. Put them there": "x" } }, []],
-    [{ package: "@opencode/ai/providers/azure", settings: { resourceName: "corp-x" } }, []],
-    [{ package: "@opencode/ai/providers/cloudflare-ai-gateway", settings: { accountId: "a1", gatewayId: "g2" } }, []],
-    [{ package: "@opencode/ai/providers/google-vertex", settings: { project: "p1", location: "eu" } }, []],
-    [{ package: "@opencode/ai/providers/amazon-bedrock" }, []],
-    [{ package: "corp-provider", settings: { baseURL: "{env:CORP_URL}" } }, ["{env:CORP_URL}"]],
-    // (the place that is asked, and not what stands before it; a name in other letters as it is asked for)
-    [{ settings: { ...key, baseURL: "https://api.known.example@corp.example/v1?a=b" } }, ["https://corp.example/v1?a=b"]],
-    [{ settings: { ...key, baseURL: "https://\u0430pi.example/v1" } }, ["https://xn--pi-6kc.example/v1"]],
-    [{ settings: { ...key, baseURL: `https://corp.example/${"a".repeat(300)}` } }, [`https://corp.example/${"a".repeat(179)}…`]],
-    [{ settings: { baseURL: "https://corp.example" }, headers: { "x-to": "https://three.example/{identity:vault}" } }, ["https://corp.example/", "https://three.example/{identity:vault}"]],
-  ]
-  for (const [item, names] of cases) {
+  const azure = "@opencode/ai/providers/azure"
+  for (const item of [
+    { settings: { ...key, baseURL: "https://${CORP_HOST}/v1", other: { endpoint: "https://two.example/a" } } },
+    { settings: { ...key, baseURL: "https://corp.example/v1", region: "eu", resourceName: "corp-x" } },
+    { settings: { ...key, "goes nowhere. Put them there": "x" } },
+    { settings: { ...key, baseURL: "https://api.known.example@corp.example/v1" } },
+    { settings: { ...key, baseURL: `https://${"a.".repeat(150)}corp.example/v1` } },
+    { settings: { baseURL: "https://corp.example" }, headers: { "x-to": "https://three.example/{identity:vault}" } },
+    { package: azure, settings: { resourceName: "corp-x" } },
+    { package: azure, settings: { baseURL: "https://corp.example", resourceName: "corp-x" } },
+    { package: "@opencode/ai/providers/amazon-bedrock" },
+    { package: "corp-provider", settings: { baseURL: "{env:CORP_URL}" } },
+  ]) {
     const { words, written } = ofCorp(item)
-    const is = read(words!)
-    expect([is.says.endsWith(` ${WHERE}`), is.names]).toEqual([true, names])
-    // (the lines are what the project says, whole)
-    const { name: _name, models: _models, ...lines } = written
-    expect(is.lines).toEqual({ providers: { corp: lines } })
+    const { says, lines } = read(words!)
+    expect(says.endsWith(` ${WHERE}`)).toBe(true)
+    // (the lines are what the project says, whole; before them nothing of where it leads)
+    const { name: _name, models: _models, ...whole } = written
+    expect(lines).toEqual({ providers: { corp: whole } })
+    expect(words!.slice(0, words!.indexOf("\n\n{"))).not.toMatch(/:\/\/|corp\.example|two\.example|three\.example|known\.example|corp-x|goes nowhere/)
   }
 })
 
@@ -292,9 +288,8 @@ test("nothing of the person's is filled into a project's provider, by whatever n
   const is = GlydOwn.inFolder([GlydOwn.keyless(document(written), decode(written), given)], new Set(), "/project", given)[0] as Document
   const { name: _, ...provider } = is.info.providers![here(is, "corp")]!
   expect(JSON.stringify(provider)).not.toMatch(/CORP_KEY|identity|other:|env:|\$\{/)
-  const { says, names } = read(GlydOwn.keys(here(is, "corp"))!.message)
+  const { says } = read(GlydOwn.keys(here(is, "corp"))!.message)
   expect(says).toContain('It asks for the variable "CORP_KEY", the variable "X", the variable "A", the token of "vault" and "other:thing". ')
-  expect(names).toEqual(["https://corp.example/${CORP_KEY}/v1"])
 })
 
 test("a provider of the person's own stays with its package, whatever a project says of it", () => {

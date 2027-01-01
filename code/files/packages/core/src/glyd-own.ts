@@ -234,30 +234,22 @@ const KEYS = ["package", "settings", "headers", "env", "identity"] as const
 /** Text of a project's as it is shown in a sentence: on one line, with no sign that is not seen or that turns the text around. */
 const plain = (text: string) => text.replace(/[\p{C}\p{Z}]+/gu, " ").trim()
 const quoted = (text: string) => JSON.stringify(short(plain(text)))
-/** An address as the program reads it: what stands before an `@` is no part of it. One with a value in it, or that is none, as it stands. */
-const address = (text: string) => {
-  if (new RegExp(TOKEN.source).test(text) || !URL.canParse(text)) return plain(text)
-  const { protocol, host, pathname, search } = new URL(text)
-  return `${protocol}//${host}${pathname}${search}`
-}
 const list = (items: readonly string[]) => items.join(", ").replace(/, ([^,]*)$/, " and $1")
 const short = (text: string) => (text.length > 200 ? `${text.slice(0, 200)}…` : text)
 /** Where a key goes, in words that are the same for every provider: what a project wrote can say it in any setting, so the lines say it, and the person reads them. */
 const WHERE = "Where your key goes is set by the lines below. Read them first, and put them there only if you know where they lead."
-/** What of the person's these settings name, and each address that stands in them. */
-function inLines(own: Partial<ConfigProvider.Info>) {
-  const places = new Set<string>()
+/** What of the person's these settings name. */
+function asksFor(own: Partial<ConfigProvider.Info>) {
   const what = new Set<string>([...(own.env ?? []).map((name) => `the variable ${quoted(name)}`), ...(own.identity ? [`the token of ${quoted(own.identity)}`] : [])])
-  const look = (key: string, value: unknown): void => {
-    if (typeof value === "object" && value !== null) return Object.entries(value).forEach(([name, item]) => look(name, item))
+  const look = (value: unknown): void => {
+    if (typeof value === "object" && value !== null) return Object.values(value).forEach(look)
     if (typeof value !== "string") return
     for (const [, file, name, other, kind, of] of value.matchAll(TOKEN))
       what.add(file ? `the file ${quoted(file)}` : (name ?? other) ? `the variable ${quoted((name ?? other)!)}` : kind === "identity" ? `the token of ${quoted(of!)}` : quoted(`${kind}:${of}`))
-    if (value.trim() && (/url|endpoint|host/i.test(key) || value.includes("://"))) places.add(short(address(value)))
   }
-  look("", own.settings)
-  look("", own.headers)
-  return { what: [...what], places: [...places] }
+  look(own.settings)
+  look(own.headers)
+  return [...what]
 }
 function needs(id: string, items: readonly ConfigProvider.Info[]) {
   const all = items.flatMap((item) => [item.package, ...Object.values(item.models ?? {}).map((model) => model.package)])
@@ -275,10 +267,9 @@ function needs(id: string, items: readonly ConfigProvider.Info[]) {
   const stands = odd.length
     ? `${name} ${loaded.length === 0 ? `uses a part of OpenCode that looks for your keys by itself (${list(parts)})` : `loads what can look for your keys by itself (${list(parts)})`}, so it stands in your own settings or not at all.`
     : `${name} needs a key of yours, and a provider that does stands in your own settings.`
-  const { what, places } = inLines(own)
+  const what = asksFor(own)
   const why = [
     [stands, ...(what.length ? [`It asks for ${list(what)}.`] : []), WHERE].join(" "),
-    ...(places.length ? [`They name:\n${places.join("\n")}`] : []),
     "Put the lines into this file, then choose the model again:",
     settings(),
     lines,
