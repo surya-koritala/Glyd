@@ -112,7 +112,7 @@ index b82870c8..f9fea0fb 100644
    "settings.providers.console.available.one": "{{count}} provider available",
    "settings.providers.console.available.other": "{{count}} providers available",
 -  "settings.providers.description": "Connect and manage model providers",
-+  "settings.providers.description": "Where models come from. Those of this computer need no account; add a company's here if you have an account with it",
++  "settings.providers.description": "Where models come from. The ones on this computer need no account. A company's service shows up here once it's in Glyd Code's settings file.",
    "settings.providers.disconnect.consoleDescription.one": "Your sign-in will be removed and {{count}} provider from {{workspace}} will no longer be available.",
    "settings.providers.disconnect.consoleDescription.other": "Your sign-in will be removed and {{count}} providers from {{workspace}} will no longer be available.",
    "settings.providers.disconnect.description": "Its saved credentials will be removed and its models will no longer be available.",

@@ -1,2 +1,2 @@
 - While Glyd Code's agent waits for a command, it says which one is running and for how long, in the terminal and on the page, with a way to stop that command: `ctrl+x k`, or the *Stop* button. The agent then goes on.
-- On the page, a long model name no longer squeezes the words beside it in the settings, a model whose download has ended isn't called "so far" any more, and a search for "more models" finds the list of them first.
+- On the page, a long model name no longer squeezes the words beside it in the settings, a download that ended in another window is shown as ended, under *Your models* and in *Health*, and a search for "more models" finds the list of them first.

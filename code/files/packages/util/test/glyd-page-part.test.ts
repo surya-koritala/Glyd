@@ -29,6 +29,9 @@ const first = { id: "model", title: "This model: m", text: "", first: true, rows
 const app = (name: string, more: object) => ({ name, title: name, what: "An app.", group: "here", at: "~/bin", connected: false, update: false, words: "Not connected.", does: [{ do: "connect", label: "Connect" }], file: "~/f", lines: null, start: null, ...more })
 // (Glyd does not run in the background at first: that comes before the first app is connected)
 let background = false
+// (a model that another window downloads, and how often Glyd was asked to look anew at how it stands)
+let coming = true
+let looks = 0
 
 /** What Glyd says to each question of the page. */
 const answers: Record<string, (asked: any) => unknown> = {
@@ -40,13 +43,13 @@ const answers: Record<string, (asked: any) => unknown> = {
   check: () => ({ ask: true, again: true, words: "To change this", ways: [{ when: "after", label: "Save" }] }),
   save: () => ({ words: "Saved", again: true }),
   defaults: (asked) => (asked.yes ? { words: "done", again: true } : { words: "These go back", label: "All back" }),
-  models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }] }),
+  models: () => ({ size: "5 GB", data: [{ id: "m", size: "3 GB", status: "loaded", pinned: false }, { id: "helper", own: true, from: "m", size: "", status: "unloaded", pinned: true }, { id: "late", size: "1 GB", status: "unloaded", pinned: false, part: coming }] }),
   remove: (asked) => (asked.yes ? { words: "gone", done: true } : { words: "It takes 3 GB", label: "Remove" }),
   own: (asked) => (asked.yes ? { words: "made", done: true } : { words: "There is one", label: "Replace" }),
   more: () => ({ looking: false, models: [{ id: "n", title: "N", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/n" }], download: { model: "n", here: 1e9, all: 2e9, state: "stopped", kept: 9e8 } }),
   look: () => ({ id: "org/x", title: "X", size: "1 GB", takes: "a minute", runs: "on the card", about: "org/x" }),
   pull: () => ({}),
-  health: () => ({
+  health: (asked) => ((looks += asked.begin ? 1 : 0), {
     running: false, title: "2 things need your attention", why: null, fine: ["Processor"], mending: null, login: { on: false, words: "Not at login." }, update: { words: "Glyd 9 is out.", mend: "download", label: "Download" },
     wrong: [
       { id: "service", title: "Background service", words: "It does not run.", todo: null, detail: "", mend: "start", label: "Start" },
@@ -196,6 +199,12 @@ test("the page's settings of Glyd are drawn, and every button of theirs does its
   for (let at = 0; at < 400 && above().includes("node long.js"); at++) await Bun.sleep(5)
   expect(above()).not.toContain("Running")
   expect(lines).toEqual(["/api/shell/long?location%5Bdirectory%5D=%2Fw"])
+  // once the download of another window has ended, Health looks anew: what it told of it is over
+  const before = looks
+  expect(before).toBeGreaterThan(0)
+  coming = false
+  for (let at = 0; at < 400 && looks === before; at++) await Bun.sleep(5)
+  expect(looks).toBe(before + 1)
   let pressed = 0
   for (mode of ["yes", "no", "refused"])
     for (let round = 0; round < 4; round++)

@@ -651,12 +651,17 @@ exports.add = (ctx, current, moved, plain) => {
     // Another program changed Glyd's settings file (a tool of the agent's, a script that it ran): the person is told, and asked whether to keep it, once for each
     // state of the file. Until they answer, no setting can be changed.
     let shown = "";
+    const partly = () => (held == null ? 0 : held.data.filter((one) => one.part).length);
     async function look() {
         while (!ended) {
             await task.wait(LOOK);
             // (a model that was here in part may be whole by now: a download that another window or a terminal has gone on with says nothing here)
-            if (held != null && held.data.some((one) => one.part)) {
+            const coming = partly();
+            if (coming > 0) {
                 await holds();
+                if (partly() < coming) {
+                    stands.again();
+                }
             }
             const change = Dialog.AnyOpen() ? null : (await ask("file", {})).said;
             if (ended || !change || !change.changed || change.sum === shown || Dialog.AnyOpen()) {

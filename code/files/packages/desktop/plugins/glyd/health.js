@@ -221,5 +221,11 @@ exports.part = (ctx, ask, changed, plain) => {
                 task.spawn(() => look(true));
             }
         },
+        /** Looks anew, where it has looked before: something that it tells of may be over. */
+        again: () => {
+            if (now != null && busy === "") {
+                task.spawn(() => look(true));
+            }
+        },
     };
 };
