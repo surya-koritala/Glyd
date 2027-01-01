@@ -2137,8 +2137,8 @@ mod tests {
         found
     }
 
-    /// The model a new install is sent to (the commands the install scripts end on, the first-run page's first commands, doctor's sample plan) is a release of the catalog
-    /// inside the window as of the catalog's date. Before, each was Gemma 4 12B (released 2026-05-23), older than six months from 2026-06-08 on.
+    /// The model a new install is sent to (the commands of the first-run page and the README, doctor's sample plan) is a release of the catalog inside the window as of the catalog's date.
+    /// Before, each was Gemma 4 12B (released 2026-05-23), older than six months from 2026-06-08 on. An install script names none: `glyd` lists those that suit the computer.
     #[test]
     fn the_model_a_new_install_is_sent_to_is_a_recent_one() {
         let m = manifest();
@@ -2148,15 +2148,17 @@ mod tests {
         for file in ["scripts/install.sh", "scripts/install.ps1"] {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             let next = models_named(&text);
-            assert!(["run", "fit"].iter().all(|c| next.iter().any(|n| n.0 == *c)), "{file}: no next step that runs a model, and one that fits it: {next:?}");
-            named.extend(next.into_iter().map(|(_, model)| (file.to_string(), model.to_string())));
+            assert!(next.is_empty(), "{file}: one model's name for every computer: {next:?}");
         }
         let said =
             "next_is \"glyd run qwen4:9b${found:+ x}\" \"glyd run uses the CPU\"\n{ \"$glyd fit gemma4\", \"So glyd run gemma3`nruns.\" } # (glyd run MODEL)";
         assert_eq!(models_named(said), [("run", "qwen4:9b"), ("run", "gemma3"), ("fit", "gemma4")]);
-        let first = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
-        for l in first.split("```").nth(1).unwrap().lines().filter_map(|l| l.strip_prefix("glyd run ").or_else(|| l.strip_prefix("glyd fit "))) {
-            named.push(("docs/guide/src/first-run.md".into(), l.split_whitespace().next().unwrap().to_string()));
+        // (the commands in the pages' blocks that name a model of the catalog: one with a `/` is a repo's or a file's name, one without a digit a word like MODEL)
+        for file in ["docs/guide/src/first-run.md", "README.md"] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let blocks = text.split("```").skip(1).step_by(2).flat_map(str::lines);
+            let models = blocks.filter_map(|l| l.strip_prefix("glyd run ").or_else(|| l.strip_prefix("glyd fit "))?.split_whitespace().next());
+            named.extend(models.filter(|m| !m.contains('/') && m.contains(|c: char| c.is_ascii_digit())).map(|m| (file.to_string(), m.to_string())));
         }
         assert!(named.len() >= 5, "{named:?}");
         for (place, model) in named {
