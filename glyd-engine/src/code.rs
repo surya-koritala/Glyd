@@ -426,7 +426,7 @@ fn agent_here(note: &mut dyn FnMut(String)) -> Result<Agent, Stop> {
             note(format!("Glyd Code {} is opened, which is here", old.version));
             Ok(old)
         }
-        _ => Err(Stop::Why("Glyd Code was not downloaded, for the reason above".into())),
+        _ => Err(Stop::Why("Glyd Code is not on this computer yet, for the reason above".into())),
     }
 }
 
